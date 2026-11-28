@@ -1,8 +1,8 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { commandEnv, spawnAgy } from "./agy";
+import { commandEnv } from "./agy";
 import { profileCliDir, profileHome } from "./paths";
 
 const URL_PATTERN = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
@@ -116,7 +116,7 @@ export class SignInManager {
     const logDir = path.join(profileCliDir(accountId), "log");
     await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
     const logFile = path.join(logDir, `acp-login-${loginId}.log`);
-    const child = spawnAgy(agyPath, ["acp", "--disable-telemetry", "--login", "--log-file", logFile], {
+    const child = spawn(agyPath, ["acp", "--disable-telemetry", "--login", "--log-file", logFile], {
       cwd: profileHome(accountId),
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],

@@ -1,34 +1,24 @@
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { SYSTEM_ACCOUNT_ID, type QuotaGroup } from "../shared/contracts";
-import { IS_WINDOWS, REAL_CLI_DIR, profileCliDir, profileHome } from "./paths";
+import { REAL_CLI_DIR, profileCliDir, profileHome } from "./paths";
 
 /** Older agy builds select file-backed sign-in in an SSH session. */
 export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
 
-function windowsDriveAndPath(home: string): { HOMEDRIVE: string; HOMEPATH: string } | null {
-  const match = /^([A-Za-z]:)([\\/].*)?$/.exec(home);
-  if (!match) return null;
-  return { HOMEDRIVE: match[1]!, HOMEPATH: match[2] || "\\" };
-}
-
 /**
  * Profile accounts use their own data directory and explicitly select file-backed sign-in.
- * HOME (and USERPROFILE / HOMEDRIVE / HOMEPATH on Windows) moves agy's data directory and hides
- * the keyring sign-in; SSH_CONNECTION also supports older agy builds that select file storage in
- * SSH sessions. ANTIGRAVITY_HOME is ignored by agy, but Paseo's built-in usage source reads it to
- * show the quota of the account the agent runs on.
+ * SSH_CONNECTION also supports older agy builds that select file storage in SSH sessions.
+ * ANTIGRAVITY_HOME is ignored by agy, but Paseo's built-in usage source reads it to show the quota
+ * of the account the agent runs on.
  */
 export function sessionEnv(accountId: string, current: Readonly<Record<string, string>>): Record<string, string> {
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
-  const home = profileHome(accountId);
-  const winDrive = IS_WINDOWS ? windowsDriveAndPath(home) : null;
   return {
-    HOME: home,
-    ...(IS_WINDOWS ? { USERPROFILE: home, ...(winDrive ?? {}) } : {}),
+    HOME: profileHome(accountId),
     SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
     ANTIGRAVITY_HOME: profileCliDir(accountId),
@@ -40,54 +30,11 @@ export function commandEnv(accountId: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const base: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
-  const overrides: Record<string, string> = {
-    ...sessionEnv(accountId, base),
-    // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
-    BROWSER: IS_WINDOWS ? "cmd /c exit 1" : "/usr/bin/false",
-    AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-  };
-  if (IS_WINDOWS) {
-    // Remove case-variant duplicates (e.g. `UserProfile` vs `USERPROFILE`) so Windows child processes see overrides.
-    const overrideNames = new Set(Object.keys(overrides).map((key) => key.toLowerCase()));
-    for (const existingKey of Object.keys(env)) {
-      if (overrideNames.has(existingKey.toLowerCase())) delete env[existingKey];
-    }
-  }
-  Object.assign(env, overrides);
+  Object.assign(env, sessionEnv(accountId, base));
+  // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
+  env.BROWSER = "/usr/bin/false";
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   return env;
-}
-
-/** Quotes an argument for `cmd.exe /d /s /c` when launching a `.cmd`/`.bat` wrapper on Windows. */
-function quoteCmdArg(arg: string): string {
-  const escaped = arg.replace(/"/g, '""').replace(/%/g, "%%");
-  return `"${escaped}"`;
-}
-
-/** Spawns `agy`, safely invoking `.cmd`/`.bat` wrappers through `cmd.exe` on Windows (CVE-2024-27980). */
-export function spawnAgy(
-  agyPath: string,
-  args: readonly string[],
-  options: SpawnOptions & { stdio: ["pipe", "pipe", "pipe"] },
-): ChildProcessWithoutNullStreams;
-export function spawnAgy(
-  agyPath: string,
-  args: readonly string[],
-  options: SpawnOptions,
-): ChildProcess;
-export function spawnAgy(
-  agyPath: string,
-  args: readonly string[],
-  options: SpawnOptions,
-): ChildProcess {
-  if (IS_WINDOWS && /\.(?:cmd|bat)$/i.test(agyPath)) {
-    const comspec = process.env.ComSpec || "cmd.exe";
-    const commandLine = `"${[agyPath, ...args].map(quoteCmdArg).join(" ")}"`;
-    return spawn(comspec, ["/d", "/s", "/c", commandLine], {
-      ...options,
-      windowsVerbatimArguments: true,
-    });
-  }
-  return spawn(agyPath, [...args], options);
 }
 
 export function accountHome(accountId: string): string {
@@ -110,7 +57,7 @@ export function runAgy(
   options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; stopWhen?: RegExp },
 ): Promise<RunResult> {
   return new Promise((resolve) => {
-    const child = spawnAgy(agyPath, [...args], {
+    const child = spawn(agyPath, [...args], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -136,11 +83,11 @@ export function runAgy(
         terminate();
       }
     };
-    child.stdout?.on("data", (chunk: Buffer) => {
+    child.stdout.on("data", (chunk: Buffer) => {
       if (stdout.length < cap) stdout += chunk.toString("utf8");
       check();
     });
-    child.stderr?.on("data", (chunk: Buffer) => {
+    child.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < cap) stderr += chunk.toString("utf8");
       check();
     });
@@ -297,7 +244,7 @@ const acpAuthenticate = z.object({
  */
 export function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {
   return new Promise((resolve) => {
-    const child = spawnAgy(agyPath, ["acp", "--disable-telemetry"], {
+    const child = spawn(agyPath, ["acp", "--disable-telemetry"], {
       cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],

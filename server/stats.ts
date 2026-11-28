@@ -124,11 +124,8 @@ function parseWorkspaceName(rawUris: string): string | null {
     const parsed: unknown = JSON.parse(rawUris);
     const first = Array.isArray(parsed) ? parsed.find((item): item is string => typeof item === "string" && item.length > 0) : null;
     if (!first) return null;
-    const decoded = decodeURIComponent(first.replace(/^file:\/\//i, ""))
-      .replace(/^\/([A-Za-z]:[\\/])/, "$1")
-      .replace(/[\\/]+$/, "");
-    const parts = decoded.split(/[\\/]/).filter(Boolean);
-    const base = parts[parts.length - 1] ?? "";
+    const decoded = decodeURIComponent(first.replace(/^file:\/\//i, "")).replace(/\/+$/, "");
+    const base = path.basename(decoded);
     return base || null;
   } catch {
     return null;
