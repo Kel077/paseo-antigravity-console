@@ -77,6 +77,7 @@ type AccountCooldownState = Partial<Record<QuotaPool, CooldownEntry>>;
 
 export interface ModelSupport {
   supportsModel(accountId: string, model: string | null | undefined): boolean | null;
+  ensureModelSupport?(accountId: string, model: string | null | undefined): Promise<boolean | null>;
 }
 
 /** Picks the QuotaGroup matching a model pool (`gemini` vs `third-party`). */
@@ -96,17 +97,18 @@ export function groupForPool(
     groups.find((group) => !/claude|gpt|3p|third/i.test(group.name)) ?? null;
 }
 
-/** Earliest reset among exhausted buckets in the target pool, else null. */
+/** Earliest future reset among exhausted buckets in the target pool, else null. */
 export function resetOfExhausted(
   groups: readonly QuotaGroup[] | null,
   pool: "gemini" | "third-party",
+  now = Date.now(),
 ): number | null {
   const group = groupForPool(groups, pool);
   let earliest: number | null = null;
   for (const bucket of group?.buckets ?? []) {
     if (bucket.disabled || bucket.remainingFraction === null || bucket.remainingFraction > 0.001) continue;
     const at = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
-    if (Number.isFinite(at) && (earliest === null || at < earliest)) earliest = at;
+    if (Number.isFinite(at) && at > now && (earliest === null || at < earliest)) earliest = at;
   }
   return earliest;
 }
@@ -115,33 +117,61 @@ export function resetOfExhausted(
 export function exhausted(
   groups: readonly QuotaGroup[] | null,
   pool: "gemini" | "third-party",
+  now = Date.now(),
 ): boolean {
   const group = groupForPool(groups, pool);
-  return (group?.buckets ?? []).some(
-    (bucket) => !bucket.disabled && bucket.remainingFraction !== null && bucket.remainingFraction <= 0.001,
-  );
+  return (group?.buckets ?? []).some((bucket) => {
+    if (bucket.disabled || bucket.remainingFraction === null || bucket.remainingFraction > 0.001) return false;
+    // A bucket whose reset time has already passed is stale, not still exhausted.
+    const resetAt = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
+    if (Number.isFinite(resetAt) && resetAt <= now) return false;
+    return true;
+  });
+}
+
+/** True when any active bucket has a reset timestamp that has already passed. */
+function hasExpiredReset(groups: readonly QuotaGroup[] | null, now = Date.now()): boolean {
+  for (const group of groups ?? []) {
+    for (const bucket of group.buckets) {
+      if (bucket.disabled || !bucket.resetTime) continue;
+      const resetAt = Date.parse(bucket.resetTime);
+      if (Number.isFinite(resetAt) && resetAt <= now) return true;
+    }
+  }
+  return false;
 }
 
 /** Minimum remaining fraction (0..1) across active buckets of `pool`, or -1 when unknown. */
-function poolRemainingScore(groups: readonly QuotaGroup[] | null, pool: "gemini" | "third-party" | null): number {
-  if (!pool) return Math.max(poolRemainingScore(groups, "gemini"), poolRemainingScore(groups, "third-party"));
+function poolRemainingScore(
+  groups: readonly QuotaGroup[] | null,
+  pool: "gemini" | "third-party" | null,
+  now = Date.now(),
+): number {
+  if (!pool) return Math.max(poolRemainingScore(groups, "gemini", now), poolRemainingScore(groups, "third-party", now));
   const group = groupForPool(groups, pool);
   const fractions = (group?.buckets ?? [])
     .filter((bucket) => !bucket.disabled && bucket.remainingFraction !== null)
-    .map((bucket) => bucket.remainingFraction!);
+    .map((bucket) => {
+      const resetAt = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
+      return Number.isFinite(resetAt) && resetAt <= now ? 1 : bucket.remainingFraction!;
+    });
   if (!fractions.length) return -1;
   return Math.min(...fractions);
 }
 
-/** Earliest reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown. */
-function poolSoonestReset(groups: readonly QuotaGroup[] | null, pool: "gemini" | "third-party" | null): number {
-  if (!pool) return Math.min(poolSoonestReset(groups, "gemini"), poolSoonestReset(groups, "third-party"));
+/** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown. */
+function poolSoonestReset(
+  groups: readonly QuotaGroup[] | null,
+  pool: "gemini" | "third-party" | null,
+  now = Date.now(),
+): number {
+  if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
   const group = groupForPool(groups, pool);
   let soonest = Infinity;
   for (const bucket of group?.buckets ?? []) {
     if (bucket.disabled || !bucket.resetTime) continue;
     const at = Date.parse(bucket.resetTime);
-    if (Number.isFinite(at) && at < soonest) soonest = at;
+    if (Number.isFinite(at) && at > now && at < soonest) soonest = at;
   }
   return soonest;
 }
@@ -271,6 +301,19 @@ export class FallbackController {
     this.onReloadOpen.delete(agentId);
     this.turnGen.set(agentId, ++this.sequence);
     this.cancelRetry(agentId);
+  }
+
+  /** Cancels any pending automatic retry and resets the failure chain for an agent (e.g. manual switch). */
+  cancelAgent(agentId: string): void {
+    this.invalidatePreemptive(agentId);
+    this.chains.delete(agentId);
+  }
+
+  /** Cancels all pending automatic retries and clears active failure chains (e.g. fallback turned off). */
+  cancelAllRetries(): void {
+    for (const timer of this.retryTimers.values()) clearTimeout(timer);
+    this.retryTimers.clear();
+    this.chains.clear();
   }
 
   private cancellation(agentId: string) {
@@ -611,11 +654,27 @@ export class FallbackController {
       };
     };
 
+    const verifyCandidate = async (id: string): Promise<boolean> => {
+      if (id !== SYSTEM_ACCOUNT_ID && !(await this.service.hasSignInFile(id))) return false;
+      if (!hasModel || !this.models) return true;
+      const known = this.models.supportsModel(id, model);
+      if (known !== null) return known;
+      const remaining = deadline - Date.now();
+      if (!this.models.ensureModelSupport || remaining <= 0) return true;
+      const supported = await awaitWithin(
+        this.models.ensureModelSupport(id, model).catch(() => null),
+        Math.min(4000, remaining),
+      );
+      return supported !== false;
+    };
+
     // Priority order can short-circuit as soon as the first eligible candidate checks out.
     if (strategy === "order") {
       for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
         const account = eligibleBeforeProbe[index]!;
-        const needsProbe = account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota);
+        const needsProbe =
+          (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+          hasExpiredReset(this.service.knownQuota(account.id));
         if (needsProbe) {
           const remaining = deadline - Date.now();
           if (remaining > 0) await probe(account.id, remaining);
@@ -625,14 +684,16 @@ export class FallbackController {
         const fresh = accounts.find((entry) => entry.id === account.id);
         if (!fresh) continue;
         const picked = evaluate(fresh, index);
-        if (picked) return picked.id;
+        if (picked && (await verifyCandidate(picked.id))) return picked.id;
       }
       return null;
     }
 
-    // For quota/reset strategies, probe unknown profiles with bounded concurrency and shared time budget.
+    // For quota/reset strategies, probe unknown or expired-window profiles with bounded concurrency and shared time budget.
     const toProbe = eligibleBeforeProbe.filter(
-      (account) => account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota),
+      (account) =>
+        (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+        hasExpiredReset(this.service.knownQuota(account.id)),
     );
     if (toProbe.length > 0) {
       let cursor = 0;
@@ -665,7 +726,10 @@ export class FallbackController {
     } else if (strategy === "reset") {
       candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
     }
-    return candidates[0]!.id;
+    for (const candidate of candidates) {
+      if (await verifyCandidate(candidate.id)) return candidate.id;
+    }
+    return null;
   }
 
   /**
@@ -749,6 +813,7 @@ export class FallbackController {
     const account = state.accounts.find((entry) => entry.id === accountId);
     if (!account || !account.usable || account.status === "signed-out") return "auth";
     if (account.kind === "profile" && !(await this.service.hasSignInFile(accountId))) return "auth";
+    if (pool && this.models?.supportsModel(accountId, model) === false) return "error";
     if (pool && exhausted(this.service.knownQuota(accountId), pool)) return "quota";
     return null;
   }

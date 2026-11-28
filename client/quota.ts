@@ -52,27 +52,34 @@ export function bucketForWindow(group: QuotaGroup | null | undefined, window: st
 export function poolRemainingFraction(
   groups: readonly QuotaGroup[] | null | undefined,
   pool: "gemini" | "third-party" | null,
+  now = Date.now(),
 ): number {
-  if (!pool) return Math.max(poolRemainingFraction(groups, "gemini"), poolRemainingFraction(groups, "third-party"));
+  if (!pool) return Math.max(poolRemainingFraction(groups, "gemini", now), poolRemainingFraction(groups, "third-party", now));
   const group = groupForPool(groups, pool);
   if (!group) return -1;
   let min = Infinity;
   for (const bucket of group.buckets) {
     if (bucket.disabled || bucket.remainingFraction === null) continue;
-    if (bucket.remainingFraction < min) min = bucket.remainingFraction;
+    const resetAt = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
+    const remaining = Number.isFinite(resetAt) && resetAt <= now ? 1 : bucket.remainingFraction;
+    if (remaining < min) min = remaining;
   }
   return Number.isFinite(min) ? min : -1;
 }
 
-/** Earliest reset timestamp among active buckets of `pool`, or Infinity when unknown. */
-function poolSoonestReset(groups: readonly QuotaGroup[] | null | undefined, pool: "gemini" | "third-party" | null): number {
-  if (!pool) return Math.min(poolSoonestReset(groups, "gemini"), poolSoonestReset(groups, "third-party"));
+/** Earliest future reset timestamp among active buckets of `pool`, or Infinity when unknown. */
+function poolSoonestReset(
+  groups: readonly QuotaGroup[] | null | undefined,
+  pool: "gemini" | "third-party" | null,
+  now = Date.now(),
+): number {
+  if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
   const group = groupForPool(groups, pool);
   let soonest = Infinity;
   for (const bucket of group?.buckets ?? []) {
     if (bucket.disabled || !bucket.resetTime) continue;
     const at = Date.parse(bucket.resetTime);
-    if (Number.isFinite(at) && at < soonest) soonest = at;
+    if (Number.isFinite(at) && at > now && at < soonest) soonest = at;
   }
   return soonest;
 }
@@ -143,13 +150,13 @@ export function pickBestLocal(
     if (!account.usable || !account.fallbackEnabled || account.status === "signed-out") continue;
     if (activeCooldownForModel(account, model, now)) continue;
     if (hasModel && accountSupportsModel(account, model) === false) continue;
-    const score = poolRemainingFraction(account.quota, pool);
+    const score = poolRemainingFraction(account.quota, pool, now);
     if (hasModel && score >= 0 && score <= 0.001) continue;
     candidates.push({
       account,
       orderIndex: index,
       score,
-      soonestReset: poolSoonestReset(account.quota, pool),
+      soonestReset: poolSoonestReset(account.quota, pool, now),
     });
   }
   if (!candidates.length) return null;

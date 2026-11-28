@@ -1299,7 +1299,12 @@ export function registerHooks(
         return original;
       }
       const account = service.store.get(chosen);
-      if (!account || account.unsafeDetail || service.knownStatus(account.id) === "signed-out") {
+      if (
+        !account ||
+        account.unsafeDetail ||
+        service.knownStatus(account.id) === "signed-out" ||
+        !(await service.hasSignInFile(account.id))
+      ) {
         // A default that cannot run would make every new agent fail; leave it on the system sign-in.
         console.warn(
           `antigravity-accounts: default account ${chosen} cannot run; new agent stays on the system sign-in`,
@@ -1464,7 +1469,10 @@ export function registerHooks(
           }
           if (accountId !== SYSTEM_ACCOUNT_ID) {
             const account = service.store.get(accountId);
-            const problem = account ? account.unsafeDetail : "The Antigravity account this agent was using has been removed.";
+            const problem = !account
+              ? "The Antigravity account this agent was using has been removed."
+              : account.unsafeDetail ??
+                (!(await service.hasSignInFile(accountId)) ? "This Antigravity account has no independent sign-in." : null);
             if (problem && !history) throw new InvalidSwitchTarget(problem + " Switch the agent to another account.");
             if (problem) accountId = SYSTEM_ACCOUNT_ID;
             else {

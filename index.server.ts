@@ -73,14 +73,26 @@ export default function contribute(server: PluginServerContext) {
       });
   }, 3000);
 
-  // Keep quota fresh for the sidebar: the active default account often, every account now and then.
+  // Keep quota fresh for the sidebar and clear past reset windows promptly.
   const quotaTimer = setInterval(() => {
     void ready
       .then(async () => {
         const state = await service.state();
-        if (state.resolvedDefaultAccountId) {
-          await service.refreshOne(state.resolvedDefaultAccountId);
+        const now = Date.now();
+        const due = new Set<string>();
+        if (state.resolvedDefaultAccountId) due.add(state.resolvedDefaultAccountId);
+        for (const account of state.accounts) {
+          if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
+          const expired = account.quota.some((group) =>
+            group.buckets.some((bucket) => {
+              if (bucket.disabled || !bucket.resetTime) return false;
+              const resetAt = Date.parse(bucket.resetTime);
+              return Number.isFinite(resetAt) && resetAt <= now;
+            }),
+          );
+          if (expired) due.add(account.id);
         }
+        await Promise.all([...due].map((id) => service.refreshOne(id)));
       })
       .catch(() => undefined);
   }, 3 * 60_000);
@@ -150,6 +162,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setFallbackRpc, async (patch) => {
     await ready;
     await service.setFallback(patch);
+    if (patch.enabled === false) fallback.cancelAllRetries();
     return accountState();
   });
 
@@ -172,17 +185,17 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(removeAccountRpc, async ({ accountId }) => {
     await ready;
-    orchestrator.invalidateAccount(accountId);
     const moved = await service.remove(accountId);
     fallback.clearCooldown(accountId);
+    orchestrator.invalidateAccount(accountId);
     return { state: await accountState(), moved };
   });
 
   server.handle(signOutAccountRpc, async ({ accountId }) => {
     await ready;
-    orchestrator.invalidateAccount(accountId);
     await service.signOut(accountId);
     fallback.clearCooldown(accountId);
+    orchestrator.invalidateAccount(accountId);
     return accountState();
   });
 
@@ -209,17 +222,18 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(switchAgentAccountRpc, async (input, { paseo }) => {
     await ready;
-    fallback.invalidatePreemptive(input.agentId);
-    fallback.clearCooldown(input.accountId, false);
-    return switchAgentAccount(paseo, service, pending, input);
+    fallback.cancelAgent(input.agentId);
+    const outcome = await switchAgentAccount(paseo, service, pending, input);
+    if (outcome.result !== "unchanged") fallback.clearCooldown(input.accountId, false);
+    return outcome;
   });
 
   server.handle(migrateAccountAgentsRpc, async (input, { paseo }) => {
     await ready;
-    fallback.clearCooldown(input.toAccountId, false);
     const outcome = await migrateAccountAgents(paseo, service, pending, input, (agentId) =>
-      fallback.invalidatePreemptive(agentId),
+      fallback.cancelAgent(agentId),
     );
+    if (outcome.switched > 0 || outcome.scheduled > 0) fallback.clearCooldown(input.toAccountId, false);
     return outcome;
   });
 
@@ -296,7 +310,7 @@ export default function contribute(server: PluginServerContext) {
     void ready.then(() => push({ revision: service.currentRevision() })).catch(() => undefined);
   });
 
-  return () => {
+  return async () => {
     clearTimeout(warmup);
     clearInterval(quotaTimer);
     clearInterval(sweepTimer);
@@ -304,6 +318,6 @@ export default function contribute(server: PluginServerContext) {
     fallback.dispose();
     stats.dispose();
     subagents.dispose();
-    service.dispose();
+    await service.dispose();
   };
 }
