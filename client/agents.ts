@@ -17,6 +17,7 @@ import {
   isOrchestratorModel,
   isUnsupportedBackgroundFilterError,
   listAccountsRpc,
+  pendingAccountIdFromMetadata,
   setOrchestratorRpc,
   subagentCountsRpc,
   switchAgentAccountRpc,
@@ -29,7 +30,7 @@ import {
 } from "../shared/contracts";
 import { ContextPopover, contextStore } from "./context";
 import { percent, tokens, usd } from "./format";
-import { displayLabel } from "./labels";
+import { displayLabel, shortPlan } from "./labels";
 import { errorMessage, messages } from "./messages";
 import { resolvePresets, shortModelLabel } from "./orchestrator";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary } from "./quota";
@@ -52,6 +53,7 @@ export interface ObservedAgent {
   sessionKey: string | null;
   workspace: string | null;
   account: string;
+  pendingAccount: string | null;
   running: boolean;
   model: string | null;
   title: string | null;
@@ -112,6 +114,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
   const tasksPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const orchestratorPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const subagentCounts = new Map<string, { total: number; running: number }>();
+  const scheduledSwitches = new Map<string, string>();
   const lastPolledAt = new Map<string, number>();
   const sessionGen = new Map<string, number>();
   let orchestrator: OrchestratorState | undefined;
@@ -174,6 +177,10 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
 
   async function switchTo(agentId: string, account: AccountSummary, when: "now" | "after-turn") {
     const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
+    if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
+    else scheduledSwitches.delete(agentId);
+    const tracked = agents.get(agentId);
+    if (tracked) renderAccountPill(tracked);
     notify(client.i18n.t(messages, result.result, { label: nameOf(result.accountLabel, account.kind) }));
   }
 
@@ -184,6 +191,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
     const list = accounts?.accounts ?? [];
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
+    const scheduledTarget = agent.running ? (agent.pendingAccount ?? scheduledSwitches.get(agent.id)) : undefined;
     const labelCounts = new Map<string, number>();
     for (const account of list) {
       const display = nameOf(account.label, account.kind).toLowerCase();
@@ -191,10 +199,12 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
     }
     const choices: PluginButtonMenuEntry<PluginText>[] = list.map((account) => {
       const selected = account.id === agent.account;
+      const queuedHere = scheduledTarget === account.id;
       const unavailable = !account.usable || account.status === "signed-out";
       const display = nameOf(account.label, account.kind);
       const duplicateName = (labelCounts.get(display.toLowerCase()) ?? 0) > 1;
       const disambiguator = duplicateName ? (account.email ?? account.id) : null;
+      const planTag = shortPlan(account.plan, display);
       const quota = compactQuotaSummary(account, agent.model, client.i18n.locale);
       const cooling = activeCooldownForModel(account, agent.model);
       const supported = accountSupportsModel(account, agent.model);
@@ -212,27 +222,30 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
           quota,
           supported === false ? client.i18n.t(messages, "modelUnsupported") : null,
           cooling ? client.i18n.t(messages, "coolingShort") : null,
-          account.plan,
+          planTag,
         ]
           .filter(Boolean)
           .join(" · "),
         icon: selected
           ? "Check"
-          : unavailable
-            ? "UserX"
-            : supported === false || cooling
-              ? "TriangleAlert"
-              : "UserRound",
-        disabled: selected || unavailable,
-        behavior: agent.running
-          ? {
-              kind: "menu",
-              items: [
-                { kind: "item", id: "now", title: messages.message("now"), icon: "Zap", behavior: action("now") },
-                { kind: "item", id: "after", title: messages.message("after"), icon: "Clock", behavior: action("after-turn") },
-              ],
-            }
-          : action("now"),
+          : queuedHere
+            ? "Clock"
+            : unavailable
+              ? "UserX"
+              : supported === false || cooling
+                ? "TriangleAlert"
+                : "UserRound",
+        disabled: (selected && !scheduledTarget) || unavailable,
+        behavior:
+          agent.running && !selected
+            ? {
+                kind: "menu",
+                items: [
+                  { kind: "item", id: "now", title: messages.message("now"), icon: "Zap", behavior: action("now") },
+                  { kind: "item", id: "after", title: messages.message("after"), icon: "Clock", behavior: action("after-turn") },
+                ],
+              }
+            : action("now"),
       };
     });
     if (choices.length) choices.push({ kind: "separator", id: "separator" });
@@ -644,10 +657,36 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
 
   // ---- Accounts -----------------------------------------------------------------------------
 
+  let cooldownTimer: Timer | undefined;
+  function scheduleCooldownRefresh() {
+    clearTimeout(cooldownTimer);
+    if (lifetime.signal.aborted || !accounts) return;
+    const now = Date.now();
+    let earliest = Infinity;
+    for (const account of accounts.accounts) {
+      for (const cooldown of account.cooldowns) {
+        const until = Date.parse(cooldown.until);
+        if (Number.isFinite(until) && until > now && until < earliest) earliest = until;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    const waitMs = Math.min(2_147_483_647, Math.max(250, earliest - now + 250));
+    cooldownTimer = setTimeout(() => {
+      if (lifetime.signal.aborted) return;
+      agents.forEach(renderAccountPill);
+      scheduleCooldownRefresh();
+    }, waitMs);
+  }
+
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
     accounts = next;
+    for (const [agentId, targetId] of scheduledSwitches.entries()) {
+      const target = next.accounts.find((entry) => entry.id === targetId);
+      if (!target || !target.usable || target.status === "signed-out") scheduledSwitches.delete(agentId);
+    }
     agents.forEach(renderAccountPill);
+    scheduleCooldownRefresh();
     // Refresh Orchestrator model lists whenever account membership, sign-in state, or overrides change.
     const nextSignature = next.accounts
       .map((a) => `${a.id}:${a.status}:${a.email ?? ""}:${JSON.stringify(a.orchestratorOverride)}`)
@@ -713,6 +752,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
     orchestratorPills.get(id)?.remove();
     orchestratorPills.delete(id);
     subagentCounts.delete(id);
+    scheduledSwitches.delete(id);
     lastPolledAt.delete(id);
     nativeContext.delete(id);
     contextStore.delete(id);
@@ -727,11 +767,15 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       sessionKey: persistenceSessionKey(row.persistence),
       workspace: row.workspaceId ?? null,
       account: accountIdFromMetadata(row.metadata),
+      pendingAccount: pendingAccountIdFromMetadata(row.metadata),
       running: row.status === "running" || row.status === "initializing",
       model: row.model ?? null,
       title: row.title ?? null,
     };
     const old = agents.get(row.id);
+    if (!member.running || (old && old.account !== member.account) || (old?.pendingAccount && !member.pendingAccount)) {
+      scheduledSwitches.delete(row.id);
+    }
     const sessionChanged = old !== undefined && old.sessionKey !== member.sessionKey;
     // A status change usually means a turn started or ended: context changes then.
     if (!old || sessionChanged || old.running !== member.running) {
@@ -743,6 +787,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       !sessionChanged &&
       old.workspace === member.workspace &&
       old.account === member.account &&
+      old.pendingAccount === member.pendingAccount &&
       old.running === member.running &&
       old.model === member.model &&
       old.title === member.title
@@ -880,8 +925,10 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
             label: curAccount ? nameOf(curAccount.label, curAccount.kind) : current,
             list: list
               .map((account, index) => {
-                const quota = compactQuotaSummary(account, agent.model, client.i18n.locale);
-                const extras = [account.note, quota].filter(Boolean).join(" · ");
+                const unavailable = !account.usable || account.status === "signed-out";
+                const quota = unavailable ? null : compactQuotaSummary(account, agent.model, client.i18n.locale);
+                const status = unavailable ? client.i18n.t(messages, `status.${account.status}`) : null;
+                const extras = [account.note, status, quota].filter(Boolean).join(" · ");
                 return `${index + 1}. ${nameOf(account.label, account.kind)}${extras ? ` (${extras})` : ""}`;
               })
               .join("\n"),
@@ -916,13 +963,15 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
         sessionKey: null,
         workspace: agent.workspaceId ?? null,
         account: accountIdFromMetadata(agent.metadata),
+        pendingAccount: pendingAccountIdFromMetadata(agent.metadata),
         running: agent.status === "running" || agent.status === "initializing",
         model: agent.model ?? null,
         title: agent.title ?? null,
       };
       const input = args.trim();
+      const eff = effectiveOrchestrator(member, state);
+      const scope = eff.isOverride ? { accountId: member.account } : {};
       if (!input) {
-        const eff = effectiveOrchestrator(member, state);
         return notify(
           client.i18n.t(messages, "orchestrator.slashCurrent", {
             planner: eff.savedPlanner ?? client.i18n.t(messages, "orchestrator.default"),
@@ -934,7 +983,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       const presets = resolvePresets(state);
       const preset = presets.find((p) => p.id === lower);
       if (preset) {
-        await chooseOrchestrator(member, { planner: preset.planner, executor: preset.executor });
+        await chooseOrchestrator(member, { ...scope, planner: preset.planner, executor: preset.executor });
         return;
       }
       const [first, ...rest] = input.split(/\s+/);
@@ -965,17 +1014,17 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       if (role) {
         const picked = findVariant(role === "planner" ? state.planners : state.executors);
         if (picked === undefined) return notify(client.i18n.t(messages, "orchestrator.slashNoMatch"));
-        await chooseOrchestrator(member, { [role]: picked });
+        await chooseOrchestrator(member, { ...scope, [role]: picked });
         return;
       }
       const asPlanner = findVariant(state.planners);
       if (asPlanner !== undefined) {
-        await chooseOrchestrator(member, { planner: asPlanner });
+        await chooseOrchestrator(member, { ...scope, planner: asPlanner });
         return;
       }
       const asExecutor = findVariant(state.executors);
       if (asExecutor !== undefined) {
-        await chooseOrchestrator(member, { executor: asExecutor });
+        await chooseOrchestrator(member, { ...scope, executor: asExecutor });
         return;
       }
       notify(client.i18n.t(messages, "orchestrator.slashNoMatch"));
@@ -1007,6 +1056,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       clearTimeout(retry);
       clearTimeout(reconnect);
       clearTimeout(soon);
+      clearTimeout(cooldownTimer);
       clearTimeout(tasksTimer);
       pendingTaskAgents.clear();
       confirmAfterSwitch.clear();
@@ -1026,6 +1076,7 @@ export function observeAgents(client: PluginClientContext, openSubagents: OpenSu
       tasksPills.clear();
       orchestratorPills.clear();
       subagentCounts.clear();
+      scheduledSwitches.clear();
       lastPolledAt.clear();
       sessionGen.clear();
       agents.clear();

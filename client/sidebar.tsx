@@ -14,6 +14,7 @@ import {
   setDefaultAccountRpc,
   type AccountSummary,
   type QuotaBucket,
+  type QuotaGroup,
 } from "../shared/contracts";
 import { percent, relative } from "./format";
 import { displayLabel } from "./labels";
@@ -90,10 +91,20 @@ function PopoverMeter({
       </View>
       <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={5} />
       <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
-        {bucket?.resetTime ? t("resets", { time: relative(bucket.resetTime, now, locale) }) : "\u00a0"}
+        {bucket?.resetTime && !bucket.disabled
+          ? Date.parse(bucket.resetTime) <= now
+            ? t("resetting")
+            : t("resets", { time: relative(bucket.resetTime, now, locale) })
+          : "\u00a0"}
       </Text>
     </View>
   );
+}
+
+function isWindowDisabled(group: QuotaGroup | null, window: string): boolean {
+  if (!group) return false;
+  const matching = group.buckets.filter((bucket) => bucket.window.trim().toLowerCase() === window);
+  return matching.length > 0 && matching.every((bucket) => bucket.disabled);
 }
 
 function PopoverAccountRow({
@@ -362,13 +373,21 @@ export function QuotaSidebarItem({ theme, currentScreen, openPopover }: PluginSi
   const group = account?.quota ? groupForPool(account.quota, "gemini") : null;
   const fiveHour = bucketForWindow(group, "5h");
   const weekly = bucketForWindow(group, "weekly");
+  const fiveHourDisabled = isWindowDisabled(group, "5h");
+  const weeklyDisabled = isWindowDisabled(group, "weekly");
+  const hideFiveHour = fiveHourDisabled && !fiveHour && Boolean(weekly || !weeklyDisabled);
+  const hideWeekly = weeklyDisabled && !weekly && Boolean(fiveHour);
+  const accountUnhealthy = Boolean(account && (!account.usable || account.status === "signed-out"));
   const active = currentScreen?.screenId === "accounts";
-  const describe = (bucket: QuotaBucket | null) =>
-    bucket?.remainingFraction === null || bucket?.remainingFraction === undefined ? "—" : percent(bucket.remainingFraction, locale);
+  const describe = (bucket: QuotaBucket | null, disabled: boolean) =>
+    disabled ? t("off") : bucket?.remainingFraction === null || bucket?.remainingFraction === undefined ? "—" : percent(bucket.remainingFraction, locale);
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={t("sidebar.label", { fiveHour: describe(fiveHour), weekly: describe(weekly) })}
+      accessibilityLabel={t("sidebar.label", {
+        fiveHour: describe(fiveHour, fiveHourDisabled),
+        weekly: describe(weekly, weeklyDisabled),
+      })}
       onPress={() => openPopover(QuotaPopover)}
       style={(state) => ({
         width: "100%",
@@ -386,9 +405,13 @@ export function QuotaSidebarItem({ theme, currentScreen, openPopover }: PluginSi
             : "transparent",
       })}
     >
-      <Icon icon={{ svg: antigravityLogoSvg("sidebar") }} size={ICON_SIZE} color={colors.foregroundMuted} />
-      <Meter colors={colors} label="5H" bucket={fiveHour} locale={locale} />
-      <Meter colors={colors} label="7D" bucket={weekly} locale={locale} />
+      {accountUnhealthy ? (
+        <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
+      ) : (
+        <Icon icon={{ svg: antigravityLogoSvg("sidebar") }} size={ICON_SIZE} color={colors.foregroundMuted} />
+      )}
+      {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} locale={locale} /> : null}
+      {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} locale={locale} /> : null}
     </Pressable>
   );
 }

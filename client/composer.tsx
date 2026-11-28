@@ -1,7 +1,7 @@
 import { useComposer, useTranslation, type PluginComposer } from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
-import { ACCOUNT_METADATA_KEY, AUTO_ACCOUNT_ID, isAntigravityProvider } from "../shared/contracts";
-import { displayLabel } from "./labels";
+import { ACCOUNT_METADATA_KEY, AUTO_ACCOUNT_ID, SYSTEM_ACCOUNT_ID, isAntigravityProvider } from "../shared/contracts";
+import { displayLabel, shortPlan } from "./labels";
 import { messages } from "./messages";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary, pickBestLocal } from "./quota";
 import { useAccounts } from "./useAccounts";
@@ -11,7 +11,18 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
   const { t, locale } = useTranslation(messages);
   if (!data) return null;
   const selected = composer.agent.metadata[ACCOUNT_METADATA_KEY];
-  const activeValue = typeof selected === "string" ? selected : data.defaultAccountId;
+  const hasSelected =
+    typeof selected === "string" &&
+    (selected === AUTO_ACCOUNT_ID || data.accounts.some((account) => account.id === selected));
+  const configuredDefault =
+    data.defaultAccountId === AUTO_ACCOUNT_ID
+      ? null
+      : data.accounts.find((account) => account.id === data.defaultAccountId);
+  const effectiveDefaultId =
+    configuredDefault && (!configuredDefault.usable || configuredDefault.status === "signed-out")
+      ? (data.accounts.find((account) => account.id === SYSTEM_ACCOUNT_ID && account.usable)?.id ?? data.defaultAccountId)
+      : data.defaultAccountId;
+  const activeValue = hasSelected ? selected : effectiveDefaultId;
   const draftModel = composer.agent.model ?? null;
   // Offer usable accounts that are not known to be signed out (keep the currently selected one visible if already picked).
   const selectable = data.accounts.filter(
@@ -31,7 +42,9 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
         : t("auto.noEligible"),
     },
     ...candidates.map((account) => {
+      const name = displayLabel(account.label, t, account.kind);
       const email = account.kind === "profile" && account.status === "signed-out" ? null : account.email;
+      const planTag = shortPlan(account.plan, name);
       const quota = compactQuotaSummary(account, draftModel, locale);
       const cooling = activeCooldownForModel(account, draftModel);
       const supported = accountSupportsModel(account, draftModel);
@@ -40,14 +53,14 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
         quota,
         supported === false ? t("modelUnsupported") : null,
         cooling ? t("coolingShort") : null,
+        planTag,
         email ?? t(`kind.${account.kind}`),
-        account.plan,
       ]
         .filter(Boolean)
         .join(" · ");
       return {
         value: account.id,
-        label: displayLabel(account.label, t, account.kind),
+        label: name,
         description: t("composerDescription", {
           detail,
           status: t(`status.${account.status}`),

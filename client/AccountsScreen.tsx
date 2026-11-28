@@ -399,7 +399,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   options={[
                     { value: AUTO_ACCOUNT_ID, label: t("auto.option") },
                     ...data.accounts
-                      .filter((account) => account.usable)
+                      .filter((account) => account.usable || account.id === data.defaultAccountId)
                       .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) })),
                   ]}
                   onValueChange={(accountId) => {
