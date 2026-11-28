@@ -9,16 +9,20 @@ import { REAL_CLI_DIR, profileCliDir, profileHome } from "./paths";
 /** agy 1.5 keeps Google sign-ins in one OS keyring entry unless it believes it runs over SSH. */
 export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
 
+const IS_WINDOWS = process.platform === "win32";
+
 /**
- * Environment added to an agent session on a profile account. HOME moves agy's data directory and
- * hides the keyring sign-in; SSH_CONNECTION makes agy store its own sign-in in a file inside HOME.
- * ANTIGRAVITY_HOME is ignored by agy, but Paseo's built-in usage source reads it to show the quota
- * of the account the agent runs on.
+ * Environment added to an agent session on a profile account. HOME (and USERPROFILE on Windows)
+ * moves agy's data directory and hides the keyring sign-in; SSH_CONNECTION makes agy store its own
+ * sign-in in a file inside the profile home. ANTIGRAVITY_HOME is ignored by agy, but Paseo's
+ * built-in usage source reads it to show the quota of the account the agent runs on.
  */
 export function sessionEnv(accountId: string, current: Readonly<Record<string, string>>): Record<string, string> {
   if (accountId === SYSTEM_ACCOUNT_ID) return {};
+  const home = profileHome(accountId);
   return {
-    HOME: profileHome(accountId),
+    HOME: home,
+    ...(IS_WINDOWS ? { USERPROFILE: home } : {}),
     SSH_CONNECTION: current.SSH_CONNECTION || FAKE_SSH_CONNECTION,
     ANTIGRAVITY_HOME: profileCliDir(accountId),
   };
@@ -31,7 +35,7 @@ export function commandEnv(accountId: string): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
   Object.assign(env, sessionEnv(accountId, base));
   // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
-  env.BROWSER = "/usr/bin/false";
+  env.BROWSER = IS_WINDOWS ? "cmd /c exit 1" : "/usr/bin/false";
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   return env;
 }
