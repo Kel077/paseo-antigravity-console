@@ -354,7 +354,8 @@ export function createSubagentViews(client: PluginClientContext) {
     const { t } = useTranslation(messages);
     const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
     const check = item.data;
-    const killed = check.action === "kill" || check.action === "kill_all";
+    const killed = check.action === "kill" || check.action === "kill_all" || check.action === "swarm_kill";
+    const namedOnly = killed || check.action === "swarm_model" || check.action === "swarm_title";
     const title =
       check.action === "kill_all"
         ? check.states.length > 0
@@ -364,15 +365,23 @@ export function createSubagentViews(client: PluginClientContext) {
           ? t("subagents.check.kill", { count: check.states.length })
           : check.action === "list"
             ? t("subagents.check.list")
-            : t("subagents.check.other", { action: check.action });
+            : check.action === "swarm_status"
+              ? t("subagents.check.swarmStatus")
+              : check.action === "swarm_kill"
+                ? t("subagents.check.swarmKill")
+                : check.action === "swarm_model"
+                  ? t("subagents.check.swarmModel")
+                  : check.action === "swarm_title"
+                    ? t("subagents.check.swarmTitle")
+                    : t("subagents.check.other", { action: check.action });
     const counts = new Map<string, number>();
-    if (!killed) for (const entry of check.states) counts.set(entry.state, (counts.get(entry.state) ?? 0) + 1);
+    if (!namedOnly) for (const entry of check.states) counts.set(entry.state, (counts.get(entry.state) ?? 0) + 1);
     const chips = [...counts].map(([state, count]) => {
       const known = (["running", "done", "stopped", "failed", "idle"] as const).find((value) => value === state);
       const label = known ? t(`subagents.state.${known}`) : state;
       return { raw: state, state: known ?? "idle", text: `${count} ${label}` };
     });
-    const names = killed
+    const names = namedOnly
       ? check.states
           .map((entry) => entry.role ?? (entry.id.startsWith("#") ? "" : entry.id.slice(0, 8)))
           .filter(Boolean)
@@ -395,7 +404,19 @@ export function createSubagentViews(client: PluginClientContext) {
           backgroundColor: (pressState as { hovered?: boolean }).hovered ? tint(colors.foreground, 0.05) : "transparent",
         })}
       >
-        <Icon name={killed ? "OctagonX" : "ListChecks"} size={12} color={colors.foregroundMuted} />
+        <Icon
+          name={
+            killed
+              ? "OctagonX"
+              : check.action === "swarm_model"
+                ? "Cpu"
+                : check.action === "swarm_title"
+                  ? "Tag"
+                  : "ListChecks"
+          }
+          size={12}
+          color={colors.foregroundMuted}
+        />
         <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
           {title}
         </Text>

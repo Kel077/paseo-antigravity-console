@@ -71,8 +71,35 @@ interface Child {
   role: string | null;
   type: string | null;
   task: string;
-  /** Set when the parent stopped it with `manage_subagents` (`kill` or `kill_all`). */
+  model?: string | null;
+  /** Set when the parent stopped it with `manage_subagents` (`kill`/`kill_all`) or `swarm` (`kill`) or disk state. */
   killedAt: string | null;
+  /** Swarm member state from `swarm/members.json` (e.g. "waiting", "working", "stopped", "killed"). */
+  swarmState?: string | null;
+  /** True when `agy`'s own `.system_generated/swarm/members.json` or `.system_generated/subagents/<id>.json` lists it. */
+  verifiedByDisk?: boolean;
+}
+
+export interface SwarmAddedWorker {
+  id: string;
+  name: string | null;
+  model: string | null;
+}
+
+export interface SwarmMemberInfo {
+  id: string;
+  name: string;
+  role: string | null;
+  model: string | null;
+  killed: boolean;
+  state: string | null;
+}
+
+export interface DiskSubagentDescriptor {
+  id: string;
+  role: string | null;
+  type: string | null;
+  killed: boolean;
 }
 
 interface CachedLog {
@@ -122,6 +149,250 @@ function logPath(conversationId: string): string {
 
 function inboxDir(conversationId: string): string {
   return path.join(brainDir(conversationId), ".system_generated", "messages");
+}
+
+function subagentsDir(conversationId: string): string {
+  return path.join(brainDir(conversationId), ".system_generated", "subagents");
+}
+
+/** Extracts spawned worker IDs/names/models from a `swarm` (`action: "add"`) tool result. */
+export function parseSwarmAddOutput(content: string): SwarmAddedWorker[] {
+  const cleaned = stripTimes(content);
+  const results: SwarmAddedWorker[] = [];
+  const seen = new Set<string>();
+  const addWorker = (rawId: unknown, rawName: unknown, rawModel: unknown) => {
+    if (typeof rawId !== "string") return;
+    const id = rawId.trim();
+    if (!UUID.test(id)) return;
+    const key = id.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({
+      id,
+      name: typeof rawName === "string" && rawName.trim() ? rawName.trim() : null,
+      model: typeof rawModel === "string" && rawModel.trim() ? rawModel.trim() : null,
+    });
+  };
+  const visitRecord = (entry: unknown, fallbackName?: string) => {
+    if (!entry || typeof entry !== "object") return;
+    const rec = entry as Record<string, unknown>;
+    const id = rec.conversation_id ?? rec.conversationId;
+    if (typeof id === "string") {
+      addWorker(id, rec.name ?? fallbackName, rec.model);
+    }
+  };
+  const visitPayload = (parsed: unknown) => {
+    if (!parsed || typeof parsed !== "object") return;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) visitRecord(item);
+      return;
+    }
+    const obj = parsed as Record<string, unknown>;
+    visitRecord(obj);
+    for (const listKey of ["added", "workers", "members", "spawned"] as const) {
+      const container = obj[listKey];
+      if (Array.isArray(container)) {
+        for (const item of container) visitRecord(item);
+      } else if (container && typeof container === "object") {
+        for (const [key, value] of Object.entries(container as Record<string, unknown>)) {
+          visitRecord(value, key);
+        }
+      }
+    }
+  };
+
+  const firstObj = cleaned.indexOf("{");
+  const firstArr = cleaned.indexOf("[");
+  const start = firstObj >= 0 && (firstArr < 0 || firstObj < firstArr) ? firstObj : firstArr;
+  if (start >= 0) {
+    const closeChar = cleaned[start] === "{" ? "}" : "]";
+    const end = cleaned.lastIndexOf(closeChar);
+    if (end > start) {
+      try {
+        visitPayload(JSON.parse(cleaned.slice(start, end + 1)));
+      } catch {
+        // Fall through to regex extraction for truncated outputs.
+      }
+    }
+  }
+  if (results.length === 0) {
+    const re = /"conversation_?[iI]d"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(cleaned)) !== null) {
+      addWorker(match[1], null, null);
+    }
+  }
+  return results;
+}
+
+/** Parses `brain/<parentId>/.system_generated/swarm/members.json`. */
+export function parseSwarmMembersJson(raw: string, selfId: string): Map<string, SwarmMemberInfo> {
+  const result = new Map<string, SwarmMemberInfo>();
+  const selfLower = selfId.toLowerCase();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return result;
+  }
+  if (!parsed || typeof parsed !== "object") return result;
+  const members = (parsed as { members?: unknown }).members;
+  const entries: Array<[string, unknown]> = Array.isArray(members)
+    ? members.map((entry) => [
+        entry && typeof entry === "object" && typeof (entry as { name?: unknown }).name === "string"
+          ? ((entry as { name: string }).name)
+          : "",
+        entry,
+      ])
+    : members && typeof members === "object"
+      ? Object.entries(members as Record<string, unknown>)
+      : [];
+  for (const [rosterKey, value] of entries) {
+    if (!value || typeof value !== "object") continue;
+    const rec = value as Record<string, unknown>;
+    const rawId = rec.conversation_id ?? rec.conversationId;
+    if (typeof rawId !== "string" || !UUID.test(rawId.trim())) continue;
+    const id = rawId.trim();
+    if (id.toLowerCase() === selfLower) continue;
+    const name =
+      (typeof rec.name === "string" && rec.name.trim()) ||
+      (rosterKey.trim() || "");
+    const rawRole = typeof rec.role === "string" && rec.role.trim() ? rec.role.trim() : null;
+    const model = typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : null;
+    const rawState = [rec.state, rec.phase, rec.desired_state]
+      .find((item): item is string => typeof item === "string" && item.trim().length > 0)
+      ?.trim()
+      .toLowerCase() ?? null;
+    const killed =
+      rec.killed === true ||
+      (typeof rec.killed === "string" && rec.killed.trim().length > 0 && rec.killed !== "false") ||
+      rawState === "killed";
+    result.set(id.toLowerCase(), {
+      id,
+      name: name || rawRole || id.slice(0, 8),
+      role: name || rawRole,
+      model,
+      killed,
+      state: rawState,
+    });
+  }
+  return result;
+}
+
+/** Parses `brain/<parentId>/.system_generated/subagents/<childId>.json`. */
+export function parseSubagentDescriptorJson(raw: string, selfId: string): DiskSubagentDescriptor | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const rec = parsed as Record<string, unknown>;
+  const rawId = rec.conversationId ?? rec.conversation_id;
+  if (typeof rawId !== "string" || !UUID.test(rawId.trim())) return null;
+  const id = rawId.trim();
+  if (id.toLowerCase() === selfId.toLowerCase()) return null;
+  const desc = rec.subagentDescriptor && typeof rec.subagentDescriptor === "object"
+    ? (rec.subagentDescriptor as Record<string, unknown>)
+    : null;
+  const role = typeof desc?.role === "string" && desc.role.trim() ? desc.role.trim() : null;
+  const type = typeof desc?.typeName === "string" && desc.typeName.trim() ? desc.typeName.trim() : null;
+  const state = typeof rec.state === "string" ? rec.state : "";
+  const killed = /KILLED|STOPPED|TERMINATED/i.test(state);
+  return { id, role, type, killed };
+}
+
+async function readSwarmMembers(conversationId: string, budget?: ScanBudget): Promise<Map<string, SwarmMemberInfo>> {
+  if (budget && !spend(budget, "lstatsLeft", 12)) return new Map();
+  try {
+    const raw = await readSafeRelativeFile(
+      brainDir(conversationId),
+      [".system_generated", "swarm", "members.json"],
+      MAX_ARTIFACT_BYTES,
+      { allowDotSegments: true, rejectIfTooLarge: true },
+    );
+    if (raw.tooLarge) return new Map();
+    return parseSwarmMembersJson(raw.buffer.toString("utf8"), conversationId);
+  } catch {
+    return new Map();
+  }
+}
+
+async function readSwarmPlanTasks(conversationId: string, budget?: ScanBudget): Promise<Map<string, string>> {
+  const tasks = new Map<string, string>();
+  if (budget && !spend(budget, "lstatsLeft", 12)) return tasks;
+  try {
+    const raw = await readSafeRelativeFile(
+      brainDir(conversationId),
+      [".system_generated", "swarm", "plan.json"],
+      MAX_ARTIFACT_BYTES,
+      { allowDotSegments: true, rejectIfTooLarge: true },
+    );
+    if (raw.tooLarge) return tasks;
+    const parsed = JSON.parse(raw.buffer.toString("utf8")) as { tasks?: unknown };
+    if (parsed?.tasks && typeof parsed.tasks === "object" && !Array.isArray(parsed.tasks)) {
+      for (const [name, desc] of Object.entries(parsed.tasks as Record<string, unknown>)) {
+        if (typeof desc === "string" && desc.trim()) tasks.set(name.trim(), desc.trim());
+      }
+    }
+  } catch {
+    // Plan file is optional.
+  }
+  return tasks;
+}
+
+async function readSubagentDescriptors(conversationId: string, budget?: ScanBudget): Promise<Map<string, DiskSubagentDescriptor>> {
+  const result = new Map<string, DiskSubagentDescriptor>();
+  if (budget && !spend(budget, "dirsLeft")) return result;
+  const entries = await fs.opendir(subagentsDir(conversationId)).catch(() => null);
+  if (!entries) return result;
+  let reads = 0;
+  for await (const { name } of entries) {
+    if (reads >= 64) break;
+    if (budget && (!spend(budget, "entriesLeft") || budget.lstatsLeft < 80)) break;
+    if (!name.endsWith(".json")) continue;
+    const stem = name.slice(0, -5);
+    if (!UUID.test(stem)) continue;
+    if (budget && !spend(budget, "lstatsLeft", 12)) break;
+    reads += 1;
+    try {
+      const raw = await readSafeRelativeFile(
+        brainDir(conversationId),
+        [".system_generated", "subagents", name],
+        MAX_ARTIFACT_BYTES,
+        { allowDotSegments: true, rejectIfTooLarge: true },
+      );
+      if (raw.tooLarge) continue;
+      const descriptor = parseSubagentDescriptorJson(raw.buffer.toString("utf8"), conversationId);
+      if (descriptor) result.set(descriptor.id.toLowerCase(), descriptor);
+    } catch {
+      // Skip unreadable descriptor.
+    }
+  }
+  return result;
+}
+
+/** Fast targeted check confirming whether `parentId`'s `.system_generated/` runtime files list `childId`. */
+async function hasDiskChildRecord(parentId: string, childId: string, budget?: ScanBudget): Promise<boolean> {
+  if (!UUID.test(childId) || childId.toLowerCase() === parentId.toLowerCase()) return false;
+  if (budget && !spend(budget, "lstatsLeft", 12)) return false;
+  try {
+    const raw = await readSafeRelativeFile(
+      brainDir(parentId),
+      [".system_generated", "subagents", `${childId}.json`],
+      MAX_ARTIFACT_BYTES,
+      { allowDotSegments: true, rejectIfTooLarge: true },
+    );
+    if (!raw.tooLarge) {
+      const descriptor = parseSubagentDescriptorJson(raw.buffer.toString("utf8"), parentId);
+      if (descriptor && descriptor.id.toLowerCase() === childId.toLowerCase()) return true;
+    }
+  } catch {
+    // Try swarm/members.json next.
+  }
+  const members = await readSwarmMembers(parentId, budget);
+  return members.has(childId.toLowerCase());
 }
 
 /**
@@ -298,16 +569,27 @@ export class SubagentReader {
    * Reads a conversation log incrementally. agy appends a line per step and rewrites a step's line
    * while it runs, so reading resumes at the earliest step that may still change.
    */
-  private async rows(conversationId: string, parentId?: string, isCurrent?: () => boolean): Promise<{ rows: Row[]; mtimeMs: number } | null> {
+  private async rows(
+    conversationId: string,
+    parentId?: string,
+    isCurrent?: () => boolean,
+    diskVerified = false,
+  ): Promise<{ rows: Row[]; mtimeMs: number } | null> {
     return withSafeRelativeFile(brainDir(conversationId), [".system_generated", "logs", "transcript.jsonl"], true,
-      (handle) => this.readLog(handle, conversationId, parentId, isCurrent)).catch(() => null);
+      (handle) => this.readLog(handle, conversationId, parentId, isCurrent, diskVerified)).catch(() => null);
   }
 
-  private async readLog(handle: fs.FileHandle, conversationId: string, parentId?: string, isCurrent?: () => boolean) {
+  private async readLog(
+    handle: fs.FileHandle,
+    conversationId: string,
+    parentId?: string,
+    isCurrent?: () => boolean,
+    diskVerified = false,
+  ) {
     const file = logPath(conversationId);
     const stat = await handle.stat();
     if (this.disposed || isCurrent?.() === false) return null;
-    if (parentId && !await hasParentHeader(handle, parentId)) return null;
+    if (parentId && !await verifyChildHandle(handle, parentId, diskVerified)) return null;
     const previous = this.logs.get(file);
     let cached: CachedLog | undefined;
     if (previous?.dev === stat.dev && previous.ino === stat.ino) {
@@ -349,62 +631,189 @@ export class SubagentReader {
   }
 
   /**
-   * The children a conversation created, with the role and task it gave each. Each tool call of a
-   * response gets one result line, in call order, before the next response; an `invoke_subagent`
-   * result names the conversation it created.
+   * The children a conversation created (classic `invoke_subagent` subagents and native `/swarm`
+   * workers), merged from the parent's transcript and `agy`'s on-disk `.system_generated/` records.
    */
-  private async children(conversationId: string, parentId?: string, isCurrent?: () => boolean, knownLog?: { rows: Row[] }): Promise<Child[]> {
-    const log = knownLog ?? await this.rows(conversationId, parentId, isCurrent);
-    if (!log) return [];
+  private async children(
+    conversationId: string,
+    parentId?: string,
+    isCurrent?: () => boolean,
+    knownLog?: { rows: Row[] },
+    budget?: ScanBudget,
+    diskVerifiedParent = false,
+  ): Promise<Child[]> {
+    const log = knownLog ?? await this.rows(conversationId, parentId, isCurrent, diskVerifiedParent);
     const found: Child[] = [];
-    const seenIds = new Set<string>();
+    const byId = new Map<string, Child>();
+    const idByRosterName = new Map<string, string>();
     const killed = new Map<string, string>();
+    const killedNames = new Map<string, string>();
     const listed = new Map<string, { role: string | null; type: string | null }>();
-    let queue: ToolCall[] = [];
-    for (const row of log.rows) {
-      if (row.type === "PLANNER_RESPONSE") {
-        // A result that never arrived must not shift the next response's pairing.
-        queue = [...(row.tool_calls ?? [])];
-        for (const call of queue) {
-          if (call.name !== "manage_subagents") continue;
-          const action = argText(call, "Action");
-          const at = row.created_at ?? "";
-          if (action === "kill") {
-            const ids = argValue(call.args?.ConversationIds);
-            for (const id of Array.isArray(ids) ? ids : []) {
-              if (typeof id === "string") killed.set(id, at);
-            }
-          } else if (action === "kill_all") {
-            // Every subagent spawned before this `kill_all` call was terminated.
-            for (const child of found) {
-              if (!killed.has(child.id)) killed.set(child.id, at);
+    const selfLower = conversationId.toLowerCase();
+
+    if (log) {
+      let queue: ToolCall[] = [];
+      for (const row of log.rows) {
+        if (row.type === "PLANNER_RESPONSE") {
+          // A result that never arrived must not shift the next response's pairing.
+          queue = [...(row.tool_calls ?? [])];
+          for (const call of queue) {
+            const at = row.created_at ?? "";
+            if (call.name === "manage_subagents") {
+              const action = argText(call, "Action");
+              if (action === "kill") {
+                const ids = argValue(call.args?.ConversationIds);
+                for (const id of Array.isArray(ids) ? ids : []) {
+                  if (typeof id === "string") killed.set(id.toLowerCase(), at);
+                }
+              } else if (action === "kill_all") {
+                // Every subagent spawned before this `kill_all` call was terminated.
+                for (const child of found) {
+                  if (!killed.has(child.id.toLowerCase())) killed.set(child.id.toLowerCase(), at);
+                }
+              }
+            } else if (call.name === "swarm") {
+              const action = argText(call, "action");
+              if (action === "kill") {
+                const name = argText(call, "name");
+                if (name) killedNames.set(name.toLowerCase(), at);
+              }
             }
           }
+          continue;
         }
-        continue;
+        if (row.type !== "GENERIC") continue;
+        const call = queue.shift();
+        if (!call || !row.content) continue;
+        if (call.name === "manage_subagents") {
+          for (const [id, entry] of listedRoles(row.content)) listed.set(id.toLowerCase(), entry);
+          continue;
+        }
+        if (call.name === "invoke_subagent") {
+          const id = CREATED_ID.exec(row.content)?.[1];
+          if (!id || !UUID.test(id)) continue;
+          const key = id.toLowerCase();
+          if (key === selfLower || byId.has(key)) continue;
+          const child: Child = {
+            id,
+            role: argText(call, "Role"),
+            type: argText(call, "TypeName"),
+            task: argText(call, "Prompt") ?? "",
+            killedAt: null,
+          };
+          byId.set(key, child);
+          found.push(child);
+          continue;
+        }
+        if (call.name === "swarm" && argText(call, "action") === "add") {
+          const added = parseSwarmAddOutput(row.content);
+          const baseName = argText(call, "name");
+          const brief = argText(call, "brief") ?? "";
+          const reqModel = argText(call, "model");
+          const rawTasks = argValue(call.args?.tasks);
+          const taskList = Array.isArray(rawTasks)
+            ? rawTasks.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+            : [];
+          added.forEach((worker, index) => {
+            const key = worker.id.toLowerCase();
+            if (key === selfLower) return;
+            const resolvedName = worker.name ?? (added.length > 1 && baseName ? `${baseName}-${index + 1}` : baseName);
+            const slice = taskList[index]?.trim();
+            const task = slice ? (brief ? `${slice} — ${brief}` : slice) : brief;
+            if (resolvedName) idByRosterName.set(resolvedName.toLowerCase(), key);
+            const existing = byId.get(key);
+            if (existing) {
+              existing.role ??= resolvedName;
+              existing.type ??= "swarm";
+              existing.model ??= worker.model ?? reqModel;
+              if (!existing.task && task) existing.task = task;
+              return;
+            }
+            const child: Child = {
+              id: worker.id,
+              role: resolvedName,
+              type: "swarm",
+              task,
+              model: worker.model ?? reqModel,
+              killedAt: null,
+            };
+            byId.set(key, child);
+            found.push(child);
+          });
+        }
       }
-      if (row.type !== "GENERIC") continue;
-      const call = queue.shift();
-      if (!call || !row.content) continue;
-      if (call.name === "manage_subagents") {
-        for (const [id, entry] of listedRoles(row.content)) listed.set(id, entry);
-        continue;
-      }
-      if (call.name !== "invoke_subagent") continue;
-      const id = CREATED_ID.exec(row.content)?.[1];
-      if (!id || !UUID.test(id) || seenIds.has(id)) continue;
-      seenIds.add(id);
-      found.push({
-        id,
-        role: argText(call, "Role"),
-        type: argText(call, "TypeName"),
-        task: argText(call, "Prompt") ?? "",
-        killedAt: null,
-      });
     }
+
+    // Merge authoritative on-disk runtime descriptors (`swarm/members.json` and `.system_generated/subagents/*.json`).
+    const [swarmMembers, descriptors] = await Promise.all([
+      readSwarmMembers(conversationId, budget),
+      readSubagentDescriptors(conversationId, budget),
+    ]);
+    const planTasks = swarmMembers.size > 0 ? await readSwarmPlanTasks(conversationId, budget) : new Map<string, string>();
+
+    for (const [key, member] of swarmMembers) {
+      if (key === selfLower) continue;
+      idByRosterName.set(member.name.toLowerCase(), key);
+      const planTask = planTasks.get(member.name) ?? "";
+      const existing = byId.get(key);
+      if (existing) {
+        existing.verifiedByDisk = true;
+        existing.role ??= member.role;
+        existing.type ??= "swarm";
+        existing.model ??= member.model;
+        existing.swarmState = member.state;
+        if (!existing.task && planTask) existing.task = planTask;
+        if (member.killed && existing.killedAt === null) existing.killedAt = "";
+      } else {
+        const child: Child = {
+          id: member.id,
+          role: member.role,
+          type: "swarm",
+          task: planTask,
+          model: member.model,
+          killedAt: member.killed ? "" : null,
+          swarmState: member.state,
+          verifiedByDisk: true,
+        };
+        byId.set(key, child);
+        found.push(child);
+      }
+    }
+
+    for (const [key, desc] of descriptors) {
+      if (key === selfLower) continue;
+      const existing = byId.get(key);
+      if (existing) {
+        existing.verifiedByDisk = true;
+        existing.role ??= desc.role;
+        existing.type ??= desc.type;
+        if (desc.killed && existing.killedAt === null) existing.killedAt = "";
+      } else {
+        const child: Child = {
+          id: desc.id,
+          role: desc.role,
+          type: desc.type,
+          task: "",
+          killedAt: desc.killed ? "" : null,
+          verifiedByDisk: true,
+        };
+        byId.set(key, child);
+        found.push(child);
+      }
+    }
+
+    for (const [rosterName, at] of killedNames) {
+      const targetKey = idByRosterName.get(rosterName);
+      if (targetKey && !killed.has(targetKey)) killed.set(targetKey, at);
+    }
+
     for (const child of found) {
-      if (killed.has(child.id)) child.killedAt = killed.get(child.id) ?? "";
-      const entry = listed.get(child.id);
+      const key = child.id.toLowerCase();
+      if (killed.has(key)) child.killedAt = killed.get(key) ?? "";
+      else if (child.role && killedNames.has(child.role.toLowerCase())) {
+        child.killedAt = killedNames.get(child.role.toLowerCase()) ?? "";
+      }
+      const entry = listed.get(key);
       child.role ??= entry?.role ?? null;
       child.type ??= entry?.type ?? null;
     }
@@ -488,12 +897,20 @@ export class SubagentReader {
     );
     // A tool error is routine; an error in the model's own step ends the run.
     const failed = Boolean(last && (last.type?.includes("ERROR") || (last.status === "ERROR" && last.type !== "GENERIC")));
+    const waitingOnBoard =
+      lastCall?.name === "swarm_wait" &&
+      ((last?.type === "GENERIC" && last.status === "RUNNING") ||
+        (last?.type === "PLANNER_RESPONSE" && last.status === "DONE"));
     let state: SubagentState;
     let phase: "thinking" | "tool" | null = null;
     if (child.killedAt !== null && !(finalAnswer && reportedCurrentTurn)) state = "stopped";
-    else if (!last) state = parentClosed ? "stopped" : "running";
-    else if (last.status === "CANCELED" || last.status === "INTERRUPTED") state = "stopped";
+    else if (!last) {
+      if (child.swarmState === "stopped" || child.swarmState === "killed" || parentClosed) state = "stopped";
+      else if (child.swarmState === "waiting") state = "idle";
+      else state = "running";
+    } else if (last.status === "CANCELED" || last.status === "INTERRUPTED") state = "stopped";
     else if (failed) state = "failed";
+    else if (waitingOnBoard) state = parentClosed ? "stopped" : "idle";
     else if (finalAnswer) state = reportedCurrentTurn ? "done" : parentClosed ? "stopped" : "idle";
     else {
       state = "running";
@@ -510,20 +927,23 @@ export class SubagentReader {
       activity = desc ? `${lastCall.name} · ${desc}` : lastCall.name;
     }
     const updatedAt = last?.created_at ?? (touched ? new Date(touched).toISOString() : null);
+    const firstSysMsg = messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "");
+    const isSwarmNudge = /^\[swarm\]\s+new board message/i.test(firstSysMsg);
+    const task = oneLine(isSwarmNudge ? child.task || firstSysMsg : firstSysMsg || child.task, 600);
     return {
       id: child.id,
       parentId,
       depth,
       role: child.role,
       type: child.type,
-      // The child's own first message holds the whole task; the parent's call may be cut short.
-      task: oneLine(messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "") || child.task, 600),
+      // Prefer the worker brief over a generic `[swarm] new board message` wake nudge.
+      task,
       state,
       phase,
       activity,
       steps: rows.length,
       tools,
-      model,
+      model: model ?? child.model ?? null,
       inputTokens: input,
       outputTokens: output,
       cachedTokens: cached,
@@ -542,22 +962,44 @@ export class SubagentReader {
     isCurrent: () => boolean,
     budget?: ScanBudget,
     knownLog?: { rows: Row[]; mtimeMs: number },
+    visited: Set<string> = new Set([conversationId.toLowerCase()]),
+    diskVerifiedParent = false,
   ): Promise<void> {
     if (depth > MAX_DEPTH || !isCurrent()) return;
     if (!knownLog && budget && !spend(budget, "lstatsLeft", 12)) return;
-    const children = await this.children(conversationId, parentId, isCurrent, knownLog);
+    const children = await this.children(conversationId, parentId, isCurrent, knownLog, budget, diskVerifiedParent);
     if (!children.length) return;
     const inbox = await this.reports(conversationId, budget);
     for (const child of children) {
-      // Only a conversation whose first message came from this parent is its child.
       if (!isCurrent()) return;
+      const key = child.id.toLowerCase();
+      if (visited.has(key)) continue;
+      visited.add(key);
       // Keep enough budget for verifying ownership and walking the actual artifacts.
       if (budget && (budget.lstatsLeft < 80 || !spend(budget, "lstatsLeft", 14))) break;
-      const own = await this.rows(child.id, conversationId, isCurrent);
-      if (!own) continue;
+      let own = await this.rows(child.id, conversationId, isCurrent, Boolean(child.verifiedByDisk));
+      if (!own) {
+        if (!child.verifiedByDisk) continue;
+        // Allow freshly spawned disk-verified swarm/subagent workers whose transcript file does not exist yet,
+        // while still rejecting any existing transcript that failed ownership verification.
+        const exists = await fs.lstat(logPath(child.id)).then(() => true, () => false);
+        if (exists) continue;
+        own = { rows: [], mtimeMs: Date.now() };
+      }
       const summary = await this.summarize(child, conversationId, depth, inbox.get(child.id), parentClosed, own);
       out.push(summary);
-      await this.collect(child.id, depth + 1, parentClosed || summary.state === "stopped", out, conversationId, isCurrent, budget, own);
+      await this.collect(
+        child.id,
+        depth + 1,
+        parentClosed || summary.state === "stopped",
+        out,
+        conversationId,
+        isCurrent,
+        budget,
+        own,
+        visited,
+        Boolean(child.verifiedByDisk),
+      );
     }
   }
 
@@ -648,8 +1090,20 @@ export class SubagentReader {
     }
     for (const entry of chain.reverse()) {
       if (budget && !spend(budget, "lstatsLeft", 12)) return false;
-      const verified = await withSafeRelativeFile(brainDir(entry.id), [".system_generated", "logs", "transcript.jsonl"],
-        true, (handle) => hasParentHeader(handle, entry.parentId)).catch(() => false);
+      const diskVerified = await hasDiskChildRecord(entry.parentId, entry.id, budget);
+      let verified = false;
+      try {
+        verified = await withSafeRelativeFile(
+          brainDir(entry.id),
+          [".system_generated", "logs", "transcript.jsonl"],
+          true,
+          (handle) => verifyChildHandle(handle, entry.parentId, diskVerified),
+        );
+      } catch (error) {
+        if (diskVerified && (error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          verified = true;
+        }
+      }
       if (!verified) return false;
     }
     return (await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId === rootId;
@@ -768,8 +1222,9 @@ export class SubagentReader {
     if (!summary || !list.conversationId || !await this.isVerifiedChild(paseo, agentId, subagentId, undefined, list.conversationId, list)) {
       return { summary: null, entries: [], report: null, artifacts: [], truncated: false };
     }
+    const diskVerified = await hasDiskChildRecord(summary.parentId, subagentId);
     const [log, inbox, artifacts] = await Promise.all([
-      this.rows(subagentId, summary.parentId),
+      this.rows(subagentId, summary.parentId, undefined, diskVerified),
       this.reports(summary.parentId),
       listArtifacts(subagentId),
     ]);
@@ -780,6 +1235,7 @@ export class SubagentReader {
     const entries: TranscriptEntry[] = [];
     const open: TranscriptEntry["tools"] = [];
     let report: string | null = null;
+    let swarmReport: string | null = null;
     for (const row of rows) {
       if (row.type === "SYSTEM_MESSAGE" || row.type === "USER_INPUT") {
         entries.push({
@@ -798,6 +1254,13 @@ export class SubagentReader {
           const recipient = argText(call, "Recipient");
           if (call.name === "send_message" && (!recipient || recipient === summary.parentId)) {
             report = argText(call, "Message") ?? report;
+          } else if (call.name === "post_message") {
+            const posted =
+              argText(call, "message") ??
+              argText(call, "content") ??
+              argText(call, "text") ??
+              argText(call, "body");
+            if (posted) swarmReport = posted;
           }
           return { name: call.name, summary: describeCall(call), output: null, failed: false };
         });
@@ -842,7 +1305,7 @@ export class SubagentReader {
       summary,
       // Keep the task when only the latest steps fit.
       entries: truncated ? [...(task ? [task] : []), ...entries.slice(-(MAX_ENTRIES - 1))] : entries,
-      report: full ?? report,
+      report: full ?? report ?? swarmReport,
       artifacts,
       truncated,
     };
@@ -1002,9 +1465,12 @@ class LargeRowParser {
   }
 }
 
-async function hasParentHeader(handle: fs.FileHandle, parentId: string) {
+async function verifyChildHandle(handle: fs.FileHandle, parentId: string, diskVerified = false) {
   const head = await readTranscriptHeadFromHandle(handle);
-  return head.complete && head.sender === parentId.toLowerCase();
+  const expected = parentId.toLowerCase();
+  if (head.complete && head.sender === expected) return true;
+  if (diskVerified && head.type !== "USER_INPUT" && (!head.sender || head.sender === expected)) return true;
+  return false;
 }
 
 /** Reuse a single positional read buffer. Promote only oversized lines to the projection parser. */

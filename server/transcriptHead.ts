@@ -9,6 +9,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SYSTEM_HEADER_RE =
   /^\s*(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user\. It is provided by the system as important information to pay attention to\.\s*)?(?:<SYSTEM_MESSAGE>\s*)?\[Message\]\s+([^\r\n]*)/;
 const SENDER_RE = /(?:^|\s)sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s|$)/i;
+const SYSTEM_SENDER_RE = /(?:^|\s)sender=system(?=\s|$)/i;
+const SWARM_MESSAGE_RE = /\[swarm\]|<swarm_worker>/i;
 
 export interface TranscriptHeadInfo {
   /** True when the decisive first USER_INPUT or SYSTEM_MESSAGE record was completely read. */
@@ -17,8 +19,10 @@ export interface TranscriptHeadInfo {
   type: string | null;
   /** Delegating parent conversation UUID when the first message is a valid SYSTEM_MESSAGE delegation. */
   sender: string | null;
-  /** True iff the decisive record is a SYSTEM_MESSAGE with a structured `[Message] ... sender=<uuid>` header. */
+  /** True iff the decisive record is a SYSTEM_MESSAGE delegation or a swarm worker wake notification. */
   isSubagent: boolean;
+  /** True when a leading SYSTEM_MESSAGE is a `[swarm]` worker notification (`sender=system`). */
+  isSwarmWorker: boolean;
 }
 
 /**
@@ -33,6 +37,15 @@ export function extractDelegationSender(type: string | null, contentPrefix: stri
   const meta = headerLine.split(/(?:^|\s)content=/, 1)[0] ?? "";
   const sender = SENDER_RE.exec(meta)?.[1]?.toLowerCase() ?? null;
   return sender && UUID_RE.test(sender) ? sender : null;
+}
+
+/** True when a SYSTEM_MESSAGE is a `/swarm` board wake notification sent by `sender=system`. */
+export function isSwarmSystemMessage(type: string | null, contentPrefix: string | null): boolean {
+  if (type !== "SYSTEM_MESSAGE" || !contentPrefix) return false;
+  const headerLine = SYSTEM_HEADER_RE.exec(contentPrefix)?.[1];
+  if (!headerLine) return false;
+  const meta = headerLine.split(/(?:^|\s)content=/, 1)[0] ?? "";
+  return SYSTEM_SENDER_RE.test(meta) && SWARM_MESSAGE_RE.test(contentPrefix);
 }
 
 interface LineParser {
@@ -284,7 +297,7 @@ export async function readTranscriptHead(filePath: string): Promise<TranscriptHe
   try {
     fh = await fs.open(filePath, "r");
   } catch {
-    return { complete: false, type: null, sender: null, isSubagent: false };
+    return { complete: false, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
   }
 
   try {
@@ -299,20 +312,44 @@ export async function readTranscriptHeadFromHandle(fh: fs.FileHandle): Promise<T
   const decoder = new StringDecoder("utf8");
   let offset = 0;
   let linesScanned = 0;
+  let sawSwarmSystem = false;
   let parser = createTopLevelLineParser();
+
+  const swarmFallback = (): TranscriptHeadInfo => ({
+    complete: true,
+    type: "SYSTEM_MESSAGE",
+    sender: null,
+    isSubagent: true,
+    isSwarmWorker: true,
+  });
 
   const evaluateCompletedLine = (): TranscriptHeadInfo | null => {
     if (!parser.sawNonWs) return null;
     if (!parser.complete) {
-      return { complete: false, type: null, sender: null, isSubagent: false };
+      return sawSwarmSystem
+        ? swarmFallback()
+        : { complete: false, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
     }
     const type = parser.type;
     if (type === "USER_INPUT") {
-      return { complete: true, type: "USER_INPUT", sender: null, isSubagent: false };
+      return sawSwarmSystem
+        ? swarmFallback()
+        : { complete: true, type: "USER_INPUT", sender: null, isSubagent: false, isSwarmWorker: false };
     }
     if (type === "SYSTEM_MESSAGE") {
       const sender = extractDelegationSender(type, parser.content);
-      return { complete: true, type: "SYSTEM_MESSAGE", sender, isSubagent: sender !== null };
+      if (sender !== null) {
+        return { complete: true, type: "SYSTEM_MESSAGE", sender, isSubagent: true, isSwarmWorker: sawSwarmSystem };
+      }
+      if (isSwarmSystemMessage(type, parser.content)) {
+        // Swarm workers often receive `sender=system` `[swarm] new board message` at step 0
+        // before (or instead of) a direct `sender=<parentId>` message in a later step.
+        sawSwarmSystem = true;
+        return null;
+      }
+      if (!sawSwarmSystem) {
+        return { complete: true, type: "SYSTEM_MESSAGE", sender: null, isSubagent: false, isSwarmWorker: false };
+      }
     }
     return null;
   };
@@ -332,7 +369,9 @@ export async function readTranscriptHeadFromHandle(fh: fs.FileHandle): Promise<T
         if (parser.sawNonWs) {
           linesScanned += 1;
           if (linesScanned >= MAX_BOOKKEEPING_LINES) {
-            return { complete: true, type: null, sender: null, isSubagent: false };
+            return sawSwarmSystem
+              ? swarmFallback()
+              : { complete: true, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
           }
         }
         parser = createTopLevelLineParser();
@@ -350,7 +389,9 @@ export async function readTranscriptHeadFromHandle(fh: fs.FileHandle): Promise<T
         if (parser.sawNonWs) {
           linesScanned += 1;
           if (linesScanned >= MAX_BOOKKEEPING_LINES) {
-            return { complete: true, type: null, sender: null, isSubagent: false };
+            return sawSwarmSystem
+              ? swarmFallback()
+              : { complete: true, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
           }
         }
         parser = createTopLevelLineParser();
@@ -362,8 +403,12 @@ export async function readTranscriptHeadFromHandle(fh: fs.FileHandle): Promise<T
       const verdict = evaluateCompletedLine();
       if (verdict) return verdict;
     }
-    return { complete: false, type: null, sender: null, isSubagent: false };
+    return sawSwarmSystem
+      ? swarmFallback()
+      : { complete: false, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
   } catch {
-    return { complete: false, type: null, sender: null, isSubagent: false };
+    return sawSwarmSystem
+      ? swarmFallback()
+      : { complete: false, type: null, sender: null, isSubagent: false, isSwarmWorker: false };
   }
 }
