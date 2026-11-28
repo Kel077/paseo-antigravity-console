@@ -15,6 +15,7 @@ import {
 } from "../shared/contracts";
 import {
   extractToolOutput,
+  firstNonEmptyLine,
   formatQuestionEcho,
   normalizeEchoText,
   parseAskQuestions,
@@ -190,6 +191,18 @@ export function registerSubagentTransforms(
   options?: { onStepsToolSeen?: () => void },
 ) {
   const knownQuestionEchoes = new Set<string>();
+  const echoFirstLines = new Set<string>();
+  let maxEchoLength = 0;
+
+  function rebuildEchoIndex() {
+    echoFirstLines.clear();
+    maxEchoLength = 0;
+    for (const echo of knownQuestionEchoes) {
+      if (echo.length > maxEchoLength) maxEchoLength = echo.length;
+      const newline = echo.indexOf("\n");
+      echoFirstLines.add(newline < 0 ? echo : echo.slice(0, newline));
+    }
+  }
 
   function rememberEcho(signature: string) {
     if (!signature) return;
@@ -198,7 +211,12 @@ export function registerSubagentTransforms(
     if (knownQuestionEchoes.size > MAX_ECHO_CACHE) {
       const oldest = knownQuestionEchoes.keys().next().value;
       if (oldest) knownQuestionEchoes.delete(oldest);
+      rebuildEchoIndex();
+      return;
     }
+    if (signature.length > maxEchoLength) maxEchoLength = signature.length;
+    const newline = signature.indexOf("\n");
+    echoFirstLines.add(newline < 0 ? signature : signature.slice(0, newline));
   }
 
   const removeToolTransform = client.addTimelineTransformer({
@@ -290,6 +308,13 @@ export function registerSubagentTransforms(
     query: { itemType: "assistant_message" },
     transform({ item, phase }) {
       if (knownQuestionEchoes.size === 0) return undefined;
+      if (item.text.length > maxEchoLength + 512) return undefined;
+      const { line: firstLine, hasMore } = firstNonEmptyLine(item.text);
+      if (!firstLine) return undefined;
+      // Only short-circuit by exact first line once a full first line is present (non-streaming or multi-line).
+      if ((phase !== "streaming" || hasMore) && !echoFirstLines.has(firstLine)) {
+        return undefined;
+      }
       const normalized = normalizeEchoText(item.text);
       if (!normalized) return undefined;
       if (knownQuestionEchoes.has(normalized)) {
@@ -308,5 +333,7 @@ export function registerSubagentTransforms(
     removeToolTransform();
     removeEchoTransform();
     knownQuestionEchoes.clear();
+    echoFirstLines.clear();
+    maxEchoLength = 0;
   };
 }

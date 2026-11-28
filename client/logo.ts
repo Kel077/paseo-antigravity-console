@@ -8,13 +8,17 @@ const TOP_BLADE =
 const BOTTOM_BLADE =
   "M 52.95 57.54 Q 56.00 54.00 60.68 54.00 L 91.05 54.00 Q 111.00 54.00 97.98 69.12 L 83.05 86.46 Q 80.00 90.00 75.32 90.00 L 44.95 90.00 Q 25.00 90.00 38.02 74.88 Z";
 
+const logoSvgCache = new Map<string, string>();
+
 /**
  * Generates an inline SVG with distinct `<defs>` IDs per surface so a hidden (`display: none`)
  * sidebar icon never shadows visible gradient references on Web/Electron.
  */
 export function antigravityLogoSvg(scope = "main"): string {
+  const cached = logoSvgCache.get(scope);
+  if (cached !== undefined) return cached;
   const s = scope ? `-${scope}` : "";
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
 <defs>
 <radialGradient id="ac-bg${s}" cx="50%" cy="16%" r="88%">
 <stop offset="0%" stop-color="#272F42"/>
@@ -47,6 +51,8 @@ export function antigravityLogoSvg(scope = "main"): string {
 <circle cx="90.5" cy="46" r="3" fill="url(#ac-dot${s})"/>
 <path d="${BOTTOM_BLADE}" fill="url(#ac-glass${s})" stroke="url(#ac-glass-rim${s})" stroke-width="1.25"/>
 </svg>`;
+  logoSvgCache.set(scope, svg);
+  return svg;
 }
 
 export const antigravityLogo = antigravityLogoSvg("main");

@@ -28,6 +28,8 @@ import { useAccounts } from "./useAccounts";
 // Geometry follows the other footer rows (host status, built-in usage summary).
 const FONT_SIZE = 12;
 const ICON_SIZE = 14;
+const SIDEBAR_LOGO = { svg: antigravityLogoSvg("sidebar") };
+const POPOVER_LOGO = { svg: antigravityLogoSvg("popover") };
 
 function Meter({ colors, label, bucket, locale }: { colors: Colors; label: string; bucket: QuotaBucket | null; locale: string }) {
   const fraction = bucket?.remainingFraction ?? null;
@@ -268,7 +270,7 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
   return (
     <View style={{ width: layout.compact ? "100%" : 344, gap: space.md }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-        <Icon icon={{ svg: antigravityLogoSvg("popover") }} size={18} color={colors.foreground} />
+        <Icon icon={POPOVER_LOGO} size={18} color={colors.foreground} />
         <Text numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flex: 1 }}>
           {t("title")}
         </Text>
@@ -408,7 +410,7 @@ export function QuotaSidebarItem({ theme, currentScreen, openPopover }: PluginSi
       {accountUnhealthy ? (
         <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
       ) : (
-        <Icon icon={{ svg: antigravityLogoSvg("sidebar") }} size={ICON_SIZE} color={colors.foregroundMuted} />
+        <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
       )}
       {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} locale={locale} /> : null}
       {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} locale={locale} /> : null}

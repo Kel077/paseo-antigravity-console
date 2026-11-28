@@ -19,6 +19,7 @@ import { AskQuestionRow } from "./client/questions";
 import { FallbackNote } from "./client/timeline";
 import { CompactToolRow, LegacyUpdateStepsRow, UpdateStepsRow } from "./client/tools";
 import { registerSubagentTransforms } from "./client/transform";
+import { AccountsClientContext, registerAccountsClient } from "./client/useAccounts";
 import {
   ASK_QUESTION_TIMELINE_KIND,
   COMPACT_TOOL_TIMELINE_KIND,
@@ -39,6 +40,7 @@ const settingsLogo = { svg: antigravityLogoSvg("settings") };
 const commandLogo = { svg: antigravityLogoSvg("command") };
 
 export default function contribute(client: PluginClientContext) {
+  const unregisterAccountsClient = registerAccountsClient(client);
   const subagents = createSubagentViews(client);
   const artifacts = createArtifactsView(client);
   const observation = observeAgents(client, subagents.open);
@@ -46,15 +48,27 @@ export default function contribute(client: PluginClientContext) {
 
   function Screen(props: PluginSurfaceProps) {
     observation.useNotifications();
-    return <AccountsScreen {...props} observation={observation} />;
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <AccountsScreen {...props} observation={observation} />
+      </AccountsClientContext.Provider>
+    );
   }
   function Sidebar(props: PluginSidebarItemProps) {
     observation.useNotifications();
-    return <QuotaSidebarItem {...props} />;
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <QuotaSidebarItem {...props} />
+      </AccountsClientContext.Provider>
+    );
   }
   function Composer() {
     observation.useNotifications();
-    return <ComposerAccount />;
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <ComposerAccount />
+      </AccountsClientContext.Provider>
+    );
   }
   function SubagentsWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
     const { t } = useTranslation(messages);
@@ -126,6 +140,7 @@ export default function contribute(client: PluginClientContext) {
     }),
   ];
   return () => {
+    unregisterAccountsClient();
     observation.stop();
     cleanup.forEach((remove) => remove());
   };
