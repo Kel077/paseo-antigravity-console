@@ -3,6 +3,7 @@ import fsSync from "node:fs";
 import path from "node:path";
 import {
   DAILY_HISTORY_DAYS,
+  UNATTRIBUTED_ACCOUNT_ID,
   isAntigravityProvider,
   type StatsRange,
   type StatsScope,
@@ -21,6 +22,7 @@ import { conversationIdFrom, openSqliteReadOnly, readStepTimestamps } from "./co
 import { readTranscriptHead } from "./transcriptHead";
 import { REAL_CLI_DIR, SHARED_CLI_DIRS, dataDir } from "./paths";
 import { decode, int, message, seconds, text } from "./protobuf";
+import { parseSwarmMembersJson } from "./subagents";
 import type { PaseoApi } from "./types";
 
 /**
@@ -64,6 +66,8 @@ interface FileCache {
 
 const COLLECT_CACHE_TTL_MS = 5000;
 const STAT_CONCURRENCY = 16;
+/** Allows slight async hook dispatch delay (`agent.turn.before`) relative to SQLite step timestamps. */
+const TURN_START_SKEW_MS = 2000;
 
 async function mapConcurrent<T, R>(
   items: readonly T[],
@@ -359,8 +363,9 @@ interface AccountSpan {
 export class UsageStatsReader {
   private readonly files = new Map<string, FileCache>();
   private readonly subagentFlags = new Map<string, {
-    ino: number; size: number; mtimeMs: number; complete: boolean; isSubagent: boolean;
+    ino: number; size: number; mtimeMs: number; complete: boolean; isSubagent: boolean; parentId: string | null;
   }>();
+  private readonly swarmMemberCache = new Map<string, { mtimeMs: number; size: number; members: string[] }>();
   private readonly costs = new WeakMap<Generation, { signature: string; at: number; cost: number | null }>();
   /** Raw timestamped account observations, compacted only outside the reorder window. */
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
@@ -415,7 +420,36 @@ export class UsageStatsReader {
       if (span.since <= at) chosen = span.accountId;
       else break;
     }
-    return chosen || null;
+    if (chosen !== null) return chosen || null;
+    const first = spans[0]!;
+    if (first.accountId && first.since - TURN_START_SKEW_MS <= at) return first.accountId;
+    return null;
+  }
+
+  /** Resolves the account for a call, walking up subagent / swarm parent chains when needed. */
+  private accountForConversationCall(
+    conversationId: string,
+    at: number,
+    parentById: ReadonlyMap<string, string>,
+    fallbackAt?: number,
+  ): string | null {
+    const own = this.accountForCall(conversationId, at);
+    if (own) return own;
+    const visited = new Set<string>([conversationId.toLowerCase()]);
+    let current = parentById.get(conversationId.toLowerCase());
+    for (let depth = 0; depth < 5 && current; depth += 1) {
+      const key = current.toLowerCase();
+      if (visited.has(key)) break;
+      visited.add(key);
+      const exact = this.accountForCall(current, at);
+      if (exact) return exact;
+      if (fallbackAt !== undefined) {
+        const atSpawn = this.accountForCall(current, fallbackAt);
+        if (atSpawn) return atSpawn;
+      }
+      current = parentById.get(key);
+    }
+    return null;
   }
 
   /** Records the account running a conversation from `at` onward without rewriting earlier turns. */
@@ -489,25 +523,57 @@ export class UsageStatsReader {
     }
   }
 
-  private async isSubagent(conversationId: string): Promise<boolean> {
+  private async conversationLineage(conversationId: string): Promise<{ isSubagent: boolean; parentId: string | null }> {
     const file = path.join(REAL_CLI_DIR, "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
     const stat = await fs.stat(file).catch(() => null);
     if (!stat) {
       this.subagentFlags.delete(conversationId);
-      return false;
+      return { isSubagent: false, parentId: null };
     }
     const cached = this.subagentFlags.get(conversationId);
     if (cached?.ino === stat.ino) {
-      if (cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.isSubagent;
+      if (cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return { isSubagent: cached.isSubagent, parentId: cached.parentId };
+      }
       if (cached.complete && stat.size > cached.size) {
         cached.size = stat.size;
         cached.mtimeMs = stat.mtimeMs;
-        return cached.isSubagent;
+        return { isSubagent: cached.isSubagent, parentId: cached.parentId };
       }
     }
-    const { complete, isSubagent } = await readTranscriptHead(file);
-    this.subagentFlags.set(conversationId, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, complete, isSubagent });
-    return isSubagent;
+    const { complete, isSubagent, sender } = await readTranscriptHead(file);
+    this.subagentFlags.set(conversationId, {
+      ino: stat.ino,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      complete,
+      isSubagent,
+      parentId: sender,
+    });
+    return { isSubagent, parentId: sender };
+  }
+
+  /** Reads worker conversation IDs listed in a parent conversation's `swarm/members.json`, cached by stat. */
+  private async swarmWorkersOf(conversationId: string): Promise<readonly string[]> {
+    const file = path.join(REAL_CLI_DIR, "brain", conversationId, ".system_generated", "swarm", "members.json");
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat?.isFile()) {
+      this.swarmMemberCache.delete(conversationId);
+      return [];
+    }
+    const cached = this.swarmMemberCache.get(conversationId);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.members;
+    }
+    try {
+      const raw = await fs.readFile(file, "utf8");
+      const parsed = parseSwarmMembersJson(raw, conversationId);
+      const members = [...parsed.values()].map((entry) => entry.id);
+      this.swarmMemberCache.set(conversationId, { mtimeMs: stat.mtimeMs, size: stat.size, members });
+      return members;
+    } catch {
+      return [];
+    }
   }
 
   private async readFile(
@@ -597,7 +663,9 @@ export class UsageStatsReader {
         signature: `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`,
       };
     });
-    const records: CallRecord[] = [];
+    const loaded: Array<{ conversationId: string; cache: FileCache; isSubagent: boolean; parentId: string | null }> = [];
+    const parentById = new Map<string, string>();
+    const orphanSubagents: string[] = [];
     const seen = new Set<string>();
     let dbReads = 0;
     for (const entry of statEntries) {
@@ -611,20 +679,62 @@ export class UsageStatsReader {
         cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
       if (!cache) continue;
-      const isSubagent = await this.isSubagent(conversationId);
+      const lineage = await this.conversationLineage(conversationId);
+      if (lineage.parentId) parentById.set(conversationId.toLowerCase(), lineage.parentId);
+      else if (lineage.isSubagent) orphanSubagents.push(conversationId);
+      loaded.push({ conversationId, cache, isSubagent: lineage.isSubagent, parentId: lineage.parentId });
+    }
+    if (orphanSubagents.length > 0) {
+      const metaMap = await readConversationMeta(orphanSubagents);
+      const stillMissing = new Set<string>();
+      for (const id of orphanSubagents) {
+        const parentId = metaMap.get(id)?.parentId;
+        if (parentId) parentById.set(id.toLowerCase(), parentId);
+        else stillMissing.add(id.toLowerCase());
+      }
+      if (stillMissing.size > 0) {
+        const parents = loaded.filter((item) => !item.isSubagent).map((item) => item.conversationId);
+        const memberLists = await mapConcurrent(parents, STAT_CONCURRENCY, async (parentId) => ({
+          parentId,
+          members: await this.swarmWorkersOf(parentId),
+        }));
+        for (const { parentId, members } of memberLists) {
+          for (const workerId of members) {
+            const key = workerId.toLowerCase();
+            if (stillMissing.has(key) && !parentById.has(key)) {
+              parentById.set(key, parentId);
+            }
+          }
+        }
+      }
+    }
+    const records: CallRecord[] = [];
+    for (const { conversationId, cache, isSubagent } of loaded) {
+      // Earliest step timestamp for a subagent/worker, used when an async child finishes after the parent's turn.
+      let subagentSpawnAt: number | undefined;
+      if (isSubagent && cache.started.size > 0) {
+        let earliest = Infinity;
+        for (const ts of cache.started.values()) {
+          if (ts < earliest) earliest = ts;
+        }
+        if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
+      }
       // A call whose step is missing takes the time of the call before it.
       let last = cache.fallback;
       for (const generation of cache.generations) {
         const at = (generation.responseId && cache.started.get(generation.responseId)) || last;
         last = at;
-        const accountId = this.accountForCall(conversationId, at);
+        const accountId = this.accountForConversationCall(conversationId, at, parentById, subagentSpawnAt);
         records.push({ ...generation, source: generation, at, conversationId, isSubagent, accountId });
       }
     }
     for (const file of this.files.keys()) {
       if (!seen.has(file)) {
         const removed = this.files.get(file);
-        if (removed) this.subagentFlags.delete(removed.conversationId);
+        if (removed) {
+          this.subagentFlags.delete(removed.conversationId);
+          this.swarmMemberCache.delete(removed.conversationId);
+        }
         this.files.delete(file);
       }
     }
@@ -711,17 +821,22 @@ export class UsageStatsReader {
       const cost = this.requestCost(record, signature, customPricing);
 
       // Track per-account totals across the time range (before account/model filters so selectors stay complete).
-      if (record.accountId && (scope === "all" || (scope === "subagent") === record.isSubagent)) {
-        let entry = accounts.get(record.accountId);
+      if (scope === "all" || (scope === "subagent") === record.isSubagent) {
+        const bucketId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
+        let entry = accounts.get(bucketId);
         if (!entry) {
           entry = { totals: emptyTotals(), conversations: new Set() };
-          accounts.set(record.accountId, entry);
+          accounts.set(bucketId, entry);
         }
         add(entry.totals, record, cost);
         entry.conversations.add(record.conversationId);
       }
 
-      if (accountId && record.accountId !== accountId) continue;
+      if (accountId) {
+        const matchesAccount =
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? record.accountId === null : record.accountId === accountId;
+        if (!matchesAccount) continue;
+      }
 
       // Track main vs subagent split within the selected range & account.
       add(record.isSubagent ? breakdown.subagent : breakdown.main, record, cost);
@@ -860,11 +975,15 @@ export class UsageStatsReader {
       accounts: [...accounts.entries()]
         .map(([id, value]) => ({
           accountId: id,
-          label: labelOf(id),
+          label: id === UNATTRIBUTED_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : labelOf(id),
           conversations: value.conversations.size,
           ...value.totals,
         }))
-        .sort((left, right) => right.requests - left.requests),
+        .sort((left, right) => {
+          if (left.accountId === UNATTRIBUTED_ACCOUNT_ID) return 1;
+          if (right.accountId === UNATTRIBUTED_ACCOUNT_ID) return -1;
+          return right.requests - left.requests;
+        }),
       topConversations,
       conversations: conversations.size,
       hasCustomPricing: Object.keys(customPricing).length > 0,
@@ -894,7 +1013,11 @@ export class UsageStatsReader {
     const signature = JSON.stringify(customPricing);
     for (const record of records) {
       if (record.at < firstStart || record.at > lastEnd) continue;
-      if (accountId && record.accountId !== accountId) continue;
+      if (accountId) {
+        const matchesAccount =
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? record.accountId === null : record.accountId === accountId;
+        if (!matchesAccount) continue;
+      }
       if (scope === "main" && record.isSubagent) continue;
       if (scope === "subagent" && !record.isSubagent) continue;
       if (model && record.label !== model) continue;

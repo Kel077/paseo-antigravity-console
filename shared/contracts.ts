@@ -50,6 +50,9 @@ export interface RuntimeAccountRecord {
 /** Id of the system sign-in (the keychain login `agy` uses without this plugin). */
 export const SYSTEM_ACCOUNT_ID = "default";
 
+/** Synthetic account id used in usage analytics for requests without an observed account attribution. */
+export const UNATTRIBUTED_ACCOUNT_ID = "unattributed";
+
 /** Virtual default choice that lets the plugin pick the best eligible account per new agent. */
 export const AUTO_ACCOUNT_ID = "auto";
 
