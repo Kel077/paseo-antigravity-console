@@ -410,6 +410,14 @@ export function AccountCard({
           />
         </View>
       </View>
+      {menuOpen && !useModalMenu ? (
+        <Pressable
+          accessible={false}
+          focusable={false}
+          onPress={onToggleMenu}
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 10 }}
+        />
+      ) : null}
       {menuOpen ? (
         <Menu
           colors={colors}

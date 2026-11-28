@@ -228,10 +228,28 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
             accessibilityRole="button"
             accessibilityLabel={t("dialog.close")}
             onPress={() => setOpenMenuId(null)}
-            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15 }}
+            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 1 }}
           />
         ) : null}
-        <View style={{ width: contentWidth || "100%", maxWidth: 980, gap: compact ? space.xxl : space.xxxl }}>
+        <View
+          style={{
+            width: contentWidth || "100%",
+            maxWidth: 980,
+            gap: compact ? space.xxl : space.xxxl,
+            zIndex: openMenuId && !useModalMenu ? 2 : 0,
+          }}
+        >
+          {/* React Native Web gives each View its own stacking context (z-index: 0). Layer
+              non-accessible dismiss Pressables at each ancestor so clicks outside the menu close
+              it while menu items stay on top. */}
+          {openMenuId && !useModalMenu ? (
+            <Pressable
+              accessible={false}
+              focusable={false}
+              onPress={() => setOpenMenuId(null)}
+              style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15 }}
+            />
+          ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? space.md : space.lg }}>
             <Avatar colors={colors} label="A" logo={antigravityLogoSvg("header")} size={compact ? 38 : 48} />
             <Text
@@ -307,9 +325,25 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           ) : null}
 
           {data ? (
-            <View style={{ gap: space.md, zIndex: openMenuId ? 20 : 0 }}>
+            <View style={{ gap: space.md, zIndex: openMenuId && !useModalMenu ? 20 : 0 }}>
+              {openMenuId && !useModalMenu ? (
+                <Pressable
+                  accessible={false}
+                  focusable={false}
+                  onPress={() => setOpenMenuId(null)}
+                  style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 50 }}
+                />
+              ) : null}
               <SectionTitle colors={colors} title={t("accountsHeading")} count={data.accounts.length} />
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap, zIndex: openMenuId && !useModalMenu ? 60 : 0 }}>
+                {openMenuId && !useModalMenu ? (
+                  <Pressable
+                    accessible={false}
+                    focusable={false}
+                    onPress={() => setOpenMenuId(null)}
+                    style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 500 }}
+                  />
+                ) : null}
                 {data.accounts.map((account, index) => {
                   const isOpen = openMenuId === account.id;
                   return (
@@ -318,7 +352,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       style={{
                         width: cardWidth || "100%",
                         alignSelf: "stretch",
-                        zIndex: isOpen ? 100 : data.accounts.length - index,
+                        zIndex: isOpen ? 1000 : data.accounts.length - index,
                       }}
                     >
                       <AccountCard
