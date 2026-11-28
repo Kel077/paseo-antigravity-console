@@ -360,16 +360,32 @@ interface AgentCache {
   freshBatch?: Promise<AgentInfo | null>;
 }
 
+const MAX_AGENTS_CACHE = 500;
+
 /** Maps agents to their agy conversations using the host's live snapshot when available. */
 export class ContextReader {
   private readonly agents = new Map<string, AgentCache>();
   private refreshSeq = 0;
 
+  private touchAgent(agentId: string, entry: AgentCache): void {
+    this.agents.delete(agentId);
+    this.agents.set(agentId, entry);
+    if (this.agents.size > MAX_AGENTS_CACHE) {
+      for (const [key, candidate] of this.agents) {
+        if (key === agentId || candidate.refreshing) continue;
+        this.agents.delete(key);
+        if (this.agents.size <= MAX_AGENTS_CACHE) break;
+      }
+    }
+  }
+
   private async info(paseo: PaseoApi, agentId: string, fresh = false): Promise<AgentInfo | null> {
     let entry = this.agents.get(agentId);
     if (!entry) {
       entry = { info: null, appliedSeq: 0 };
-      this.agents.set(agentId, entry);
+      this.touchAgent(agentId, entry);
+    } else {
+      this.touchAgent(agentId, entry);
     }
     const cached = entry.info;
     const handle = paseo.agents.ref(agentId);

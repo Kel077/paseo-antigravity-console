@@ -62,6 +62,27 @@ interface FileCache {
   fallback: number;
 }
 
+const COLLECT_CACHE_TTL_MS = 5000;
+const STAT_CONCURRENCY = 16;
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 interface BinWindow {
   start: number;
   end: number;
@@ -344,10 +365,17 @@ export class UsageStatsReader {
   /** Raw timestamped account observations, compacted only outside the reorder window. */
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
   private running: Promise<CallRecord[]> | null = null;
+  private cachedRecords: { at: number; records: CallRecord[] } | null = null;
+  private cacheVersion = 0;
   private loadedAttribution = false;
   private saveTimer: NodeJS.Timeout | null = null;
   private saveSeq = 0;
   private saving = false;
+
+  private invalidateCache(): void {
+    this.cacheVersion += 1;
+    this.cachedRecords = null;
+  }
 
   private loadAttribution(): void {
     if (this.loadedAttribution) return;
@@ -417,6 +445,7 @@ export class UsageStatsReader {
       watermark = Math.max(watermark, dropped[dropped.length - 1]!.since);
     }
     this.conversationAccounts.set(conversationId, { spans: retained, watermark });
+    this.invalidateCache();
     if (this.conversationAccounts.size > 2000) {
       const oldest = this.conversationAccounts.keys().next().value;
       if (oldest) this.conversationAccounts.delete(oldest);
@@ -512,8 +541,13 @@ export class UsageStatsReader {
         const generation = parseGeneration(new Uint8Array(row.data));
         if (generation) appended.push(generation);
       }
-      // Steps change state while they run; their metadata is small, so re-read it all.
-      const started = readStepTimestamps(db);
+      // Re-read `steps` only when new generations arrived or any previous generation lacked a timestamp.
+      const prev = previous;
+      const needsSteps =
+        !prev ||
+        rows.length > 0 ||
+        prev.generations.some((generation) => generation.responseId !== null && !prev.started.has(generation.responseId));
+      const started = needsSteps ? readStepTimestamps(db) : prev.started;
       for (const generation of appended) nextGenerations.push(generation);
       const next: FileCache = {
         ino: stat.ino,
@@ -548,18 +582,32 @@ export class UsageStatsReader {
     } catch {
       return [];
     }
-    const records: CallRecord[] = [];
-    const seen = new Set<string>();
-    for (const name of names) {
+    const statEntries = await mapConcurrent(names, STAT_CONCURRENCY, async (name) => {
       const conversationId = name.slice(0, -3);
       const file = path.join(dir, name);
+      const [stat, wal] = await Promise.all([
+        fs.stat(file).catch(() => null),
+        fs.stat(`${file}-wal`).catch(() => null),
+      ]);
+      if (!stat) return null;
+      return {
+        conversationId,
+        file,
+        stat,
+        signature: `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`,
+      };
+    });
+    const records: CallRecord[] = [];
+    const seen = new Set<string>();
+    let dbReads = 0;
+    for (const entry of statEntries) {
+      if (!entry) continue;
+      const { conversationId, file, stat, signature } = entry;
       seen.add(file);
-      const stat = await fs.stat(file).catch(() => null);
-      if (!stat) continue;
-      const wal = await fs.stat(`${file}-wal`).catch(() => null);
-      const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
       let cache = this.files.get(file);
       if (!cache || cache.signature !== signature) {
+        if (dbReads > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        dbReads += 1;
         cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
       if (!cache) continue;
@@ -584,10 +632,24 @@ export class UsageStatsReader {
   }
 
   private records(): Promise<CallRecord[]> {
+    if (this.cachedRecords && Date.now() - this.cachedRecords.at < COLLECT_CACHE_TTL_MS) {
+      return Promise.resolve(this.cachedRecords.records);
+    }
     // Concurrent requests share one scan.
-    this.running ??= this.collect().finally(() => {
-      this.running = null;
-    });
+    if (!this.running) {
+      const version = this.cacheVersion;
+      const task = this.collect()
+        .then((records) => {
+          if (this.cacheVersion === version) {
+            this.cachedRecords = { at: Date.now(), records };
+          }
+          return records;
+        })
+        .finally(() => {
+          if (this.running === task) this.running = null;
+        });
+      this.running = task;
+    }
     return this.running;
   }
 

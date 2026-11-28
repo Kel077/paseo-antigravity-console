@@ -100,6 +100,20 @@ const UNKNOWN: RuntimeStatus = {
 /** Plans rarely change: ask again after this long, or sooner while none is known. */
 const PLAN_MAX_AGE_MS = 6 * 60 * 60_000;
 const PLAN_RETRY_MS = 30 * 60_000;
+const REFRESH_CONCURRENCY = 3;
+const CHANGE_DEBOUNCE_MS = 100;
+
+async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor++;
+      if (index >= items.length) return;
+      await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+}
 
 export interface StatusUpdateEvent {
   accountId: string;
@@ -134,6 +148,10 @@ export class AccountService {
 
   private initialized: Promise<void> | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
+  private statusDirty = false;
+  private notifyTimer: NodeJS.Timeout | null = null;
+  private batchDepth = 0;
+  private pendingNotify = false;
   private statusWriting: Promise<void> = Promise.resolve();
   private statusWriteSeq = 0;
 
@@ -182,8 +200,19 @@ export class AccountService {
     });
   }
 
+  private setRuntime(accountId: string, status: RuntimeStatus): void {
+    this.runtime.set(accountId, status);
+    this.statusDirty = true;
+  }
+
+  private deleteRuntime(accountId: string): void {
+    if (this.runtime.delete(accountId)) {
+      this.statusDirty = true;
+    }
+  }
+
   private saveStatuses(): void {
-    if (this.store.readOnlyReason() || this.saveTimer) return;
+    if (!this.statusDirty || this.store.readOnlyReason() || this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.flushStatuses();
     }, 1000);
@@ -194,7 +223,8 @@ export class AccountService {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    if (this.store.readOnlyReason()) return;
+    if (!this.statusDirty || this.store.readOnlyReason()) return;
+    this.statusDirty = false;
     const body = JSON.stringify(Object.fromEntries(this.runtime), null, 1);
     const file = statusFile();
     const seq = ++this.statusWriteSeq;
@@ -242,9 +272,12 @@ export class AccountService {
     this.changed();
   }
 
-  private changed(): void {
-    this.revision += 1;
-    this.saveStatuses();
+  private emitRevision(): void {
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    this.pendingNotify = false;
     for (const listener of this.listeners) {
       try {
         listener(this.revision);
@@ -252,6 +285,19 @@ export class AccountService {
         console.error("antigravity-accounts: change listener failed", error);
       }
     }
+  }
+
+  private changed(): void {
+    this.revision += 1;
+    this.saveStatuses();
+    if (this.batchDepth > 0) {
+      this.pendingNotify = true;
+      return;
+    }
+    if (this.notifyTimer) return;
+    this.notifyTimer = setTimeout(() => {
+      this.emitRevision();
+    }, CHANGE_DEBOUNCE_MS);
   }
 
   private emitStatus(event: StatusUpdateEvent): void {
@@ -297,7 +343,7 @@ export class AccountService {
   }
 
   labelOf(accountId: string): string {
-    if (accountId === SYSTEM_ACCOUNT_ID) return this.store.snapshot().systemLabel;
+    if (accountId === SYSTEM_ACCOUNT_ID) return this.store.readonlyData().systemLabel;
     return this.store.get(accountId)?.label ?? accountId;
   }
 
@@ -319,7 +365,7 @@ export class AccountService {
   async syncAllProfiles(): Promise<void> {
     await this.store.load();
     this.store.assertWritable();
-    const accounts = this.store.snapshot().accounts;
+    const accounts = this.store.readonlyData().accounts;
     await Promise.all(
       accounts.map((account) =>
         ensureProfile(account.id, account.orchestrator).catch((error: unknown) => {
@@ -349,7 +395,7 @@ export class AccountService {
       this.probeSeq.get(accountId) === seq && seq >= (this.appliedProbeSeq.get(accountId) ?? 0);
     const apply = (status: RuntimeStatus) => {
       this.appliedProbeSeq.set(accountId, seq);
-      this.runtime.set(accountId, status);
+      this.setRuntime(accountId, status);
       if (status.status === "signed-in" || status.status === "signed-out") {
         for (const wake of this.statusWaiters.get(accountId) ?? []) wake();
       }
@@ -400,7 +446,7 @@ export class AccountService {
       await this.emailWrites.get(accountId)?.catch(() => undefined);
       if (!current()) return;
       const knownEmail =
-        accountId === SYSTEM_ACCOUNT_ID ? this.store.snapshot().systemEmail : (this.store.get(accountId)?.email ?? null);
+        accountId === SYSTEM_ACCOUNT_ID ? this.store.readonlyData().systemEmail : (this.store.get(accountId)?.email ?? null);
       let { plan, planCheckedAt } = previous;
       if (result.kind === "signed-out") {
         plan = null;
@@ -476,8 +522,16 @@ export class AccountService {
 
   async refreshAll(options?: { forcePlan?: boolean }): Promise<void> {
     await this.agy(true);
-    const ids = orderedAccountIds(this.store.snapshot());
-    await Promise.all(ids.map((id) => this.refreshOne(id, options)));
+    const ids = orderedAccountIds(this.store.readonlyData());
+    this.batchDepth += 1;
+    try {
+      await runPool(ids, REFRESH_CONCURRENCY, (id) => this.refreshOne(id, options));
+    } finally {
+      this.batchDepth = Math.max(0, this.batchDepth - 1);
+      if (this.batchDepth === 0 && this.pendingNotify) {
+        this.emitRevision();
+      }
+    }
   }
 
   /** Last known status without probing. */
@@ -536,7 +590,7 @@ export class AccountService {
   async state(): Promise<AccountsState> {
     await this.init();
     const agy = await this.agy();
-    const data = this.store.snapshot();
+    const data = this.store.readonlyData();
     const problems: string[] = [];
     const readOnly = this.store.readOnlyReason();
     if (readOnly) problems.push(readOnly);
@@ -610,13 +664,13 @@ export class AccountService {
       agyPath: agy,
       agyVersion: this.agyVersionValue,
       problems,
-      fallback: data.fallback,
+      fallback: { ...data.fallback },
       revision: this.revision,
     };
   }
 
   fallbackSettings(): FallbackSettings {
-    return this.store.snapshot().fallback;
+    return { ...this.store.readonlyData().fallback };
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {
@@ -659,7 +713,7 @@ export class AccountService {
       data.order = order;
     });
     await this.ensureAccountProfile(id);
-    this.runtime.set(id, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in yet" });
+    this.setRuntime(id, { ...UNKNOWN, status: "signed-out", statusDetail: "Not signed in yet" });
     this.changed();
     const created = (await this.state()).accounts.find((account) => account.id === id);
     if (!created) throw new Error("The new account could not be read back.");
@@ -779,7 +833,7 @@ export class AccountService {
         data.order = data.order.filter((id) => id !== accountId);
         if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
       });
-      this.runtime.delete(accountId);
+      this.deleteRuntime(accountId);
       this.changed();
       return preserved ? { items: preserved.items, folder: displayPath(preserved.folder) } : null;
     });
@@ -801,7 +855,7 @@ export class AccountService {
           entry.unsafeDetail = null;
         }
       });
-      this.runtime.set(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
+      this.setRuntime(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
       this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true });
       this.changed();
     });
@@ -828,7 +882,7 @@ export class AccountService {
       await this.store.load();
       this.store.assertWritable();
       this.requireProfileAccount(accountId);
-      const systemEmailBefore = this.store.snapshot().systemEmail;
+      const systemEmailBefore = this.store.readonlyData().systemEmail;
       const tokenBefore = await profileSignInFingerprint(accountId);
       let outcome: Awaited<ReturnType<SignInManager["submit"]>>;
       try {
@@ -837,7 +891,7 @@ export class AccountService {
         const message = error instanceof Error ? error.message : String(error);
         if (!message.includes(RETRYABLE_INPUT_PREFIX) && systemEmailBefore) {
           await this.refreshOne(SYSTEM_ACCOUNT_ID).catch(() => undefined);
-          const systemEmailAfter = this.store.snapshot().systemEmail;
+          const systemEmailAfter = this.store.readonlyData().systemEmail;
           if (systemEmailAfter && systemEmailAfter !== systemEmailBefore) {
             const unsafeDetail =
               "The system sign-in changed while this account was signing in. Check the system sign-in before trying again.";
@@ -869,7 +923,7 @@ export class AccountService {
       const status = this.runtime.get(accountId);
       if (systemEmailBefore) {
         await this.refreshOne(SYSTEM_ACCOUNT_ID);
-        const systemEmailAfter = this.store.snapshot().systemEmail;
+        const systemEmailAfter = this.store.readonlyData().systemEmail;
         if (systemEmailAfter && systemEmailAfter !== systemEmailBefore) {
           unsafeDetail = "The system sign-in changed while this account was signing in. Check the system sign-in before trying again.";
         }
@@ -902,7 +956,12 @@ export class AccountService {
   }
 
   async dispose(): Promise<void> {
-    if (this.saveTimer) this.flushStatuses();
+    if (this.notifyTimer) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
+    this.pendingNotify = false;
+    if (this.saveTimer || this.statusDirty) this.flushStatuses();
     this.signIns.cancelAll();
     this.listeners.clear();
     this.statusListeners.clear();

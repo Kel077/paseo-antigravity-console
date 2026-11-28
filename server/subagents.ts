@@ -35,6 +35,7 @@ const STALE_MS = 12 * 60_000;
 const MAX_DEPTH = 3;
 const MAX_ENTRIES = 300;
 const MAX_LOG_CACHE = 120;
+const MAX_LIST_CACHE = 250;
 const FILE_CACHE_BYTES = 512 * 1024;
 const TOTAL_CACHE_BYTES = 2 * 1024 * 1024;
 const pack = promisify(deflateRaw);
@@ -171,12 +172,13 @@ const SUMMARY_KEYS = [
   "Action",
 ];
 
+const PATH_LIKE = new Set(["Path", "AbsolutePath", "TargetFile", "File", "DirectoryPath", "SearchPath"]);
+
 export function describeCall(call: ToolCall): string {
-  const pathLike = new Set(["Path", "AbsolutePath", "TargetFile", "File", "DirectoryPath", "SearchPath"]);
   for (const key of SUMMARY_KEYS) {
     const value = argText(call, key);
     if (!value) continue;
-    if (pathLike.has(key)) {
+    if (PATH_LIKE.has(key)) {
       const start = argText(call, "StartLine");
       const end = argText(call, "EndLine");
       const range = start && end ? ` ${start}–${end}` : "";
@@ -259,6 +261,15 @@ export class SubagentReader {
   private readonly latestRoot = new Map<string, { seq: number; file: string }>();
 
   constructor(private readonly agents: ContextReader) {}
+
+  private rememberList(agentId: string, entry: { at: number; value: SubagentList }): void {
+    this.listCache.delete(agentId);
+    this.listCache.set(agentId, entry);
+    if (this.listCache.size > MAX_LIST_CACHE) {
+      const oldest = this.listCache.keys().next().value;
+      if (oldest) this.listCache.delete(oldest);
+    }
+  }
 
   private async rememberLog(file: string, log: CachedLog, isCurrent?: () => boolean): Promise<void> {
     const { rows, starts, ...stamp } = log;
@@ -346,6 +357,7 @@ export class SubagentReader {
     const log = knownLog ?? await this.rows(conversationId, parentId, isCurrent);
     if (!log) return [];
     const found: Child[] = [];
+    const seenIds = new Set<string>();
     const killed = new Map<string, string>();
     const listed = new Map<string, { role: string | null; type: string | null }>();
     let queue: ToolCall[] = [];
@@ -380,7 +392,8 @@ export class SubagentReader {
       }
       if (call.name !== "invoke_subagent") continue;
       const id = CREATED_ID.exec(row.content)?.[1];
-      if (!id || !UUID.test(id) || found.some((child) => child.id === id)) continue;
+      if (!id || !UUID.test(id) || seenIds.has(id)) continue;
+      seenIds.add(id);
       found.push({
         id,
         role: argText(call, "Role"),
@@ -491,12 +504,11 @@ export class SubagentReader {
       state = "stopped";
       phase = null;
     }
-    const activity =
-      state === "running" && phase === "thinking"
-        ? null
-        : lastCall
-          ? `${lastCall.name}${describeCall(lastCall) ? ` · ${describeCall(lastCall)}` : ""}`
-          : null;
+    let activity: string | null = null;
+    if (!(state === "running" && phase === "thinking") && lastCall) {
+      const desc = describeCall(lastCall);
+      activity = desc ? `${lastCall.name} · ${desc}` : lastCall.name;
+    }
     const updatedAt = last?.created_at ?? (touched ? new Date(touched).toISOString() : null);
     return {
       id: child.id,
@@ -562,7 +574,10 @@ export class SubagentReader {
         return { conversationId, subagents: [] };
       }
       const cached = this.listCache.get(agentId);
-      if (cached && cached.value.conversationId === conversationId && Date.now() - cached.at < 1500) return cached.value;
+      if (cached && cached.value.conversationId === conversationId && Date.now() - cached.at < 1500) {
+        this.rememberList(agentId, cached);
+        return cached.value;
+      }
       if (cached) this.listCache.delete(agentId);
       const value: SubagentList = { conversationId, subagents: [] };
       if (conversationId && info) {
@@ -572,7 +587,7 @@ export class SubagentReader {
         if (latest?.conversationId !== conversationId) return { conversationId: latest?.conversationId ?? null, subagents: [] };
       }
       if (this.disposed || this.agentGen.get(agentId) !== gen) return { conversationId: null, subagents: [] };
-      if (!budget) this.listCache.set(agentId, { at: Date.now(), value });
+      if (!budget) this.rememberList(agentId, { at: Date.now(), value });
       return value;
     } finally {
       this.end(agentId);
