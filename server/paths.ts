@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { RECOVERY_FOLDER_NAME } from "../shared/contracts";
 
+export const IS_WINDOWS = process.platform === "win32";
+
+/** Compares two filesystem paths, ignoring case on Windows. */
+export function samePath(a: string, b: string): boolean {
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  return IS_WINDOWS ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 /** The daemon user's real home. agy keeps the system sign-in's data in `<home>/.gemini`. */
 export const REAL_HOME = os.homedir();
 export const REAL_GEMINI = path.join(REAL_HOME, ".gemini");
@@ -23,6 +32,13 @@ export const RECOVERY_DIR = path.join(REAL_HOME, RECOVERY_FOLDER_NAME);
 
 /** A path for people to read: inside the real home it starts with `~`. */
 export function displayPath(file: string): string {
+  if (IS_WINDOWS) {
+    const fileLower = file.toLowerCase();
+    const homeLower = REAL_HOME.toLowerCase();
+    return fileLower === homeLower || fileLower.startsWith(homeLower + path.sep)
+      ? "~" + file.slice(REAL_HOME.length)
+      : file;
+  }
   return file === REAL_HOME || file.startsWith(REAL_HOME + path.sep)
     ? "~" + file.slice(REAL_HOME.length)
     : file;
@@ -82,23 +98,55 @@ async function configuredAgyCommand(): Promise<string | null> {
   return null;
 }
 
+function winExecutableExtensions(): string[] {
+  const raw = process.env.PATHEXT ?? ".EXE;.COM;.CMD;.BAT";
+  const parsed = raw
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter((ext) => ext.startsWith("."));
+  const unique = [...new Set(parsed.length ? parsed : [".exe", ".com", ".cmd", ".bat"])];
+  // Prefer native executables over batch shims when both exist in the same directory.
+  const preferred = unique.filter((ext) => ext === ".exe" || ext === ".com");
+  const rest = unique.filter((ext) => ext !== ".exe" && ext !== ".com");
+  return [...preferred, ...rest];
+}
+
+function expandExecutableCandidates(base: string): string[] {
+  if (!IS_WINDOWS) return [base];
+  const ext = path.extname(base).toLowerCase();
+  const exts = winExecutableExtensions();
+  if (ext && exts.includes(ext)) return [base];
+  return [...exts.map((suffix) => `${base}${suffix}`), base];
+}
+
 /** Finds the agy executable the same way a user would expect: config override, PATH, usual installs. */
 export async function resolveAgy(): Promise<string | null> {
   const candidates: string[] = [];
   const configured = await configuredAgyCommand();
+  const configuredHasSep = Boolean(configured && (configured.includes("/") || (IS_WINDOWS && configured.includes("\\"))));
   if (configured) {
-    if (path.isAbsolute(configured)) candidates.push(configured);
-    else if (configured.includes("/")) candidates.push(path.resolve(REAL_HOME, configured));
+    if (path.isAbsolute(configured)) candidates.push(...expandExecutableCandidates(configured));
+    else if (configuredHasSep) candidates.push(...expandExecutableCandidates(path.resolve(REAL_HOME, configured)));
   }
-  const name = configured && !configured.includes("/") ? configured : "agy";
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, name));
+  const name = configured && !configuredHasSep ? configured : "agy";
+  for (const rawDir of (process.env.PATH ?? "").split(path.delimiter)) {
+    const dir = IS_WINDOWS ? rawDir.trim().replace(/^"+|"+$/g, "") : rawDir;
+    if (dir) candidates.push(...expandExecutableCandidates(path.join(dir, name)));
   }
-  candidates.push(
-    path.join(REAL_HOME, ".local", "bin", "agy"),
-    "/opt/homebrew/bin/agy",
-    "/usr/local/bin/agy",
-  );
+  if (IS_WINDOWS) {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(REAL_HOME, "AppData", "Local");
+    candidates.push(
+      path.join(localAppData, "agy", "bin", "agy.exe"),
+      path.join(REAL_HOME, ".local", "bin", "agy.exe"),
+      path.join(REAL_HOME, ".local", "bin", "agy.cmd"),
+    );
+  } else {
+    candidates.push(
+      path.join(REAL_HOME, ".local", "bin", "agy"),
+      "/opt/homebrew/bin/agy",
+      "/usr/local/bin/agy",
+    );
+  }
   for (const candidate of candidates) {
     if (await isExecutable(candidate)) return candidate;
   }

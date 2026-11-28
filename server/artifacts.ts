@@ -4,7 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentArtifactInfo, ArtifactKind } from "../shared/contracts";
 import type { ContextReader } from "./context";
-import { REAL_CLI_DIR, displayPath } from "./paths";
+import { REAL_CLI_DIR, displayPath, samePath } from "./paths";
 import { readConversationMeta } from "./stats";
 import type { SubagentReader } from "./subagents";
 import type { PaseoApi } from "./types";
@@ -163,11 +163,11 @@ export async function withSafeRelativeFile<T>(
     for (const { location, expected, stat } of chain) {
       const actual = await fs.lstat(location, { bigint: true });
       if (actual.isSymbolicLink() || actual.dev !== stat.dev || actual.ino !== stat.ino ||
-          await fs.realpath(location) !== expected) throw new Error("[ARTIFACT_UNREADABLE] Artifact could not be read.");
+          !samePath(await fs.realpath(location), expected)) throw new Error("[ARTIFACT_UNREADABLE] Artifact could not be read.");
     }
   }
   await verifyChain();
-  const flags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   const handle = await fs.open(current, flags);
   try {
     const fstat = await handle.stat({ bigint: true });
@@ -230,7 +230,8 @@ export async function scanBrainFiles(
   async function walk(dir: string, depth: number): Promise<void> {
     if (!budget.entriesLeft || !budget.lstatsLeft || found.length >= maxCollect || !spend(budget, "dirsLeft")) return;
     const expected = path.join(realRoot!, path.relative(root, dir));
-    if (await fs.realpath(dir).catch(() => null) !== expected) return;
+    const resolvedDir = await fs.realpath(dir).catch(() => null);
+    if (!resolvedDir || !samePath(resolvedDir, expected)) return;
     if (dir !== root && !spend(budget, "lstatsLeft")) return;
     const before = dir === root ? rootStat : await fs.lstat(dir).catch(() => null);
     if (!before?.isDirectory() || !spend(budget, "lstatsLeft")) return;
@@ -238,8 +239,9 @@ export async function scanBrainFiles(
     if (!entries) return;
     try {
       const after = await fs.lstat(dir).catch(() => null);
+      const resolvedAfter = await fs.realpath(dir).catch(() => null);
       if (!after?.isDirectory() || after.dev !== before.dev || after.ino !== before.ino ||
-          await fs.realpath(dir).catch(() => null) !== expected) return;
+          !resolvedAfter || !samePath(resolvedAfter, expected)) return;
       while (budget.lstatsLeft && found.length < maxCollect && spend(budget, "entriesLeft")) {
         const entry = await entries.read();
         if (!entry) break;
@@ -254,7 +256,8 @@ export async function scanBrainFiles(
         if (!entry.isFile()) continue;
         if (!spend(budget, "lstatsLeft")) break;
         const stat = await fs.lstat(full).catch(() => null);
-        if (!stat?.isFile() || await fs.realpath(full).catch(() => null) !== path.join(expected, entry.name)) continue;
+        const resolvedFull = stat?.isFile() ? await fs.realpath(full).catch(() => null) : null;
+        if (!stat?.isFile() || !resolvedFull || !samePath(resolvedFull, path.join(expected, entry.name))) continue;
         found.push({
           conversationId,
           owner,

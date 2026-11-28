@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { OrchestratorChoice } from "../shared/contracts";
 import {
+  IS_WINDOWS,
   REAL_CLI_DIR,
   REAL_GEMINI,
   REAL_HOME,
@@ -14,6 +15,7 @@ import {
   profileCliDir,
   profileHome,
   profileRoot,
+  samePath,
 } from "./paths";
 
 /**
@@ -68,20 +70,54 @@ async function readDirSafe(dir: string): Promise<Dirent[]> {
   }
 }
 
-/** Ensures `link` is a symlink to `target`. Leaves real files and directories alone. */
-async function ensureLink(link: string, target: string): Promise<void> {
+const WINDOWS_SKIP_HOME_ENTRY = /^(ntuser\.dat.*|ntuser\.ini|desktop\.ini)$/i;
+
+function sameName(a: string, b: string): boolean {
+  return IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** Removes a symlink or Windows directory junction without following it. */
+async function unlinkLink(link: string): Promise<void> {
+  try {
+    await fs.unlink(link);
+  } catch (error) {
+    const code = errorCode(error);
+    if (IS_WINDOWS && (code === "EPERM" || code === "EISDIR")) {
+      await fs.rmdir(link);
+      return;
+    }
+    throw error;
+  }
+}
+
+/** Ensures `link` is a symlink (or directory junction on Windows) to `target`. Leaves real files and directories alone. */
+async function ensureLink(link: string, target: string, isDir?: boolean): Promise<void> {
   try {
     const stat = await fs.lstat(link);
     if (!stat.isSymbolicLink()) return;
-    if ((await fs.readlink(link)) === target) return;
-    await fs.unlink(link);
+    if (samePath(await fs.readlink(link), target)) return;
+    await unlinkLink(link);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
   }
+  let targetIsDir = isDir;
   try {
-    await fs.symlink(target, link);
+    if (IS_WINDOWS) {
+      if (targetIsDir === undefined) {
+        const targetStat = await fs.stat(target).catch(() => null);
+        targetIsDir = targetStat?.isDirectory() ?? false;
+      }
+      await fs.symlink(target, link, targetIsDir ? "junction" : "file");
+    } else {
+      await fs.symlink(target, link);
+    }
   } catch (error) {
-    if (errorCode(error) !== "EEXIST") throw error;
+    const code = errorCode(error);
+    if (code === "EEXIST") return;
+    // Without Windows Developer Mode or elevation, file symlinks fail with EPERM/EACCES.
+    // Directory junctions work without elevated privileges, so skip non-critical file links on Windows.
+    if (IS_WINDOWS && !targetIsDir && (code === "EPERM" || code === "EACCES")) return;
+    throw error;
   }
 }
 
@@ -90,7 +126,7 @@ async function ensureRealDir(dir: string): Promise<void> {
   try {
     const stat = await fs.lstat(dir);
     if (stat.isDirectory()) return;
-    if (stat.isSymbolicLink()) await fs.unlink(dir);
+    if (stat.isSymbolicLink()) await unlinkLink(dir);
     else throw new Error(`${dir} exists and is not a directory`);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
@@ -101,10 +137,11 @@ async function ensureRealDir(dir: string): Promise<void> {
 /** Removes symlinks in `dir` that point into `sourceDir` at entries that no longer exist. */
 async function pruneLinks(dir: string, sourceDir: string, keep: ReadonlySet<string>): Promise<void> {
   for (const entry of await readDirSafe(dir)) {
-    if (!entry.isSymbolicLink() || keep.has(entry.name)) continue;
+    const nameKey = IS_WINDOWS ? entry.name.toLowerCase() : entry.name;
+    if (!entry.isSymbolicLink() || keep.has(nameKey)) continue;
     const link = path.join(dir, entry.name);
     const target = await fs.readlink(link).catch(() => "");
-    if (path.dirname(target) === sourceDir) await fs.unlink(link).catch(() => undefined);
+    if (target && samePath(path.dirname(target), sourceDir)) await unlinkLink(link).catch(() => undefined);
   }
 }
 
@@ -117,8 +154,9 @@ async function mirror(
   const tasks: Array<Promise<void>> = [];
   for (const entry of await readDirSafe(sourceDir)) {
     if (skip(entry.name)) continue;
-    keep.add(entry.name);
-    tasks.push(ensureLink(path.join(destinationDir, entry.name), path.join(sourceDir, entry.name)));
+    if (IS_WINDOWS && (entry.isSymbolicLink() || WINDOWS_SKIP_HOME_ENTRY.test(entry.name))) continue;
+    keep.add(IS_WINDOWS ? entry.name.toLowerCase() : entry.name);
+    tasks.push(ensureLink(path.join(destinationDir, entry.name), path.join(sourceDir, entry.name), entry.isDirectory()));
   }
   await Promise.all(tasks);
   await pruneLinks(destinationDir, sourceDir, keep);
@@ -158,14 +196,14 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
 
   await ensureRealDir(profileRoot(accountId));
   await ensureRealDir(home);
-  await mirror(REAL_HOME, home, (name) => name === ".gemini");
+  await mirror(REAL_HOME, home, (name) => sameName(name, ".gemini"));
 
   const gemini = path.join(home, ".gemini");
   await ensureRealDir(gemini);
   await mirror(
     REAL_GEMINI,
     gemini,
-    (name) => name === "antigravity-cli" || CREDENTIAL_NAME.test(name),
+    (name) => sameName(name, "antigravity-cli") || CREDENTIAL_NAME.test(name),
   );
 
   await ensureRealDir(cli);
@@ -173,7 +211,7 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
     SHARED_CLI_DIRS.map(async (name) => {
       const target = path.join(REAL_CLI_DIR, name);
       await fs.mkdir(target, { recursive: true });
-      await ensureLink(path.join(cli, name), target);
+      await ensureLink(path.join(cli, name), target, true);
     }),
   );
   await syncSettings(cli, orchestratorOverride);
@@ -317,7 +355,7 @@ export async function savedFiles(accountId: string): Promise<string[]> {
   const found: string[] = [];
   const collect = async (dir: string, skip: string) => {
     for (const entry of await realEntries(accountId, dir)) {
-      if (entry.isSymbolicLink() || entry.name === skip) continue;
+      if (entry.isSymbolicLink() || sameName(entry.name, skip)) continue;
       const full = path.join(dir, entry.name);
       if (await holdsData(full, entry)) found.push(path.relative(home, full));
     }
@@ -389,9 +427,24 @@ async function moveAcrossVolumes(accountId: string, source: string, target: stri
   if (!stat) return;
   if (stat.isSymbolicLink()) {
     const linkTarget = await fs.readlink(source);
-    await fs.symlink(linkTarget, target);
+    if (IS_WINDOWS) {
+      const targetStat = await fs.stat(source).catch(() => null);
+      const isDir = targetStat?.isDirectory() ?? false;
+      try {
+        await fs.symlink(linkTarget, target, isDir ? "junction" : "file");
+      } catch (error) {
+        const code = errorCode(error);
+        if (!isDir && (code === "EPERM" || code === "EACCES") && targetStat?.isFile()) {
+          await fs.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      await fs.symlink(linkTarget, target);
+    }
     if ((await profileEntry(accountId, source))?.isSymbolicLink()) {
-      await fs.unlink(source).catch(() => undefined);
+      await unlinkLink(source).catch(() => undefined);
     }
     return;
   }
@@ -473,7 +526,7 @@ async function clearProfile(dir: string): Promise<boolean> {
   if (!stat) return true;
   if (stat.isFile()) return false;
   const gone = (error: unknown) => errorCode(error) === "ENOENT";
-  if (!stat.isDirectory()) return fs.unlink(dir).then(() => true, gone);
+  if (!stat.isDirectory()) return unlinkLink(dir).then(() => true, gone);
   for (const entry of await readDirSafe(dir)) await clearProfile(path.join(dir, entry.name));
   return fs.rmdir(dir).then(() => true, gone);
 }
@@ -575,7 +628,7 @@ async function scanCredentialFiles(root: string, options: ScanOptions): Promise<
   const found: string[] = [];
   async function walk(dir: string, depth: number): Promise<void> {
     for (const entry of await readDirSafe(dir)) {
-      if (entry.isSymbolicLink() || entry.name === "node_modules") continue;
+      if (entry.isSymbolicLink() || sameName(entry.name, "node_modules")) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < options.maxDepth) await walk(full, depth + 1);
@@ -609,7 +662,7 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
   const leaked: string[] = [];
   for (const entry of await readDirSafe(REAL_GEMINI)) {
     const full = path.join(REAL_GEMINI, entry.name);
-    if (entry.name === "antigravity-cli") {
+    if (sameName(entry.name, "antigravity-cli")) {
       // The system sign-in's own folder: check top-level files and cache, never shared agent artifacts
       // in brain/conversations/implicit (where running agents legitimately write files named e.g. auth.md).
       for (const file of await readDirSafe(full)) {
@@ -623,7 +676,7 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
       continue;
     }
     // Skip user skill/plugin configs and sandbox scratch dirs so unrelated edits never trip leak detection.
-    if (entry.name === "config" || entry.name === "sandbox") continue;
+    if (sameName(entry.name, "config") || sameName(entry.name, "sandbox")) continue;
     if (entry.isDirectory()) {
       leaked.push(...(await scanCredentialFiles(full, { since, maxDepth: 3 })));
     } else if (entry.isFile() && CREDENTIAL_NAME.test(entry.name)) {
@@ -644,9 +697,13 @@ export function deleteSignIn(accountId: string, recorded: readonly string[]): Pr
     const cli = profileCliDir(accountId);
     if (!(await profileEntry(accountId, cli))?.isDirectory()) return [];
     const targets = new Set<string>();
+    const cliPrefix = cli + path.sep;
     for (const relative of recorded) {
       const full = path.resolve(home, relative);
-      if (full.startsWith(cli + path.sep)) targets.add(full);
+      const inCli = IS_WINDOWS
+        ? full.toLowerCase().startsWith(cliPrefix.toLowerCase())
+        : full.startsWith(cliPrefix);
+      if (inCli) targets.add(full);
     }
     if (targets.size === 0) {
       for (const file of await scanCredentialFiles(cli, { since: 0, maxDepth: 2 })) targets.add(file);
