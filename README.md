@@ -45,9 +45,9 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 - **Usage analytics, per-session cost, & top conversations**
   - A GitHub-style **daily token calendar** covers the last year (fewer weeks on narrow screens), shaded by quartiles of your active days, with active days, busiest day, average per active day, and current streak. Hover or tap a day for its tokens, requests, and cost.
   - Tracks total tokens (input, cached, and output), estimated USD cost, requests, output speed (`tok/s`), cache hit rate, and time to first token across **24 hours** (hourly), **7 days** (6-hour), or **30 days** (DST-safe calendar days).
-  - Filter by **conversation scope** (`All`, `Main`, `Subagents`), **attributed account** (showing per-account request count and cost), or **model** (click any model row to filter the whole dashboard, calendar included).
+  - Filter by **conversation scope** (`All`, `Main`, `Subagents`), **attributed account** (including **Unattributed** and parent-chain attribution for subagents and `/swarm` workers), or **model** (click any account or model row to filter the whole dashboard, calendar included).
   - Click a stat tile to chart that metric; hover a bar to read every metric for that period.
-  - The per-model table sorts by any column, shows each model's share of the sorted total, and ends with a totals row.
+  - Sortable **By account** and **By model** tables sort by any column, show each row's share of the sorted total, and end with a totals row.
   - **Top conversations** table ranks your highest-cost, highest-token, or busiest conversations in the selected window, displaying titles, workspaces, primary model, attributed account, and one-click jump buttons to active Paseo agents.
   - Built-in official token pricing for Google AI Studio, Anthropic, and OpenAI models (including scheduled rate changes and `>200K` long-context tiers). Open **API pricing** (or click any model's cost) to customize input/cached/output and `>200K` rates, add custom model keys, or reset to official defaults.
 
@@ -55,9 +55,10 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
   - Dedicated **Artifacts** agent panel lists Markdown, code, text, and image files produced under `~/.gemini/antigravity-cli/brain` by both the main conversation and its subagents, with owner filtering, search, inline Markdown/code/image preview (images up to 2 MB, text up to 256 KB), copy path/content, and one-click insertion into the composer.
   - Registers an **Antigravity artifact** composer attachment source so you can search recent artifacts and subagent reports across conversations and attach them directly to any new prompt.
 
-- **Subagents timeline cards, workspace badges, & inspector panel**
-  - Replaces raw `invoke_subagent` tool calls in the timeline with live status cards showing role, type, task preview, current tool or thinking status, step count, elapsed time, output tokens, and estimated cost; condenses `manage_subagents` (`list`, `kill`, `kill_all`) into one-line summaries.
-  - Displays a live running-subagent count badge on workspace rows in the sidebar while subagents are active.
+- **Subagents & `/swarm` workers timeline cards, composer popover, workspace badges, & inspector panel**
+  - Replaces raw `invoke_subagent` and `/swarm` (`action: "add"`) tool calls in the timeline with live status cards showing role, type, task preview, current tool or thinking status, step count, elapsed time, output tokens, and estimated cost; condenses `manage_subagents` (`list`, `kill`, `kill_all`) and `swarm` (`status`, `kill`, `model`, `title`) into one-line summaries.
+  - Clicking the **Subagents** composer pill opens a live **expandable popover** listing every subagent and `/swarm` worker with status, current activity, and step/duration/cost summary, jumping straight to any worker's detail or opening the full panel.
+  - Displays a live running-subagent count badge on workspace rows in the sidebar while subagents or `/swarm` workers are active.
   - Dedicated **Subagents** agent panel (split master-detail on desktop, stacked navigation on mobile) with nested hierarchy indentation, search, state filters (`All`, `Running`, `Failed`), token split bar (`Cache`, `New input`, `Output`), expandable task and Markdown report, **Insert into composer** to drop a subagent's report into the parent prompt, **Artifacts** browser with inline Markdown/text preview (up to 256 KiB), filterable step-by-step activity log (`All`, `Tools`, `Errors`, search, `Follow` auto-scroll), and one-click full Markdown transcript copy.
 
 - **Interactive `ask_question` cards & native Antigravity tool renderers**

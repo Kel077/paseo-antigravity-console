@@ -18,6 +18,7 @@ import {
   resolvePricingKey,
   type ModelRates,
 } from "../shared/pricing";
+import { readSafeRelativeFile } from "./artifacts";
 import { conversationIdFrom, openSqliteReadOnly, readStepTimestamps } from "./context";
 import { readTranscriptHead } from "./transcriptHead";
 import { REAL_CLI_DIR, SHARED_CLI_DIRS, dataDir } from "./paths";
@@ -555,8 +556,9 @@ export class UsageStatsReader {
 
   /** Reads worker conversation IDs listed in a parent conversation's `swarm/members.json`, cached by stat. */
   private async swarmWorkersOf(conversationId: string): Promise<readonly string[]> {
-    const file = path.join(REAL_CLI_DIR, "brain", conversationId, ".system_generated", "swarm", "members.json");
-    const stat = await fs.stat(file).catch(() => null);
+    const brain = path.join(REAL_CLI_DIR, "brain", conversationId);
+    const file = path.join(brain, ".system_generated", "swarm", "members.json");
+    const stat = await fs.lstat(file).catch(() => null);
     if (!stat?.isFile()) {
       this.swarmMemberCache.delete(conversationId);
       return [];
@@ -566,8 +568,14 @@ export class UsageStatsReader {
       return cached.members;
     }
     try {
-      const raw = await fs.readFile(file, "utf8");
-      const parsed = parseSwarmMembersJson(raw, conversationId);
+      const raw = await readSafeRelativeFile(
+        brain,
+        [".system_generated", "swarm", "members.json"],
+        256 * 1024,
+        { allowDotSegments: true, rejectIfTooLarge: true },
+      );
+      if (raw.tooLarge) return [];
+      const parsed = parseSwarmMembersJson(raw.buffer.toString("utf8"), conversationId);
       const members = [...parsed.values()].map((entry) => entry.id);
       this.swarmMemberCache.set(conversationId, { mtimeMs: stat.mtimeMs, size: stat.size, members });
       return members;
