@@ -43,7 +43,7 @@ export default function contribute(client: PluginClientContext) {
   const unregisterAccountsClient = registerAccountsClient(client);
   const subagents = createSubagentViews(client);
   const artifacts = createArtifactsView(client);
-  const observation = observeAgents(client, subagents.open);
+  const observation = observeAgents(client, subagents.SubagentsPopover);
   const title = messages.message("title");
 
   function Screen(props: PluginSurfaceProps) {

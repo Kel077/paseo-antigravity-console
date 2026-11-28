@@ -3,6 +3,7 @@ import {
   useRpc,
   useTranslation,
   type PluginAgentPanelProps,
+  type PluginButtonContentProps,
   type PluginClientContext,
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
@@ -626,7 +627,165 @@ export function createSubagentViews(client: PluginClientContext) {
     );
   }
 
-  return { SubagentCardRow, SubagentCheckRow, SubagentsPanel, open };
+  // ---- Popover anchored to the Subagents composer pill ----------------------------------------
+
+  function SubagentsPopover(props: PluginButtonContentProps) {
+    const { theme, layout, close } = props;
+    const { colors } = theme;
+    const { t, locale } = useTranslation(messages);
+    const agentId = props.context === "agent" ? props.agentId : null;
+    const workspaceId = props.workspaceId;
+    const query = useSubagents(agentId ?? "", Boolean(agentId), true);
+    const pricing = usePricing();
+    const overrides = pricing.data?.overrides ?? EMPTY_OVERRIDES;
+    const list = query.data?.subagents ?? EMPTY_SUBAGENTS;
+    const byId = useMemo(() => new Map(list.map((entry) => [entry.id, entry])), [list]);
+    const running = useMemo(() => list.filter((entry) => entry.state === "running").length, [list]);
+
+    const openPanel = (subagentId?: string) => {
+      close();
+      if (agentId) open(agentId, workspaceId, subagentId);
+    };
+
+    return (
+      <View style={{ width: layout.compact ? "100%" : 360, gap: space.sm }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: space.sm,
+            paddingBottom: space.xs,
+            borderBottomWidth: 1,
+            borderBottomColor: tint(colors.foreground, 0.08),
+          }}
+        >
+          <Icon name="Bot" size={16} color={running > 0 ? colors.accent : colors.foregroundMuted} />
+          <Text style={{ ...font.heading, color: colors.foreground }}>{t("subagents.title")}</Text>
+          {list.length > 0 ? (
+            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, flex: 1 }}>
+              {running ? t("subagents.summary", { total: list.length, running }) : t("subagents.summaryIdle", { total: list.length })}
+            </Text>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          {agentId ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => openPanel()}
+              style={(pressState) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 3,
+                paddingHorizontal: space.sm,
+                paddingVertical: 3,
+                borderRadius: radius.sm,
+                backgroundColor:
+                  (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                    ? tint(colors.accent, 0.14)
+                    : tint(colors.accent, 0.08),
+              })}
+            >
+              <Text style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
+                {t("subagents.openPanel")}
+              </Text>
+              <Icon name="ArrowUpRight" size={12} color={colors.accent} />
+            </Pressable>
+          ) : null}
+        </View>
+
+        {query.isLoading && list.length === 0 ? (
+          <View style={{ paddingVertical: space.lg, alignItems: "center" }}>
+            <Icon name="LoaderCircle" size={18} color={colors.foregroundMuted} />
+          </View>
+        ) : list.length === 0 ? (
+          <Text style={{ ...font.small, color: colors.foregroundMuted, paddingVertical: space.sm }}>
+            {t("subagents.empty")}
+          </Text>
+        ) : (
+          <ScrollView style={{ maxHeight: layout.compact ? 360 : 320 }} contentContainerStyle={{ gap: 2 }}>
+            {list.map((subagent) => {
+              const color = toneColor(colors, STATE_TONE[subagent.state]);
+              const activity = activityLine(subagent, t);
+              const thinking = subagent.state === "running" && subagent.phase === "thinking";
+              const parent = subagent.depth > 1 ? byId.get(subagent.parentId) : undefined;
+              const name = subagent.role ?? subagent.type ?? subagent.id.slice(0, 8);
+              const meta = metaLine(subagent, t, locale, overrides);
+              return (
+                <Pressable
+                  key={subagent.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${name} · ${t(`subagents.state.${subagent.state}`)}`}
+                  onPress={() => openPanel(subagent.id)}
+                  style={(pressState) => ({
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    gap: space.sm,
+                    paddingVertical: space.sm,
+                    paddingRight: space.sm,
+                    paddingLeft: space.sm + (subagent.depth - 1) * space.md,
+                    borderRadius: radius.md,
+                    backgroundColor:
+                      (pressState as { hovered?: boolean }).hovered || pressState.pressed
+                        ? tint(colors.foreground, 0.05)
+                        : "transparent",
+                  })}
+                >
+                  <View style={{ paddingTop: 3 }}>
+                    <Icon name={STATE_ICON[subagent.state]} size={14} color={color} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                      <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+                        {name}
+                      </Text>
+                      {subagent.type && subagent.role ? (
+                        <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                          {subagent.type}
+                        </Text>
+                      ) : null}
+                      <View style={{ flex: 1 }} />
+                      <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "500", color }}>
+                        {t(`subagents.state.${subagent.state}`)}
+                      </Text>
+                    </View>
+                    {parent ? (
+                      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                        {t("subagents.nested", { role: parent.role ?? parent.type ?? parent.id.slice(0, 8) })}
+                      </Text>
+                    ) : null}
+                    {activity ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          ...font.caption,
+                          color: thinking ? colors.foregroundMuted : colors.foreground,
+                          ...(thinking ? { fontStyle: "italic" as const } : { fontFamily: mono }),
+                        }}
+                      >
+                        {activity}
+                      </Text>
+                    ) : subagent.task ? (
+                      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                        {subagent.task}
+                      </Text>
+                    ) : null}
+                    <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                      {meta}
+                    </Text>
+                  </View>
+                  <View style={{ paddingTop: 3 }}>
+                    <Icon name="ChevronRight" size={13} color={colors.foregroundMuted} />
+                  </View>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        )}
+      </View>
+    );
+  }
+
+  return { SubagentCardRow, SubagentCheckRow, SubagentsPanel, SubagentsPopover, open };
 }
 
 function Empty({ colors, icon, text }: { colors: Colors; icon: string; text: string }) {

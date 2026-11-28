@@ -398,6 +398,7 @@
     "calls_other": "{{count}} calls",
     "output": "{{value}} out",
     "open": "View",
+    "openPanel": "Open panel",
     "task": "Task",
     "report": "Report",
     "artifacts": "Artifacts",
