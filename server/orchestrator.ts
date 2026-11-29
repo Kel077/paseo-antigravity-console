@@ -179,13 +179,14 @@ export class OrchestratorSettings {
     return email ?? "";
   }
 
-  /** Cached agy model IDs and display labels for `accountId`, or null when not fetched yet or stale. */
+  /** Cached agy model IDs, display labels, and effort-stripped family IDs for `accountId`, or null when not fetched yet or stale. */
   cachedModelIds(accountId: string): string[] | null {
     const cached = this.catalogs.get(accountId);
     if (!cached) return null;
     const identity = this.currentIdentity(accountId);
     if (identity && cached.identity && cached.identity !== identity) return null;
-    return [...new Set(cached.models.flatMap(({ id, label }) => [id, label]))];
+    // Paseo stores the model family and thinking effort separately, while `agy models` lists per-effort IDs.
+    return [...new Set(cached.models.flatMap(({ id, label }) => [id, label, id.replace(EFFORT_SUFFIX, "")]))];
   }
 
   /**
