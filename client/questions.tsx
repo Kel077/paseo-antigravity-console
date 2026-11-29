@@ -25,6 +25,7 @@ import {
 } from "./questionModel";
 import { font, radius, space, tint, type Colors } from "./theme";
 import { Badge, Card } from "./ui";
+import { isPageVisible } from "./web";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type Layout = PluginSurfaceProps["layout"];
@@ -637,6 +638,7 @@ function LiveQuestionResolver({
     placeholderData: (previous) => previous,
     staleTime: 1000,
     refetchInterval: (query) => {
+      if (!isPageVisible()) return false;
       const data = query.state.data;
       if (!data) return false;
       const idx = data.entries.findIndex(
@@ -661,7 +663,7 @@ function LiveQuestionResolver({
     },
   });
 
-  const { refetch: refetchTimeline, dataUpdatedAt, isFetching } = timelineQuery;
+  const { dataUpdatedAt, isFetching } = timelineQuery;
   const dataUpdatedAtRef = useRef(dataUpdatedAt);
   dataUpdatedAtRef.current = dataUpdatedAt;
   const invalidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -693,9 +695,15 @@ function LiveQuestionResolver({
       (entry) => entry.item.type === "tool_call" && entry.item.callId === callId,
     );
     if (!present && dataUpdatedAt <= timestamp.getTime() + 1500) {
-      void refetchTimeline();
+      if (!invalidateTimerRef.current) {
+        const waitMs = Math.max(150, 1000 - (Date.now() - dataUpdatedAtRef.current));
+        invalidateTimerRef.current = setTimeout(() => {
+          invalidateTimerRef.current = null;
+          void queryClient.invalidateQueries({ queryKey: ["antigravity-accounts", "ask-question", agentId] });
+        }, waitMs);
+      }
     }
-  }, [needsTimelineCheck, timelineQuery.data, dataUpdatedAt, timestamp, callId, refetchTimeline]);
+  }, [needsTimelineCheck, timelineQuery.data, dataUpdatedAt, timestamp, callId, queryClient, agentId]);
 
   const resolved: QuestionResolution = useMemo(() => {
     if (!antigravity) return SETTLED_RESOLUTION;

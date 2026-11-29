@@ -7,6 +7,7 @@ import {
   UPDATE_STEPS_TIMELINE_KIND,
   isUpdateStepsSuccessOutput,
   parseUpdateStepsInput,
+  updateStepsReceipt,
   type AskQuestionCard,
   type CompactToolCard,
   type SubagentCard,
@@ -26,6 +27,7 @@ const UUID_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 /** agy logs live under `<home>/.gemini/antigravity-cli/brain/<conversation>/`. */
 const AGY_LOG = /[/\\]brain[/\\][0-9a-f-]{36}[/\\]/i;
 const MAX_ECHO_CACHE = 200;
+const MAX_SEEN_STEPS_CACHE = 512;
 
 function cut(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -306,7 +308,19 @@ export function registerSubagentTransforms(
 ) {
   const knownQuestionEchoes = new Set<string>();
   const echoFirstLines = new Set<string>();
+  const seenCompletedStepReceipts = new Set<string>();
   let maxEchoLength = 0;
+
+  function markStepsCompletedOnce(callId: string, steps: NonNullable<ReturnType<typeof parseUpdateStepsInput>>): boolean {
+    const receipt = updateStepsReceipt(callId, steps);
+    if (seenCompletedStepReceipts.has(receipt)) return false;
+    seenCompletedStepReceipts.add(receipt);
+    if (seenCompletedStepReceipts.size > MAX_SEEN_STEPS_CACHE) {
+      const oldest = seenCompletedStepReceipts.keys().next().value;
+      if (oldest) seenCompletedStepReceipts.delete(oldest);
+    }
+    return true;
+  }
 
   function rebuildEchoIndex() {
     echoFirstLines.clear();
@@ -480,7 +494,9 @@ export function registerSubagentTransforms(
         if (status === "failed" || status === "canceled") {
           if (result != null && result !== "") return undefined;
         } else if (!isUpdateStepsSuccessOutput(result)) return undefined;
-        if (status === "completed") options?.onStepsToolSeen?.();
+        if (status === "completed" && markStepsCompletedOnce(item.callId, steps)) {
+          options?.onStepsToolSeen?.();
+        }
         const data: UpdateStepsCard = { callId: item.callId, steps, status, error: null };
         return { items: [{ type: "plugin", kind: UPDATE_STEPS_TIMELINE_KIND, version: 2, data }] };
       }
@@ -504,10 +520,16 @@ export function registerSubagentTransforms(
       if (item.text.length > maxEchoLength + 512) return undefined;
       const { line: firstLine, hasMore } = firstNonEmptyLine(item.text);
       if (!firstLine) return undefined;
-      // Only short-circuit by exact first line once a full first line is present (non-streaming or multi-line).
-      if ((phase !== "streaming" || hasMore) && !echoFirstLines.has(firstLine)) {
-        return undefined;
+      let firstLineMatches = echoFirstLines.has(firstLine);
+      if (!firstLineMatches && phase === "streaming" && !hasMore && firstLine.length >= 12) {
+        for (const candidate of echoFirstLines) {
+          if (candidate.startsWith(firstLine)) {
+            firstLineMatches = true;
+            break;
+          }
+        }
       }
+      if (!firstLineMatches) return undefined;
       const normalized = normalizeEchoText(item.text);
       if (!normalized) return undefined;
       if (knownQuestionEchoes.has(normalized)) {
@@ -527,6 +549,7 @@ export function registerSubagentTransforms(
     removeEchoTransform();
     knownQuestionEchoes.clear();
     echoFirstLines.clear();
+    seenCompletedStepReceipts.clear();
     maxEchoLength = 0;
   };
 }

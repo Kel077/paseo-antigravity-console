@@ -1,4 +1,3 @@
-import { defineAttachmentSource } from "@getpaseo/plugin";
 import {
   useAgent,
   useRpc,
@@ -14,25 +13,17 @@ import {
   isAntigravityProvider,
   listAgentArtifactsRpc,
   readAgentArtifactRpc,
-  searchArtifactsAttachmentRpc,
   type AgentArtifactInfo,
   type ArtifactKind,
 } from "../shared/contracts";
+import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource } from "./artifactsSource";
 import { relative } from "./format";
 import { errorMessage, messages } from "./messages";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Button, Muted } from "./ui";
+import { isPageVisible } from "./web";
 
-export const ARTIFACTS_PANEL_ID = "artifacts";
-
-export const artifactsAttachmentSource = defineAttachmentSource({
-  id: "antigravity-artifacts",
-  title: messages.message("artifacts.attachTitle"),
-  icon: "FileStack",
-  pickerTitle: messages.message("artifacts.attachPickerTitle"),
-  searchPlaceholder: messages.message("artifacts.attachSearchPlaceholder"),
-  search: searchArtifactsAttachmentRpc,
-});
+export { ARTIFACTS_PANEL_ID, artifactsAttachmentSource };
 
 type OwnerFilter = "all" | "main" | "subagent";
 
@@ -280,7 +271,13 @@ function ArtifactViewer({
   );
 }
 
-export function createArtifactsView(client: PluginClientContext) {
+export function ArtifactsPanel({
+  theme,
+  layout,
+  params,
+  revision,
+  client,
+}: PluginAgentPanelProps & { client: PluginClientContext }) {
   function insertIntoComposer(agentId: string, text: string): boolean {
     const composer = client.composers({ agentId })[0];
     if (!composer) return false;
@@ -289,25 +286,32 @@ export function createArtifactsView(client: PluginClientContext) {
     return true;
   }
 
-  function ArtifactsPanel({ theme, layout, params, revision }: PluginAgentPanelProps) {
-    const { colors } = theme;
-    const { t, locale } = useTranslation(messages);
-    const agentId = params.agentId;
-    const agent = useAgent(agentId, (snapshot) => ({ provider: snapshot.provider }));
-    const antigravity = isAntigravityProvider(agent?.provider);
-    const listRpc = useRpc(listAgentArtifactsRpc);
-    const query = useQuery({
-      queryKey: ["antigravity-accounts", "artifacts", agentId],
-      queryFn: () => listRpc({ agentId }),
-      enabled: antigravity,
-      staleTime: 2000,
-      refetchInterval: 8000,
-    });
-    const items = query.data?.items ?? [];
-    const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");
-    const [search, setSearch] = useState("");
-    const [selectedKey, setSelectedKey] = useState<string | null>(null);
-    const [panelWidth, setPanelWidth] = useState(0);
+  const { colors } = theme;
+  const { t, locale } = useTranslation(messages);
+  const agentId = params.agentId;
+  const agentInfo = useAgent(
+    agentId,
+    (snapshot) => `${snapshot.provider}|${snapshot.status === "running" || snapshot.status === "initializing" ? "1" : "0"}`,
+  );
+  const [agentProvider = "", agentBusy = "0"] = (agentInfo ?? "").split("|");
+  const antigravity = isAntigravityProvider(agentProvider);
+  const listRpc = useRpc(listAgentArtifactsRpc);
+  const query = useQuery({
+    queryKey: ["antigravity-accounts", "artifacts", agentId],
+    queryFn: () => listRpc({ agentId }),
+    enabled: antigravity,
+    staleTime: 2000,
+    refetchInterval: () => (!isPageVisible() ? false : agentBusy === "1" ? 8000 : 30_000),
+  });
+  const items = query.data?.items ?? [];
+  const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");
+  const [search, setSearch] = useState("");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [panelWidth, setPanelWidth] = useState(0);
+  const updatePanelWidth = (rawWidth: number) => {
+    const rounded = Math.round(rawWidth);
+    setPanelWidth((prev) => (prev === rounded ? prev : rounded));
+  };
 
     useEffect(() => {
       setOwnerFilter("all");
@@ -447,7 +451,7 @@ export function createArtifactsView(client: PluginClientContext) {
         return (
           <View
             style={{ flex: 1, backgroundColor: colors.surface0 }}
-            onLayout={(event) => setPanelWidth(event.nativeEvent.layout.width)}
+            onLayout={(event) => updatePanelWidth(event.nativeEvent.layout.width)}
           >
             <Pressable
               accessibilityRole="button"
@@ -471,7 +475,7 @@ export function createArtifactsView(client: PluginClientContext) {
       return (
         <View
           style={{ flex: 1, backgroundColor: colors.surface0 }}
-          onLayout={(event) => setPanelWidth(event.nativeEvent.layout.width)}
+          onLayout={(event) => updatePanelWidth(event.nativeEvent.layout.width)}
         >
           {header}
           {rows}
@@ -484,7 +488,7 @@ export function createArtifactsView(client: PluginClientContext) {
     return (
       <View
         style={{ flex: 1, flexDirection: "row", backgroundColor: colors.surface0 }}
-        onLayout={(event) => setPanelWidth(event.nativeEvent.layout.width)}
+        onLayout={(event) => updatePanelWidth(event.nativeEvent.layout.width)}
       >
         <View style={{ width: listWidth, borderRightWidth: 1, borderRightColor: colors.border }}>
           {header}
@@ -510,7 +514,11 @@ export function createArtifactsView(client: PluginClientContext) {
         </View>
       </View>
     );
-  }
+}
 
-  return { ArtifactsPanel };
+export function createArtifactsView(client: PluginClientContext) {
+  function BoundArtifactsPanel(props: PluginAgentPanelProps) {
+    return <ArtifactsPanel {...props} client={client} />;
+  }
+  return { ArtifactsPanel: BoundArtifactsPanel };
 }

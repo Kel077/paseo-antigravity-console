@@ -33,9 +33,10 @@ import { ContextPopover, contextStore } from "./context";
 import { percent, tokens, usd } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { errorMessage, messages } from "./messages";
-import { resolvePresets, shortModelLabel } from "./orchestrator";
+import { resolvePresets, shortModelLabel } from "./orchestratorModel";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary } from "./quota";
 import { TasksPopover, countSteps, tasksStore } from "./tools";
+import { isPageVisible, onPageVisibilityChange } from "./web";
 
 type AgentRow = {
   id: string;
@@ -60,10 +61,29 @@ export interface ObservedAgent {
   title: string | null;
 }
 
+const persistenceKeyCache = new WeakMap<object, string | null>();
+const modelSupportCache = new WeakMap<AccountSummary, Map<string, boolean | null>>();
+
+function cachedAccountSupportsModel(account: AccountSummary, model: string | null): boolean | null {
+  if (!model || !account.supportedModels) return null;
+  let byModel = modelSupportCache.get(account);
+  if (!byModel) {
+    byModel = new Map();
+    modelSupportCache.set(account, byModel);
+  }
+  if (byModel.has(model)) return byModel.get(model)!;
+  const supported = accountSupportsModel(account, model);
+  byModel.set(model, supported);
+  return supported;
+}
+
 // Keep UUID precedence aligned with conversationIdFrom in server/context.ts.
 function persistenceSessionKey(persistence: unknown): string | null {
-  const record = persistence as Record<string, unknown> | null;
-  if (!record || typeof record !== "object") return typeof persistence === "string" ? persistence.trim() || null : null;
+  if (!persistence) return null;
+  if (typeof persistence === "string") return persistence.trim() || null;
+  if (typeof persistence !== "object") return null;
+  if (persistenceKeyCache.has(persistence)) return persistenceKeyCache.get(persistence)!;
+  const record = persistence as Record<string, unknown>;
   const meta = record.metadata as Record<string, unknown> | undefined;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const candidates: unknown[] = [];
@@ -80,7 +100,9 @@ function persistenceSessionKey(persistence: unknown): string | null {
   candidates.push(record.conversationId, record.nativeHandle, record.sessionId,
     meta?.conversationId, meta?.nativeHandle, meta?.sessionId);
   const strings = candidates.filter((value): value is string => typeof value === "string");
-  return strings.find(value => uuid.test(value)) ?? strings.map(value => value.trim()).find(Boolean) ?? null;
+  const resolved = strings.find(value => uuid.test(value)) ?? strings.map(value => value.trim()).find(Boolean) ?? null;
+  persistenceKeyCache.set(persistence, resolved);
+  return resolved;
 }
 
 /** An empty icon that keeps menu labels aligned with the checked one. */
@@ -93,7 +115,7 @@ type WorkspaceSubagents = ReadonlyMap<string, number>;
 type Timer = ReturnType<typeof setTimeout>;
 
 const CONTEXT_POLL_MS = 5000;
-const IDLE_POLL_MS = 30_000;
+const IDLE_POLL_MS = 10 * 60_000;
 const POLL_BATCH_SIZE = 100;
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
@@ -116,6 +138,7 @@ export function observeAgents(
   const tasksPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const orchestratorPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const accountPillSigs = new Map<string, string>();
+  const accountPillFastKeys = new Map<string, string>();
   const contextPillSigs = new Map<string, string>();
   const subagentPillSigs = new Map<string, string>();
   const tasksPillSigs = new Map<string, string>();
@@ -123,6 +146,7 @@ export function observeAgents(
   const subagentCounts = new Map<string, { total: number; running: number }>();
   const scheduledSwitches = new Map<string, string>();
   const lastPolledAt = new Map<string, number>();
+  const tasksConfirmedIdle = new Set<string>();
   const sessionGen = new Map<string, number>();
   let orchestrator: OrchestratorState | undefined;
   const nativeContext = new Set<string>();
@@ -134,6 +158,12 @@ export function observeAgents(
   let workspaceSubagents: WorkspaceSubagents = new Map();
   let accounts: AccountsState | undefined;
   let accountSignature = "";
+  let accountLabelCounts: ReadonlyMap<string, number> = new Map();
+  let accountLabelCountsLocale = "";
+  let cooldownEpoch = 0;
+  let pendingPollOnVisible = false;
+  let pendingForcePollOnVisible = false;
+  let pendingTasksSyncOnVisible = false;
 
   // Commands have no toast API of their own; mounted plugin surfaces lend theirs.
   function notify(message: string) {
@@ -195,26 +225,37 @@ export function observeAgents(
 
   function renderAccountPill(agent: ObservedAgent) {
     if (!agent.workspace) return;
+    const scheduledTarget = agent.running ? (agent.pendingAccount ?? scheduledSwitches.get(agent.id)) : undefined;
+    const locale = client.i18n.locale;
+    const pill = accountPills.get(agent.id);
+    const fastKey = `${accounts?.revision ?? -1}|${cooldownEpoch}|${agent.workspace}|${agent.account}|${agent.running ? 1 : 0}|${agent.model ?? ""}|${scheduledTarget ?? ""}|${locale}`;
+    if (pill && accountPillFastKeys.get(agent.id) === fastKey) return;
+    accountPillFastKeys.set(agent.id, fastKey);
+
     const list = accounts?.accounts ?? [];
+    if (accountLabelCountsLocale !== locale) {
+      const rebuilt = new Map<string, number>();
+      for (const account of list) {
+        const display = nameOf(account.label, account.kind).toLowerCase();
+        rebuilt.set(display, (rebuilt.get(display) ?? 0) + 1);
+      }
+      accountLabelCounts = rebuilt;
+      accountLabelCountsLocale = locale;
+    }
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
-    const scheduledTarget = agent.running ? (agent.pendingAccount ?? scheduledSwitches.get(agent.id)) : undefined;
-    const labelCounts = new Map<string, number>();
-    for (const account of list) {
-      const display = nameOf(account.label, account.kind).toLowerCase();
-      labelCounts.set(display, (labelCounts.get(display) ?? 0) + 1);
-    }
+    const now = Date.now();
     const choices: PluginButtonMenuEntry<PluginText>[] = list.map((account) => {
       const selected = account.id === agent.account;
       const queuedHere = scheduledTarget === account.id;
       const unavailable = !account.usable || account.status === "signed-out";
       const display = nameOf(account.label, account.kind);
-      const duplicateName = (labelCounts.get(display.toLowerCase()) ?? 0) > 1;
+      const duplicateName = (accountLabelCounts.get(display.toLowerCase()) ?? 0) > 1;
       const disambiguator = duplicateName ? (account.email ?? account.id) : null;
       const planTag = shortPlan(account.plan, display);
-      const quota = compactQuotaSummary(account, agent.model, client.i18n.locale);
-      const cooling = activeCooldownForModel(account, agent.model);
-      const supported = accountSupportsModel(account, agent.model);
+      const quota = compactQuotaSummary(account, agent.model, locale);
+      const cooling = activeCooldownForModel(account, agent.model, now);
+      const supported = cachedAccountSupportsModel(account, agent.model);
       const action = (when: "now" | "after-turn") => ({
         kind: "action" as const,
         onPress: () => switchTo(agent.id, account, when),
@@ -271,8 +312,7 @@ export function observeAgents(
           : `${entry.id}:${typeof entry.title === "string" ? entry.title : ""}:${typeof entry.icon === "string" ? entry.icon : ""}:${entry.disabled ? 1 : 0}`,
       )
       .join("|");
-    const sig = `${agent.workspace}|${healthy ? 1 : 0}|${agent.running ? 1 : 0}|${scheduledTarget ?? ""}|${label}|${client.i18n.locale}|${choiceSig}`;
-    const pill = accountPills.get(agent.id);
+    const sig = `${agent.workspace}|${healthy ? 1 : 0}|${agent.running ? 1 : 0}|${scheduledTarget ?? ""}|${label}|${locale}|${choiceSig}`;
     if (pill && accountPillSigs.get(agent.id) === sig) return;
     accountPillSigs.set(agent.id, sig);
     const button: PluginButton<PluginText> = {
@@ -586,7 +626,10 @@ export function observeAgents(
     }
   }
   void readOrchestrator();
-  const orchestratorTimer = setInterval(() => void readOrchestrator(), 10 * 60_000);
+  const orchestratorTimer = setInterval(() => {
+    if (!isPageVisible()) return;
+    void readOrchestrator();
+  }, 10 * 60_000);
 
   const pendingTaskAgents = new Set<string>();
   const readingTasks = new Map<string, number>();
@@ -626,6 +669,9 @@ export function observeAgents(
             const previous = tasksStore.get(id);
             tasksStore.set(id, snapshot);
             if (previous !== tasksStore.get(id)) renderTasksPill(agent);
+            if (!agent.running && !pendingTaskAgents.has(id)) {
+              tasksConfirmedIdle.add(id);
+            }
           }
         }
         if (pendingTaskAgents.delete(id)) retry.push(id);
@@ -636,27 +682,53 @@ export function observeAgents(
 
   let tasksTimer: Timer | undefined;
   function syncTasksSoon() {
-    if (tasksTimer !== undefined || lifetime.signal.aborted) return;
+    if (lifetime.signal.aborted) return;
+    if (!isPageVisible()) {
+      pendingTasksSyncOnVisible = true;
+      return;
+    }
+    if (tasksTimer !== undefined) return;
     tasksTimer = setTimeout(() => {
       tasksTimer = undefined;
-      void refreshTasks([...agents.values()].filter((agent) => agent.workspace).map((agent) => agent.id));
+      if (!isPageVisible()) {
+        pendingTasksSyncOnVisible = true;
+        return;
+      }
+      const candidates: string[] = [];
+      for (const agent of agents.values()) {
+        if (!agent.workspace) continue;
+        if (agent.running || !tasksConfirmedIdle.has(agent.id)) {
+          candidates.push(agent.id);
+        }
+      }
+      if (candidates.length > 0) void refreshTasks(candidates);
     }, 400);
   }
 
   let polling = false;
   async function pollContext(forceAll = false) {
+    if (lifetime.signal.aborted) return;
+    if (!isPageVisible()) {
+      pendingPollOnVisible = true;
+      if (forceAll) pendingForcePollOnVisible = true;
+      return;
+    }
     const now = Date.now();
     const due: string[] = [];
+    const dueTasks: string[] = [];
     for (const agent of agents.values()) {
       if (!agent.workspace) continue;
       const prev = lastPolledAt.get(agent.id) ?? 0;
       const hasRunningSubagents = (subagentCounts.get(agent.id)?.running ?? 0) > 0;
       if (forceAll || agent.running || hasRunningSubagents || prev === 0 || now - prev >= IDLE_POLL_MS) {
         due.push(agent.id);
+        if (forceAll || agent.running || prev === 0 || !tasksConfirmedIdle.has(agent.id)) {
+          dueTasks.push(agent.id);
+        }
       }
     }
-    if (polling || lifetime.signal.aborted || due.length === 0) return;
-    void refreshTasks(due);
+    if (polling || due.length === 0) return;
+    if (dueTasks.length > 0) void refreshTasks(dueTasks);
     polling = true;
     try {
       for (const batch of chunk(due, POLL_BATCH_SIZE)) {
@@ -744,16 +816,41 @@ export function observeAgents(
   let soon: Timer | undefined;
   function pollSoon() {
     clearTimeout(soon);
+    if (!isPageVisible()) {
+      pendingPollOnVisible = true;
+      return;
+    }
     soon = setTimeout(() => void pollContext(), 800);
   }
-  const contextTimer = setInterval(() => void pollContext(), CONTEXT_POLL_MS);
+  const removeVisibilityListener = onPageVisibilityChange((visible) => {
+    if (!visible || lifetime.signal.aborted) return;
+    cooldownEpoch += 1;
+    agents.forEach(renderAccountPill);
+    scheduleCooldownRefresh();
+    if (pendingTasksSyncOnVisible) {
+      pendingTasksSyncOnVisible = false;
+      syncTasksSoon();
+    }
+    if (pendingPollOnVisible || pendingForcePollOnVisible) {
+      const force = pendingForcePollOnVisible;
+      pendingPollOnVisible = false;
+      pendingForcePollOnVisible = false;
+      void pollContext(force);
+    } else {
+      void pollContext();
+    }
+  });
+  const contextTimer = setInterval(() => {
+    if (!isPageVisible()) return;
+    void pollContext();
+  }, CONTEXT_POLL_MS);
 
   // ---- Accounts -----------------------------------------------------------------------------
 
   let cooldownTimer: Timer | undefined;
   function scheduleCooldownRefresh() {
     clearTimeout(cooldownTimer);
-    if (lifetime.signal.aborted || !accounts) return;
+    if (lifetime.signal.aborted || !accounts || !isPageVisible()) return;
     const now = Date.now();
     let earliest = Infinity;
     for (const account of accounts.accounts) {
@@ -765,7 +862,8 @@ export function observeAgents(
     if (!Number.isFinite(earliest)) return;
     const waitMs = Math.min(2_147_483_647, Math.max(250, earliest - now + 250));
     cooldownTimer = setTimeout(() => {
-      if (lifetime.signal.aborted) return;
+      if (lifetime.signal.aborted || !isPageVisible()) return;
+      cooldownEpoch += 1;
       agents.forEach(renderAccountPill);
       scheduleCooldownRefresh();
     }, waitMs);
@@ -774,6 +872,14 @@ export function observeAgents(
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
     accounts = next;
+    const locale = client.i18n.locale;
+    const rebuiltLabels = new Map<string, number>();
+    for (const account of next.accounts) {
+      const display = nameOf(account.label, account.kind).toLowerCase();
+      rebuiltLabels.set(display, (rebuiltLabels.get(display) ?? 0) + 1);
+    }
+    accountLabelCounts = rebuiltLabels;
+    accountLabelCountsLocale = locale;
     for (const [agentId, targetId] of scheduledSwitches.entries()) {
       const target = next.accounts.find((entry) => entry.id === targetId);
       if (!target || !target.usable || target.status === "signed-out") scheduledSwitches.delete(agentId);
@@ -824,7 +930,13 @@ export function observeAgents(
       nextMembers.push(member);
       nextCounts.set(member.account, (nextCounts.get(member.account) ?? 0) + 1);
     }
-    counts = nextCounts;
+    const sameCounts =
+      counts !== null &&
+      counts.size === nextCounts.size &&
+      [...nextCounts].every(([accId, n]) => counts!.get(accId) === n);
+    if (!sameCounts) {
+      counts = nextCounts;
+    }
     memberSnapshot = nextMembers;
     publishWorkspaceSubagents(false);
     emit();
@@ -835,9 +947,11 @@ export function observeAgents(
     if (had) sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1);
     confirmAfterSwitch.delete(id);
     pendingTaskAgents.delete(id);
+    tasksConfirmedIdle.delete(id);
     accountPills.get(id)?.remove();
     accountPills.delete(id);
     accountPillSigs.delete(id);
+    accountPillFastKeys.delete(id);
     contextPills.get(id)?.remove();
     contextPills.delete(id);
     contextPillSigs.delete(id);
@@ -876,6 +990,9 @@ export function observeAgents(
       scheduledSwitches.delete(row.id);
     }
     const sessionChanged = old !== undefined && old.sessionKey !== member.sessionKey;
+    if (member.running || sessionChanged) {
+      tasksConfirmedIdle.delete(row.id);
+    }
     // A status change usually means a turn started or ended: context changes then.
     if (!old || sessionChanged || old.running !== member.running) {
       lastPolledAt.delete(row.id);
@@ -893,6 +1010,12 @@ export function observeAgents(
     ) {
       return false;
     }
+    const workspaceChanged = !old || old.workspace !== member.workspace;
+    const accountChanged = !old || old.account !== member.account;
+    const pendingChanged = !old || old.pendingAccount !== member.pendingAccount;
+    const runningChanged = !old || old.running !== member.running;
+    const modelChanged = !old || old.model !== member.model;
+
     if (old && old.workspace !== member.workspace) remove(row.id);
     agents.set(row.id, member);
     if (sessionChanged) {
@@ -900,12 +1023,22 @@ export function observeAgents(
       confirmAfterSwitch.add(row.id);
       tasksStore.delete(row.id);
     }
-    renderTasksPill(member);
-    if (sessionChanged) void refreshTasks([row.id]);
-    renderAccountPill(member);
-    renderContextPill(member);
-    renderSubagentPill(member);
-    renderOrchestratorPill(member);
+    if (workspaceChanged || sessionChanged) {
+      renderTasksPill(member);
+    }
+    if (sessionChanged && isPageVisible()) {
+      void refreshTasks([row.id]);
+    }
+    if (workspaceChanged || accountChanged || pendingChanged || runningChanged || modelChanged) {
+      renderAccountPill(member);
+    }
+    if (workspaceChanged) {
+      renderContextPill(member);
+      renderSubagentPill(member);
+    }
+    if (workspaceChanged || accountChanged || modelChanged) {
+      renderOrchestratorPill(member);
+    }
     return true;
   }
 
@@ -1159,6 +1292,7 @@ export function observeAgents(
     },
     stop() {
       lifetime.abort();
+      removeVisibilityListener();
       clearTimeout(retry);
       clearTimeout(reconnect);
       clearTimeout(soon);
@@ -1167,6 +1301,7 @@ export function observeAgents(
       pendingTaskAgents.clear();
       confirmAfterSwitch.clear();
       readingTasks.clear();
+      tasksConfirmedIdle.clear();
       clearInterval(contextTimer);
       clearInterval(orchestratorTimer);
       slashAccount();
@@ -1182,6 +1317,7 @@ export function observeAgents(
       tasksPills.clear();
       orchestratorPills.clear();
       accountPillSigs.clear();
+      accountPillFastKeys.clear();
       contextPillSigs.clear();
       subagentPillSigs.clear();
       tasksPillSigs.clear();

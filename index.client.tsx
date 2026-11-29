@@ -1,21 +1,22 @@
 import {
   useTranslation,
+  type PluginAgentPanelProps,
   type PluginClientContext,
   type PluginSidebarItemProps,
   type PluginSurfaceProps,
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useSyncExternalStore } from "react";
-import { AccountsScreen } from "./client/AccountsScreen";
+import { Suspense, lazy, useSyncExternalStore } from "react";
+import { View } from "react-native";
 import { observeAgents } from "./client/agents";
-import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./client/artifacts";
+import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource } from "./client/artifactsSource";
 import { ComposerAccount } from "./client/composer";
 import { antigravityLogoSvg } from "./client/logo";
 import { errorMessage, messages } from "./client/messages";
+import { AskQuestionRow } from "./client/questions";
 import { QuotaSidebarItem } from "./client/sidebar";
 import { SUBAGENT_PANEL_ID, createSubagentViews } from "./client/subagents";
-import { AskQuestionRow } from "./client/questions";
 import { FallbackNote } from "./client/timeline";
 import { CompactToolRow, LegacyUpdateStepsRow, UpdateStepsRow } from "./client/tools";
 import { registerSubagentTransforms } from "./client/transform";
@@ -39,10 +40,16 @@ import {
 const settingsLogo = { svg: antigravityLogoSvg("settings") };
 const commandLogo = { svg: antigravityLogoSvg("command") };
 
+const LazyAccountsScreen = lazy(() =>
+  import("./client/AccountsScreen").then((mod) => ({ default: mod.AccountsScreen })),
+);
+const LazyArtifactsPanel = lazy(() =>
+  import("./client/artifacts").then((mod) => ({ default: mod.ArtifactsPanel })),
+);
+
 export default function contribute(client: PluginClientContext) {
   const unregisterAccountsClient = registerAccountsClient(client);
   const subagents = createSubagentViews(client);
-  const artifacts = createArtifactsView(client);
   const observation = observeAgents(client, subagents.SubagentsPopover);
   const title = messages.message("title");
 
@@ -50,7 +57,9 @@ export default function contribute(client: PluginClientContext) {
     observation.useNotifications();
     return (
       <AccountsClientContext.Provider value={client}>
-        <AccountsScreen {...props} observation={observation} />
+        <Suspense fallback={<View style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }} />}>
+          <LazyAccountsScreen {...props} observation={observation} />
+        </Suspense>
       </AccountsClientContext.Provider>
     );
   }
@@ -68,6 +77,13 @@ export default function contribute(client: PluginClientContext) {
       <AccountsClientContext.Provider value={client}>
         <ComposerAccount />
       </AccountsClientContext.Provider>
+    );
+  }
+  function ArtifactsPanelHost(props: PluginAgentPanelProps) {
+    return (
+      <Suspense fallback={<View style={{ flex: 1, backgroundColor: props.theme.colors.surface0 }} />}>
+        <LazyArtifactsPanel {...props} client={client} />
+      </Suspense>
     );
   }
   function SubagentsWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
@@ -136,7 +152,7 @@ export default function contribute(client: PluginClientContext) {
       id: ARTIFACTS_PANEL_ID,
       title: messages.message("artifacts.title"),
       icon: "FileStack",
-      Component: artifacts.ArtifactsPanel,
+      Component: ArtifactsPanelHost,
     }),
   ];
   return () => {

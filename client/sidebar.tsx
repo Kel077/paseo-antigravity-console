@@ -5,7 +5,7 @@ import {
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
@@ -24,6 +24,7 @@ import { bucketForWindow, groupForPool } from "./quota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors } from "./theme";
 import { Badge, Bar, Button, Divider, IconButton, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
+import { useVisibleNow } from "./web";
 
 // Geometry follows the other footer rows (host status, built-in usage summary).
 const FONT_SIZE = 12;
@@ -244,12 +245,7 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
   const setDefault = useRpc(setDefaultAccountRpc);
   const [refreshing, setRefreshing] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [now, setNow] = useState(Date.now);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useVisibleNow(30_000);
 
   const accounts = data?.accounts ?? [];
   const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;

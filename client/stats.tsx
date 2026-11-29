@@ -1,7 +1,7 @@
 import { useRpc, useTranslation, type PluginTranslations } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   UNATTRIBUTED_ACCOUNT_ID,
@@ -14,12 +14,18 @@ import {
   type UsageTotals,
 } from "../shared/contracts";
 import { clockTime, dayLabel, integer, percent, tokens, usd, usdFixed, usdShort } from "./format";
-import { ActivityCalendar } from "./heatmap";
 import { displayLabel } from "./labels";
 import { messages } from "./messages";
-import { PricingDialog } from "./pricing";
 import { font, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Bar, Button, Card, Muted } from "./ui";
+import { isPageVisible } from "./web";
+
+const LazyActivityCalendar = lazy(() =>
+  import("./heatmap").then((mod) => ({ default: mod.ActivityCalendar })),
+);
+const LazyPricingDialog = lazy(() =>
+  import("./pricing").then((mod) => ({ default: mod.PricingDialog })),
+);
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type ChartMetric = "tokens" | "cost" | "requests" | "tps" | "cache" | "firstToken";
@@ -1432,7 +1438,7 @@ export const UsageSection = memo(function UsageSection({
         ...(accountId ? { accountId } : {}),
         ...(selectedModel ? { model: selectedModel } : {}),
       }),
-    refetchInterval: 60_000,
+    refetchInterval: () => (isPageVisible() ? 60_000 : false),
     staleTime: 30_000,
     // Keep the last figures on screen while a new range or filter loads, instead of flashing empty tiles.
     placeholderData: (previous) => previous,
@@ -1643,14 +1649,16 @@ export const UsageSection = memo(function UsageSection({
 
       {query.error ? <Muted colors={colors}>{(query.error as Error).message}</Muted> : null}
 
-      <ActivityCalendar
-        colors={colors}
-        width={width}
-        compact={compact}
-        scope={scope}
-        accountId={accountId}
-        model={selectedModel}
-      />
+      <Suspense fallback={null}>
+        <LazyActivityCalendar
+          colors={colors}
+          width={width}
+          compact={compact}
+          scope={scope}
+          accountId={accountId}
+          model={selectedModel}
+        />
+      </Suspense>
 
       {/* The range scopes everything below it; the calendar above always covers a year. */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, marginTop: space.sm }}>
@@ -1782,7 +1790,9 @@ export const UsageSection = memo(function UsageSection({
       </View>
 
       {pricingOpen.open ? (
-        <PricingDialog colors={colors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
+        <Suspense fallback={null}>
+          <LazyPricingDialog colors={colors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
+        </Suspense>
       ) : null}
     </View>
   );

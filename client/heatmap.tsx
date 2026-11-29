@@ -7,6 +7,7 @@ import { dayLabel, integer, longDate, monthShort, tokens, usdFixed, weekdayShort
 import { messages } from "./messages";
 import { font, radius, space, tabular, tint, type Colors } from "./theme";
 import { Card } from "./ui";
+import { isPageVisible } from "./web";
 
 const DAY_MS = 86_400_000;
 const MAX_WEEKS = 53;
@@ -248,7 +249,7 @@ export const ActivityCalendar = memo(function ActivityCalendar({
         ...(accountId ? { accountId } : {}),
         ...(model ? { model } : {}),
       }),
-    refetchInterval: 60_000,
+    refetchInterval: () => (isPageVisible() ? 60_000 : false),
     staleTime: 30_000,
     placeholderData: (previous) => previous,
   });

@@ -9,6 +9,7 @@ import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
 import { font, mono, radius, space, tint, type Colors } from "./theme";
 import { Button, Callout, Muted } from "./ui";
+import { useVisibleNow } from "./web";
 
 type Session = RpcOutput<typeof startSignInRpc>;
 
@@ -77,15 +78,10 @@ export function SignIn({
   const [busy, setBusy] = useState(false);
   const [opened, setOpened] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [now, setNow] = useState(Date.now);
+  const now = useVisibleNow(15_000, Boolean(session && sessionAlive));
   const active = useRef(true);
   const login = useRef<string | null>(null);
   const accountName = displayLabel(account.label, t, account.kind);
-
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 15_000);
-    return () => clearInterval(timer);
-  }, []);
 
   useEffect(() => {
     let disposed = false;

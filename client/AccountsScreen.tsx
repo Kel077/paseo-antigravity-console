@@ -1,6 +1,6 @@
 import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
@@ -21,16 +21,25 @@ import {
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
-import { AccountAgentsDialog, ConfirmRemove, NameDialog, NoteDialog, RecoverFilesDialog } from "./dialogs";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
 import { errorMessage, messages } from "./messages";
-import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
-import { SignIn } from "./signIn";
-import { UsageSection } from "./stats";
 import { font, radius, space, tint, type Colors } from "./theme";
 import { Avatar, Button, Callout, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
+import { useVisibleNow } from "./web";
+
+const LazyUsageSection = lazy(() => import("./stats").then((mod) => ({ default: mod.UsageSection })));
+const LazyOrchestratorRows = lazy(() => import("./orchestrator").then((mod) => ({ default: mod.OrchestratorRows })));
+const LazyAccountOrchestratorDialog = lazy(() =>
+  import("./orchestrator").then((mod) => ({ default: mod.AccountOrchestratorDialog })),
+);
+const LazySignIn = lazy(() => import("./signIn").then((mod) => ({ default: mod.SignIn })));
+const LazyNameDialog = lazy(() => import("./dialogs").then((mod) => ({ default: mod.NameDialog })));
+const LazyNoteDialog = lazy(() => import("./dialogs").then((mod) => ({ default: mod.NoteDialog })));
+const LazyConfirmRemove = lazy(() => import("./dialogs").then((mod) => ({ default: mod.ConfirmRemove })));
+const LazyRecoverFilesDialog = lazy(() => import("./dialogs").then((mod) => ({ default: mod.RecoverFilesDialog })));
+const LazyAccountAgentsDialog = lazy(() => import("./dialogs").then((mod) => ({ default: mod.AccountAgentsDialog })));
 
 const EMPTY_ACCOUNTS: readonly AccountSummary[] = [];
 
@@ -119,11 +128,7 @@ function AccountsGrid({
   onAction(account: AccountSummary, action: CardAction): void;
   onAdd(): void;
 }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useVisibleNow(30_000, accounts.length > 0);
 
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap, zIndex: openMenuId && !useModalMenu ? 60 : 0 }}>
@@ -171,13 +176,44 @@ function AccountsGrid({
   );
 }
 
+function ManageAgentsDialogHost({
+  colors,
+  account,
+  accounts,
+  observation,
+  onOpenAgent,
+  onClose,
+}: {
+  colors: Colors;
+  account: AccountSummary;
+  accounts: readonly AccountSummary[];
+  observation: AgentObservation;
+  onOpenAgent?: (agentId: string) => void;
+  onClose(): void;
+}) {
+  const members = useSyncExternalStore(observation.subscribe, observation.members);
+  const filtered = useMemo(
+    () => members.filter((member) => member.account === account.id),
+    [members, account.id],
+  );
+  return (
+    <LazyAccountAgentsDialog
+      colors={colors}
+      account={account}
+      accounts={accounts}
+      agents={filtered}
+      onOpenAgent={onOpenAgent}
+      onClose={onClose}
+    />
+  );
+}
+
 export function AccountsScreen({ theme, layout, navigation, host, observation }: PluginSurfaceProps & { observation: AgentObservation }) {
   const { colors } = theme;
   const { t } = useTranslation(messages);
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const counts = useSyncExternalStore(observation.subscribe, observation.counts);
-  const members = useSyncExternalStore(observation.subscribe, observation.members);
   const create = useRpc(createAccountRpc);
   const refresh = useRpc(refreshAccountsRpc);
   const rename = useRpc(renameAccountRpc);
@@ -318,7 +354,13 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const showAddTile = data !== undefined && (profiles.length === 0 || (columns === 2 && data.accounts.length % 2 === 1));
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+    <View
+      style={{ flex: 1, backgroundColor: colors.surface0 }}
+      onLayout={(event) => {
+        const rounded = Math.round(event.nativeEvent.layout.width);
+        setWidth((prev) => (prev === rounded ? prev : rounded));
+      }}
+    >
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding, alignItems: "center" }}>
         {openMenuId && !useModalMenu ? (
           <Pressable
@@ -405,13 +447,15 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           ) : null}
 
           {contentWidth > 0 ? (
-            <UsageSection
-              colors={colors}
-              width={contentWidth}
-              compact={compact}
-              accounts={data?.accounts ?? EMPTY_ACCOUNTS}
-              onOpenAgent={openAgent}
-            />
+            <Suspense fallback={null}>
+              <LazyUsageSection
+                colors={colors}
+                width={contentWidth}
+                compact={compact}
+                accounts={data?.accounts ?? EMPTY_ACCOUNTS}
+                onOpenAgent={openAgent}
+              />
+            </Suspense>
           ) : null}
 
           {!data && !error ? (
@@ -535,7 +579,9 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       .catch((reason: unknown) => toast.error(errorMessage(reason)));
                   }}
                 />
-                <OrchestratorRows colors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
+                <Suspense fallback={null}>
+                  <LazyOrchestratorRows colors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
+                </Suspense>
                 <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
                   <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
                     {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
@@ -555,95 +601,99 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
         </View>
       </ScrollView>
 
-      {dialog?.kind === "add" ? (
-        <NameDialog
-          colors={colors}
-          title={t("dialog.addTitle")}
-          initial=""
-          confirmLabel={t("dialog.continue")}
-          onClose={() => setDialog(null)}
-          onSubmit={async (label) => {
-            const result = await create({ label });
-            accept(result.state);
-            if (Platform.OS !== "web") {
-              setDialog(null);
-              openDialog({ kind: "signIn", account: result.account }, true);
-            } else {
-              setDialog({ kind: "signIn", account: result.account });
-            }
-          }}
-        />
-      ) : null}
-      {dialog?.kind === "rename" ? (
-        <NameDialog
-          colors={colors}
-          title={t("dialog.renameTitle")}
-          initial={displayLabel(dialog.account.label, t, dialog.account.kind)}
-          confirmLabel={t("dialog.save")}
-          onClose={() => setDialog(null)}
-          onSubmit={async (label) => {
-            accept(await rename({ accountId: dialog.account.id, label }));
-            setDialog(null);
-          }}
-        />
-      ) : null}
-      {dialog?.kind === "editNote" ? (
-        <NoteDialog
-          colors={colors}
-          accountLabel={displayLabel(dialog.account.label, t, dialog.account.kind)}
-          initial={dialog.account.note ?? ""}
-          onClose={() => setDialog(null)}
-          onSubmit={async (note) => {
-            accept(await setOptions({ accountId: dialog.account.id, note }));
-            setDialog(null);
-          }}
-        />
-      ) : null}
-      {dialog?.kind === "remove" ? (
-        <ConfirmRemove
-          colors={colors}
-          accountId={dialog.account.id}
-          label={displayLabel(dialog.account.label, t, dialog.account.kind)}
-          onClose={() => setDialog(null)}
-          onConfirm={async () => {
-            const { state, moved } = await remove({ accountId: dialog.account.id });
-            accept(state);
-            setDialog(null);
-            if (moved) {
-              toast.show(t("dialog.removedMoved", { count: moved.items.length, folder: moved.folder }), {
-                variant: "success",
-                durationMs: 8000,
-              });
-            }
-          }}
-        />
-      ) : null}
-      {dialog?.kind === "signIn" ? (
-        <SignIn key={dialog.account.id} account={dialog.account} colors={colors} accept={accept} close={() => setDialog(null)} />
-      ) : null}
-      {dialog?.kind === "recoverFiles" ? (
-        <RecoverFilesDialog colors={colors} account={dialog.account} onClose={() => setDialog(null)} />
-      ) : null}
-      {dialog?.kind === "manageAgents" && data ? (
-        <AccountAgentsDialog
-          colors={colors}
-          account={dialog.account}
-          accounts={data.accounts}
-          agents={members.filter((member) => member.account === dialog.account.id)}
-          onOpenAgent={openAgent}
-          onClose={() => setDialog(null)}
-        />
-      ) : null}
-      {dialog?.kind === "orchestratorOverride" ? (
-        <AccountOrchestratorDialog
-          colors={colors}
-          account={dialog.account}
-          onSaved={(state) => {
-            observation.setOrchestrator(state);
-            void refetch();
-          }}
-          onClose={() => setDialog(null)}
-        />
+      {dialog ? (
+        <Suspense fallback={null}>
+          {dialog.kind === "add" ? (
+            <LazyNameDialog
+              colors={colors}
+              title={t("dialog.addTitle")}
+              initial=""
+              confirmLabel={t("dialog.continue")}
+              onClose={() => setDialog(null)}
+              onSubmit={async (label) => {
+                const result = await create({ label });
+                accept(result.state);
+                if (Platform.OS !== "web") {
+                  setDialog(null);
+                  openDialog({ kind: "signIn", account: result.account }, true);
+                } else {
+                  setDialog({ kind: "signIn", account: result.account });
+                }
+              }}
+            />
+          ) : null}
+          {dialog.kind === "rename" ? (
+            <LazyNameDialog
+              colors={colors}
+              title={t("dialog.renameTitle")}
+              initial={displayLabel(dialog.account.label, t, dialog.account.kind)}
+              confirmLabel={t("dialog.save")}
+              onClose={() => setDialog(null)}
+              onSubmit={async (label) => {
+                accept(await rename({ accountId: dialog.account.id, label }));
+                setDialog(null);
+              }}
+            />
+          ) : null}
+          {dialog.kind === "editNote" ? (
+            <LazyNoteDialog
+              colors={colors}
+              accountLabel={displayLabel(dialog.account.label, t, dialog.account.kind)}
+              initial={dialog.account.note ?? ""}
+              onClose={() => setDialog(null)}
+              onSubmit={async (note) => {
+                accept(await setOptions({ accountId: dialog.account.id, note }));
+                setDialog(null);
+              }}
+            />
+          ) : null}
+          {dialog.kind === "remove" ? (
+            <LazyConfirmRemove
+              colors={colors}
+              accountId={dialog.account.id}
+              label={displayLabel(dialog.account.label, t, dialog.account.kind)}
+              onClose={() => setDialog(null)}
+              onConfirm={async () => {
+                const { state, moved } = await remove({ accountId: dialog.account.id });
+                accept(state);
+                setDialog(null);
+                if (moved) {
+                  toast.show(t("dialog.removedMoved", { count: moved.items.length, folder: moved.folder }), {
+                    variant: "success",
+                    durationMs: 8000,
+                  });
+                }
+              }}
+            />
+          ) : null}
+          {dialog.kind === "signIn" ? (
+            <LazySignIn key={dialog.account.id} account={dialog.account} colors={colors} accept={accept} close={() => setDialog(null)} />
+          ) : null}
+          {dialog.kind === "recoverFiles" ? (
+            <LazyRecoverFilesDialog colors={colors} account={dialog.account} onClose={() => setDialog(null)} />
+          ) : null}
+          {dialog.kind === "manageAgents" && data ? (
+            <ManageAgentsDialogHost
+              colors={colors}
+              account={dialog.account}
+              accounts={data.accounts}
+              observation={observation}
+              onOpenAgent={openAgent}
+              onClose={() => setDialog(null)}
+            />
+          ) : null}
+          {dialog.kind === "orchestratorOverride" ? (
+            <LazyAccountOrchestratorDialog
+              colors={colors}
+              account={dialog.account}
+              onSaved={(state) => {
+                observation.setOrchestrator(state);
+                void refetch();
+              }}
+              onClose={() => setDialog(null)}
+            />
+          ) : null}
+        </Suspense>
       ) : null}
     </View>
   );

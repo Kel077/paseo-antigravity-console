@@ -1,24 +1,16 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { getPricingRpc, setPricingRpc, type PricingModelRow } from "../shared/contracts";
+import { setPricingRpc, type PricingModelRow } from "../shared/contracts";
 import type { ModelRates } from "../shared/pricing";
 import { errorMessage, messages } from "./messages";
+import { PRICING_QUERY_KEY, usePricing } from "./pricingModel";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Button, Callout, Divider, Muted } from "./ui";
 
-export const PRICING_QUERY_KEY = ["antigravity-accounts", "pricing"] as const;
-
-export function usePricing() {
-  const read = useRpc(getPricingRpc);
-  return useQuery({
-    queryKey: PRICING_QUERY_KEY,
-    queryFn: () => read({}),
-    staleTime: 60_000,
-  });
-}
+export { PRICING_QUERY_KEY, usePricing };
 
 function fmtRate(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return "";
@@ -366,7 +358,14 @@ function AddModelForm({
       </View>
       {addError ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={addError} /> : null}
       <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
-        <Button colors={colors} size="sm" variant="ghost" label={t("dialog.cancel")} disabled={addBusy} onPress={onCancel} />
+        <Button
+          colors={colors}
+          size="sm"
+          variant="ghost"
+          label={t("dialog.cancel")}
+          disabled={addBusy}
+          onPress={onCancel}
+        />
         <Button colors={colors} size="sm" variant="primary" label={t("dialog.save")} loading={addBusy} onPress={() => void submitNew()} />
       </View>
     </View>
@@ -450,7 +449,14 @@ export function PricingDialog({
           <AddModelForm colors={colors} onAdd={handleAddModel} onCancel={handleCancelAdd} />
         ) : (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-            <Button colors={colors} size="sm" variant="secondary" icon="Plus" label={t("pricing.addModel")} onPress={() => setAdding(true)} />
+            <Button
+              colors={colors}
+              size="sm"
+              variant="secondary"
+              icon="Plus"
+              label={t("pricing.addModel")}
+              onPress={() => setAdding(true)}
+            />
             {hasAnyCustom ? (
               <Button
                 colors={colors}

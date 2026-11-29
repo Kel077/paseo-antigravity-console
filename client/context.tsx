@@ -1,11 +1,12 @@
 import { useTranslation, type PluginButtonContentProps } from "@getpaseo/plugin/client";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import type { ContextUsage } from "../shared/contracts";
 import { integer, percent, relative, tokens, upper, usd } from "./format";
 import { messages } from "./messages";
 import { font, space, tabular, tint, toneColor, usedTone } from "./theme";
 import { Bar } from "./ui";
+import { useVisibleNow } from "./web";
 
 /** Latest context usage & native-meter flags per agent, shared by pills and popovers. */
 class ContextStore {
@@ -94,11 +95,7 @@ export function ContextPopover(props: PluginButtonContentProps) {
   useSyncExternalStore(contextStore.subscribe, contextStore.snapshot);
   const usage = agentId ? contextStore.get(agentId) : null;
   const native = agentId ? contextStore.isNative(agentId) : false;
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 10_000);
-    return () => clearInterval(timer);
-  }, []);
+  const now = useVisibleNow(30_000, Boolean(usage?.updatedAt));
 
   if (!usage) {
     return (
