@@ -372,44 +372,58 @@ export class UsageStatsReader {
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
   private running: Promise<CallRecord[]> | null = null;
   private cachedRecords: { at: number; records: CallRecord[] } | null = null;
+  private cachedSeenModels: { version: number; at: number; seen: Map<string, string> } | null = null;
+  private cachedLiveDirectory: {
+    at: number;
+    entries: Array<{ convId: string; agentId: string; title: string | null; running: boolean; activityAt: number }>;
+  } | null = null;
   private cacheVersion = 0;
-  private loadedAttribution = false;
+  private loadedAttribution: Promise<void> | null = null;
+  private attributionReady = false;
   private saveTimer: NodeJS.Timeout | null = null;
   private saveSeq = 0;
   private saving = false;
+
+  init(): Promise<void> {
+    return this.loadAttribution();
+  }
 
   private invalidateCache(): void {
     this.cacheVersion += 1;
     this.cachedRecords = null;
   }
 
-  private loadAttribution(): void {
-    if (this.loadedAttribution) return;
-    this.loadedAttribution = true;
-    try {
-      const raw = JSON.parse(fsSync.readFileSync(attributionFile(), "utf8")) as Record<string, unknown>;
-      for (const [conversationId, value] of Object.entries(raw)) {
-        if (typeof value === "string" && value) {
-          this.conversationAccounts.set(conversationId, { spans: [{ accountId: value, since: 0 }], watermark: -1 });
-        } else {
-          const history = value as { spans?: unknown; watermark?: unknown } | null;
-          const entries = Array.isArray(value) ? value : history?.spans;
-          if (!Array.isArray(entries)) continue;
-          const watermark = history?.watermark;
-          const spans = entries.filter((span): span is AccountSpan =>
-            span && typeof span.accountId === "string" && (span.accountId !== "" || span.since === 0) &&
-            Number.isFinite(span.since));
-          if (spans.length) {
-            spans.sort((a, b) => a.since - b.since);
-            this.conversationAccounts.set(conversationId, {
-              spans, watermark: typeof watermark === "number" && Number.isFinite(watermark) ? watermark : -1,
-            });
+  private loadAttribution(): Promise<void> {
+    if (this.attributionReady) return Promise.resolve();
+    this.loadedAttribution ??= (async () => {
+      try {
+        const raw = JSON.parse(await fs.readFile(attributionFile(), "utf8")) as Record<string, unknown>;
+        for (const [conversationId, value] of Object.entries(raw)) {
+          if (typeof value === "string" && value) {
+            this.conversationAccounts.set(conversationId, { spans: [{ accountId: value, since: 0 }], watermark: -1 });
+          } else {
+            const history = value as { spans?: unknown; watermark?: unknown } | null;
+            const entries = Array.isArray(value) ? value : history?.spans;
+            if (!Array.isArray(entries)) continue;
+            const watermark = history?.watermark;
+            const spans = entries.filter((span): span is AccountSpan =>
+              span && typeof span.accountId === "string" && (span.accountId !== "" || span.since === 0) &&
+              Number.isFinite(span.since));
+            if (spans.length) {
+              spans.sort((a, b) => a.since - b.since);
+              this.conversationAccounts.set(conversationId, {
+                spans, watermark: typeof watermark === "number" && Number.isFinite(watermark) ? watermark : -1,
+              });
+            }
           }
         }
+      } catch {
+        // No attribution file yet.
+      } finally {
+        this.attributionReady = true;
       }
-    } catch {
-      // No attribution file yet.
-    }
+    })();
+    return this.loadedAttribution;
   }
 
   /** Resolves the account active for `conversationId` at timestamp `at`. */
@@ -456,7 +470,16 @@ export class UsageStatsReader {
   /** Records the account running a conversation from `at` onward without rewriting earlier turns. */
   recordConversationAccount(conversationId: string, accountId: string, at = Date.now()): void {
     if (!conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
-    this.loadAttribution();
+    if (!this.attributionReady) {
+      void this.loadAttribution().then(() => {
+        this.applyConversationAccount(conversationId, accountId, at);
+      });
+      return;
+    }
+    this.applyConversationAccount(conversationId, accountId, at);
+  }
+
+  private applyConversationAccount(conversationId: string, accountId: string, at: number): void {
     const history = this.conversationAccounts.get(conversationId);
     let watermark = history?.watermark ?? -1;
     if (at <= watermark) return;
@@ -506,6 +529,7 @@ export class UsageStatsReader {
       if (sync) {
         fsSync.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         fsSync.writeFileSync(temp, body, { mode: 0o600 });
+        fsSync.renameSync(temp, file);
       } else {
         await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         await fs.writeFile(temp, body, { mode: 0o600 });
@@ -514,8 +538,8 @@ export class UsageStatsReader {
           await fs.rm(temp, { force: true });
           return;
         }
+        await fs.rename(temp, file);
       }
-      fsSync.renameSync(temp, file);
     } catch (error) {
       console.error("antigravity-accounts: could not save conversation attribution", error);
       await fs.rm(temp, { force: true }).catch(() => undefined);
@@ -648,7 +672,7 @@ export class UsageStatsReader {
   }
 
   private async collect(): Promise<CallRecord[]> {
-    this.loadAttribution();
+    await this.loadAttribution();
     const dir = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
     let names: string[] = [];
     try {
@@ -773,6 +797,14 @@ export class UsageStatsReader {
 
   /** Map of pricingKey → display label for models observed in local conversation databases. */
   async seenPricingModels(): Promise<Map<string, string>> {
+    const now = Date.now();
+    if (
+      this.cachedSeenModels &&
+      (this.cachedSeenModels.version === this.cacheVersion || now - this.cachedSeenModels.at < 60_000) &&
+      now - this.cachedSeenModels.at < 5 * 60_000
+    ) {
+      return this.cachedSeenModels.seen;
+    }
     const records = await this.records();
     const seen = new Map<string, string>();
     for (const record of records) {
@@ -780,6 +812,7 @@ export class UsageStatsReader {
         seen.set(record.pricingKey, record.label.replace(/\s*\([^()]+\)\s*$/, "").trim() || record.label);
       }
     }
+    this.cachedSeenModels = { version: this.cacheVersion, at: Date.now(), seen };
     return seen;
   }
 
@@ -903,29 +936,47 @@ export class UsageStatsReader {
     const fetchLiveAgents = async () => {
       const map = new Map<string, { agentId: string; title: string | null; running: boolean; activityAt: number }>();
       if (!paseo || topIds.size === 0) return map;
-      let cursor: string | undefined;
-      const seenCursors = new Set<string>();
-      while (true) {
-        const res = await paseo.agents
-          .list({ page: cursor ? { limit: 200, cursor } : { limit: 200 } })
-          .catch(() => null);
-        if (!res) break;
-        for (const { agent } of res.entries) {
-          if (agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
-          const convId = conversationIdFrom(agent.persistence);
-          if (!convId || !topIds.has(convId)) continue;
-          const running = agent.status === "running" || agent.status === "initializing";
-          const activityAt = Math.max(Date.parse(agent.updatedAt ?? "") || 0,
-            Date.parse(agent.lastUserMessageAt ?? "") || 0, Date.parse(agent.createdAt ?? "") || 0);
-          const prev = map.get(convId);
-          if (!prev || (running && !prev.running) || (running === prev.running && activityAt >= prev.activityAt)) {
-            map.set(convId, { agentId: agent.id, title: agent.title?.trim() || null, running, activityAt });
+      let directoryEntries =
+        this.cachedLiveDirectory && Date.now() - this.cachedLiveDirectory.at < COLLECT_CACHE_TTL_MS
+          ? this.cachedLiveDirectory.entries
+          : null;
+      if (!directoryEntries) {
+        directoryEntries = [];
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        while (true) {
+          const res = await paseo.agents
+            .list({ page: cursor ? { limit: 200, cursor } : { limit: 200 } })
+            .catch(() => null);
+          if (!res) break;
+          for (const { agent } of res.entries) {
+            if (agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
+            const convId = conversationIdFrom(agent.persistence);
+            if (!convId) continue;
+            const running = agent.status === "running" || agent.status === "initializing";
+            const activityAt = Math.max(Date.parse(agent.updatedAt ?? "") || 0,
+              Date.parse(agent.lastUserMessageAt ?? "") || 0, Date.parse(agent.createdAt ?? "") || 0);
+            directoryEntries.push({
+              convId,
+              agentId: agent.id,
+              title: agent.title?.trim() || null,
+              running,
+              activityAt,
+            });
           }
+          const nextCursor = res.pageInfo?.nextCursor ?? null;
+          if (!nextCursor || !res.pageInfo?.hasMore || seenCursors.has(nextCursor)) break;
+          seenCursors.add(nextCursor);
+          cursor = nextCursor;
         }
-        const nextCursor = res.pageInfo?.nextCursor ?? null;
-        if (!nextCursor || !res.pageInfo?.hasMore || seenCursors.has(nextCursor)) break;
-        seenCursors.add(nextCursor);
-        cursor = nextCursor;
+        this.cachedLiveDirectory = { at: Date.now(), entries: directoryEntries };
+      }
+      for (const item of directoryEntries) {
+        if (!topIds.has(item.convId)) continue;
+        const prev = map.get(item.convId);
+        if (!prev || (item.running && !prev.running) || (item.running === prev.running && item.activityAt >= prev.activityAt)) {
+          map.set(item.convId, { agentId: item.agentId, title: item.title, running: item.running, activityAt: item.activityAt });
+        }
       }
       return map;
     };

@@ -35,7 +35,9 @@ const STALE_MS = 12 * 60_000;
 const MAX_DEPTH = 3;
 const MAX_ENTRIES = 300;
 const MAX_LOG_CACHE = 120;
+const MAX_HOT_LOG_CACHE = 32;
 const MAX_LIST_CACHE = 250;
+const MAX_TASK_LOG_CACHE = 250;
 const FILE_CACHE_BYTES = 512 * 1024;
 const TOTAL_CACHE_BYTES = 2 * 1024 * 1024;
 const pack = promisify(deflateRaw);
@@ -114,6 +116,22 @@ interface CachedLog {
 
 type FileStamp = Pick<CachedLog, "ino" | "dev" | "size" | "mtimeMs">;
 type PackedLog = FileStamp & { payload: Buffer; compressed: boolean; estimatedBytes: number };
+interface PathStamp {
+  path: string;
+  exists: boolean;
+  isDir?: boolean;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+interface ListCacheEntry {
+  at: number;
+  closed: boolean;
+  hasRunning: boolean;
+  stamps: PathStamp[];
+  value: SubagentList;
+}
 type LightStep = Pick<Row, "step_index" | "type" | "status"> & {
   lineStart: number;
   // An appended revision can cross a future rewind point. Keep the earlier projection to restore its slot.
@@ -123,12 +141,55 @@ type LightStep = Pick<Row, "step_index" | "type" | "status"> & {
 };
 type TaskCursor = { offset: number; anchorStart: number; anchorBytes: Buffer };
 type TaskLog = TaskCursor & {
-  file: string; ino: number; dev: number; mtimeMs: number;
+  file: string;
+  rootDev: number;
+  rootIno: number;
+  ino: number;
+  dev: number;
+  mtimeMs: number;
+  missing?: boolean;
   earliestMutableOffset: number | null;
   steps: Map<number, LightStep>;
-  latest: TaskSnapshot | null; cleared: boolean;
+  latest: TaskSnapshot | null;
+  cleared: boolean;
   unavailable: boolean;
 };
+
+async function recordPathStamp(targetPath: string, stamps?: PathStamp[], isDir = false): Promise<void> {
+  if (!stamps) return;
+  const stat = await fs.lstat(targetPath).catch(() => null);
+  if (!stat || stat.isSymbolicLink() || (isDir ? !stat.isDirectory() : !stat.isFile())) {
+    stamps.push({ path: targetPath, exists: false, isDir, dev: 0, ino: 0, size: 0, mtimeMs: 0 });
+    return;
+  }
+  stamps.push({
+    path: targetPath,
+    exists: true,
+    isDir,
+    dev: stat.dev,
+    ino: stat.ino,
+    size: isDir ? 0 : stat.size,
+    mtimeMs: stat.mtimeMs,
+  });
+}
+
+async function stampsMatch(stamps: readonly PathStamp[]): Promise<boolean> {
+  if (stamps.length === 0) return false;
+  const checks = await Promise.all(
+    stamps.map(async (expected) => {
+      const stat = await fs.lstat(expected.path).catch(() => null);
+      if (!stat || stat.isSymbolicLink() || (expected.isDir ? !stat.isDirectory() : !stat.isFile())) {
+        return !expected.exists;
+      }
+      if (!expected.exists) return false;
+      if (stat.dev !== expected.dev || stat.ino !== expected.ino || stat.mtimeMs !== expected.mtimeMs) {
+        return false;
+      }
+      return expected.isDir ? true : stat.size === expected.size;
+    }),
+  );
+  return checks.every(Boolean);
+}
 
 const ANCHOR_BYTES = 128;
 
@@ -303,7 +364,12 @@ export function parseSubagentDescriptorJson(raw: string, selfId: string): DiskSu
   return { id, role, type, killed };
 }
 
-async function readSwarmMembers(conversationId: string, budget?: ScanBudget): Promise<Map<string, SwarmMemberInfo>> {
+async function readSwarmMembers(
+  conversationId: string,
+  budget?: ScanBudget,
+  stamps?: PathStamp[],
+): Promise<Map<string, SwarmMemberInfo>> {
+  await recordPathStamp(path.join(brainDir(conversationId), ".system_generated", "swarm", "members.json"), stamps);
   if (budget && !spend(budget, "lstatsLeft", 12)) return new Map();
   try {
     const raw = await readSafeRelativeFile(
@@ -319,8 +385,13 @@ async function readSwarmMembers(conversationId: string, budget?: ScanBudget): Pr
   }
 }
 
-async function readSwarmPlanTasks(conversationId: string, budget?: ScanBudget): Promise<Map<string, string>> {
+async function readSwarmPlanTasks(
+  conversationId: string,
+  budget?: ScanBudget,
+  stamps?: PathStamp[],
+): Promise<Map<string, string>> {
   const tasks = new Map<string, string>();
+  await recordPathStamp(path.join(brainDir(conversationId), ".system_generated", "swarm", "plan.json"), stamps);
   if (budget && !spend(budget, "lstatsLeft", 12)) return tasks;
   try {
     const raw = await readSafeRelativeFile(
@@ -342,10 +413,16 @@ async function readSwarmPlanTasks(conversationId: string, budget?: ScanBudget): 
   return tasks;
 }
 
-async function readSubagentDescriptors(conversationId: string, budget?: ScanBudget): Promise<Map<string, DiskSubagentDescriptor>> {
+async function readSubagentDescriptors(
+  conversationId: string,
+  budget?: ScanBudget,
+  stamps?: PathStamp[],
+): Promise<Map<string, DiskSubagentDescriptor>> {
   const result = new Map<string, DiskSubagentDescriptor>();
+  const dir = subagentsDir(conversationId);
+  await recordPathStamp(dir, stamps, true);
   if (budget && !spend(budget, "dirsLeft")) return result;
-  const entries = await fs.opendir(subagentsDir(conversationId)).catch(() => null);
+  const entries = await fs.opendir(dir).catch(() => null);
   if (!entries) return result;
   let reads = 0;
   for await (const { name } of entries) {
@@ -356,6 +433,7 @@ async function readSubagentDescriptors(conversationId: string, budget?: ScanBudg
     if (!UUID.test(stem)) continue;
     if (budget && !spend(budget, "lstatsLeft", 12)) break;
     reads += 1;
+    await recordPathStamp(path.join(dir, name), stamps);
     try {
       const raw = await readSafeRelativeFile(
         brainDir(conversationId),
@@ -522,7 +600,8 @@ async function listArtifacts(conversationId: string): Promise<SubagentArtifactIn
 
 export class SubagentReader {
   private readonly logs = new Map<string, PackedLog>();
-  private readonly listCache = new Map<string, { at: number; value: SubagentList }>();
+  private readonly hotLogs = new Map<string, CachedLog>();
+  private readonly listCache = new Map<string, ListCacheEntry>();
   private disposed = false;
   private readonly agentGen = new Map<string, number>();
   private readonly inFlightCount = new Map<string, number>();
@@ -533,7 +612,26 @@ export class SubagentReader {
 
   constructor(private readonly agents: ContextReader) {}
 
-  private rememberList(agentId: string, entry: { at: number; value: SubagentList }): void {
+  private rememberHotLog(file: string, log: CachedLog): void {
+    this.hotLogs.delete(file);
+    if (log.size > FILE_CACHE_BYTES) return;
+    this.hotLogs.set(file, log);
+    if (this.hotLogs.size > MAX_HOT_LOG_CACHE) {
+      const oldest = this.hotLogs.keys().next().value;
+      if (oldest) this.hotLogs.delete(oldest);
+    }
+  }
+
+  private rememberTaskLog(agentId: string, entry: TaskLog): void {
+    this.taskLogs.delete(agentId);
+    this.taskLogs.set(agentId, entry);
+    if (this.taskLogs.size > MAX_TASK_LOG_CACHE) {
+      const oldest = this.taskLogs.keys().next().value;
+      if (oldest) this.taskLogs.delete(oldest);
+    }
+  }
+
+  private rememberList(agentId: string, entry: ListCacheEntry): void {
     this.listCache.delete(agentId);
     this.listCache.set(agentId, entry);
     if (this.listCache.size > MAX_LIST_CACHE) {
@@ -590,14 +688,26 @@ export class SubagentReader {
     const stat = await handle.stat();
     if (this.disposed || isCurrent?.() === false) return null;
     if (parentId && !await verifyChildHandle(handle, parentId, diskVerified)) return null;
+    const hot = this.hotLogs.get(file);
+    if (hot && hot.dev === stat.dev && hot.ino === stat.ino && hot.size === stat.size && hot.mtimeMs === stat.mtimeMs) {
+      this.rememberHotLog(file, hot);
+      const packed = this.logs.get(file);
+      if (packed) {
+        this.logs.delete(file);
+        this.logs.set(file, packed);
+      }
+      return { rows: hot.rows, mtimeMs: stat.mtimeMs };
+    }
     const previous = this.logs.get(file);
-    let cached: CachedLog | undefined;
-    if (previous?.dev === stat.dev && previous.ino === stat.ino) {
+    let cached: CachedLog | undefined =
+      hot && hot.dev === stat.dev && hot.ino === stat.ino ? hot : undefined;
+    if (!cached && previous?.dev === stat.dev && previous.ino === stat.ino) {
       const data = deserialize(previous.compressed ? await unpack(previous.payload) : previous.payload) as Pick<CachedLog, "rows" | "starts">;
       cached = { dev: stat.dev, ino: stat.ino, size: previous.size, mtimeMs: previous.mtimeMs, ...data };
     }
-    if (cached && previous && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-      if (this.logs.get(file) === previous) {
+    if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      this.rememberHotLog(file, cached);
+      if (previous && this.logs.get(file) === previous) {
         this.logs.delete(file);
         this.logs.set(file, previous);
       }
@@ -626,6 +736,7 @@ export class SubagentReader {
     };
     dedupe(next);
     if (this.disposed || isCurrent?.() === false) return null;
+    this.rememberHotLog(file, next);
     await this.rememberLog(file, next, isCurrent);
     return { rows: next.rows, mtimeMs: stat.mtimeMs };
   }
@@ -641,6 +752,7 @@ export class SubagentReader {
     knownLog?: { rows: Row[] },
     budget?: ScanBudget,
     diskVerifiedParent = false,
+    stamps?: PathStamp[],
   ): Promise<Child[]> {
     const log = knownLog ?? await this.rows(conversationId, parentId, isCurrent, diskVerifiedParent);
     const found: Child[] = [];
@@ -746,10 +858,12 @@ export class SubagentReader {
 
     // Merge authoritative on-disk runtime descriptors (`swarm/members.json` and `.system_generated/subagents/*.json`).
     const [swarmMembers, descriptors] = await Promise.all([
-      readSwarmMembers(conversationId, budget),
-      readSubagentDescriptors(conversationId, budget),
+      readSwarmMembers(conversationId, budget, stamps),
+      readSubagentDescriptors(conversationId, budget, stamps),
     ]);
-    const planTasks = swarmMembers.size > 0 ? await readSwarmPlanTasks(conversationId, budget) : new Map<string, string>();
+    const planTasks = swarmMembers.size > 0
+      ? await readSwarmPlanTasks(conversationId, budget, stamps)
+      : new Map<string, string>();
 
     for (const [key, member] of swarmMembers) {
       if (key === selfLower) continue;
@@ -821,9 +935,14 @@ export class SubagentReader {
   }
 
   /** Messages a conversation received, by sender. */
-  private async reports(conversationId: string, budget?: ScanBudget): Promise<Map<string, { at: string | null; content: string }>> {
+  private async reports(
+    conversationId: string,
+    budget?: ScanBudget,
+    stamps?: PathStamp[],
+  ): Promise<Map<string, { at: string | null; content: string }>> {
     const result = new Map<string, { at: string | null; content: string }>();
     const dir = inboxDir(conversationId);
+    await recordPathStamp(dir, stamps, true);
     if (budget && !spend(budget, "dirsLeft")) return result;
     const entries = await fs.opendir(dir).catch(() => null);
     if (!entries) return result;
@@ -833,6 +952,7 @@ export class SubagentReader {
       if (!name.endsWith(".json") || name === "read.json") continue;
       if (budget && !spend(budget, "lstatsLeft", 12)) break;
       reads++;
+      await recordPathStamp(path.join(dir, name), stamps);
       try {
         const raw = await readSafeRelativeFile(brainDir(conversationId), [".system_generated", "messages", name],
           MAX_ARTIFACT_BYTES, { allowDotSegments: true, rejectIfTooLarge: true });
@@ -962,14 +1082,16 @@ export class SubagentReader {
     isCurrent: () => boolean,
     budget?: ScanBudget,
     knownLog?: { rows: Row[]; mtimeMs: number },
+    stamps?: PathStamp[],
     visited: Set<string> = new Set([conversationId.toLowerCase()]),
     diskVerifiedParent = false,
   ): Promise<void> {
     if (depth > MAX_DEPTH || !isCurrent()) return;
     if (!knownLog && budget && !spend(budget, "lstatsLeft", 12)) return;
-    const children = await this.children(conversationId, parentId, isCurrent, knownLog, budget, diskVerifiedParent);
+    if (!knownLog) await recordPathStamp(logPath(conversationId), stamps);
+    const children = await this.children(conversationId, parentId, isCurrent, knownLog, budget, diskVerifiedParent, stamps);
     if (!children.length) return;
-    const inbox = await this.reports(conversationId, budget);
+    const inbox = await this.reports(conversationId, budget, stamps);
     for (const child of children) {
       if (!isCurrent()) return;
       const key = child.id.toLowerCase();
@@ -977,6 +1099,7 @@ export class SubagentReader {
       visited.add(key);
       // Keep enough budget for verifying ownership and walking the actual artifacts.
       if (budget && (budget.lstatsLeft < 80 || !spend(budget, "lstatsLeft", 14))) break;
+      await recordPathStamp(logPath(child.id), stamps);
       let own = await this.rows(child.id, conversationId, isCurrent, Boolean(child.verifiedByDisk));
       if (!own) {
         if (!child.verifiedByDisk) continue;
@@ -987,6 +1110,10 @@ export class SubagentReader {
         own = { rows: [], mtimeMs: Date.now() };
       }
       const summary = await this.summarize(child, conversationId, depth, inbox.get(child.id), parentClosed, own);
+      if (stamps && summary.state !== "done" && summary.state !== "failed" && summary.state !== "stopped") {
+        await recordPathStamp(path.join(REAL_CLI_DIR, "conversations", `${child.id}.db-wal`), stamps);
+        await recordPathStamp(path.join(REAL_CLI_DIR, "conversations", `${child.id}.db`), stamps);
+      }
       out.push(summary);
       await this.collect(
         child.id,
@@ -997,6 +1124,7 @@ export class SubagentReader {
         isCurrent,
         budget,
         own,
+        stamps,
         visited,
         Boolean(child.verifiedByDisk),
       );
@@ -1016,20 +1144,40 @@ export class SubagentReader {
         return { conversationId, subagents: [] };
       }
       const cached = this.listCache.get(agentId);
-      if (cached && cached.value.conversationId === conversationId && Date.now() - cached.at < 1500) {
-        this.rememberList(agentId, cached);
-        return cached.value;
+      if (cached && cached.value.conversationId === conversationId && !budget) {
+        const now = Date.now();
+        if (now - cached.at < 1500) {
+          this.rememberList(agentId, cached);
+          return cached.value;
+        }
+        if (cached.closed === (info?.closed ?? false) && !cached.hasRunning) {
+          if (!conversationId || await stampsMatch(cached.stamps)) {
+            if (this.disposed || this.agentGen.get(agentId) !== gen) return { conversationId: null, subagents: [] };
+            cached.at = Date.now();
+            this.rememberList(agentId, cached);
+            return cached.value;
+          }
+        }
       }
-      if (cached) this.listCache.delete(agentId);
+      if (cached && !budget) this.listCache.delete(agentId);
       const value: SubagentList = { conversationId, subagents: [] };
+      const stamps: PathStamp[] | undefined = budget ? undefined : [];
       if (conversationId && info) {
         await this.collect(conversationId, 1, info.closed, value.subagents, undefined,
-          () => !this.disposed && this.agentGen.get(agentId) === gen, budget);
+          () => !this.disposed && this.agentGen.get(agentId) === gen, budget, undefined, stamps);
         const latest = await this.agents.conversationOf(paseo, agentId, { fresh: true });
         if (latest?.conversationId !== conversationId) return { conversationId: latest?.conversationId ?? null, subagents: [] };
       }
       if (this.disposed || this.agentGen.get(agentId) !== gen) return { conversationId: null, subagents: [] };
-      if (!budget) this.rememberList(agentId, { at: Date.now(), value });
+      if (!budget && stamps) {
+        this.rememberList(agentId, {
+          at: Date.now(),
+          closed: info?.closed ?? false,
+          hasRunning: value.subagents.some((sub) => sub.state === "running"),
+          stamps,
+          value,
+        });
+      }
       return value;
     } finally {
       this.end(agentId);
@@ -1056,6 +1204,26 @@ export class SubagentReader {
     const result: Record<string, { total: number; running: number }> = {};
     await Promise.all(
       [...new Set(agentIds)].map(async (agentId) => {
+        if (this.disposed) return;
+        // Fast O(1) path for unchanged sessions using the live agent snapshot + stat-keyed listCache.
+        const liveInfo = await this.agents.conversationOf(paseo, agentId).catch(() => null);
+        if (!liveInfo) return;
+        const cached = this.listCache.get(agentId);
+        if (cached && cached.value.conversationId === liveInfo.conversationId && cached.closed === liveInfo.closed) {
+          const now = Date.now();
+          if (
+            now - cached.at < 1500 ||
+            (!cached.hasRunning && (!liveInfo.conversationId || await stampsMatch(cached.stamps)))
+          ) {
+            cached.at = now;
+            this.rememberList(agentId, cached);
+            result[agentId] = {
+              total: cached.value.subagents.length,
+              running: cached.value.subagents.filter((subagent) => subagent.state === "running").length,
+            };
+            return;
+          }
+        }
         const list = await this.list(paseo, agentId).catch(() => null);
         if (!list) return;
         result[agentId] = {
@@ -1128,17 +1296,61 @@ export class SubagentReader {
         const previous = canApply() ? this.taskLogs.get(agentId) : atStart;
         return previous ? undefined : null;
       }
+      const root = brainDir(info.conversationId);
       const file = logPath(info.conversationId);
       if (seq >= (this.latestRoot.get(agentId)?.seq ?? 0)) this.latestRoot.set(agentId, { seq, file });
       const previous = canApply(file) ? this.taskLogs.get(agentId) : atStart;
       const sameConversation = previous?.file === file;
       const prior = sameConversation ? previous : undefined;
+
+      // Fast O(1) stat check when the root brain dir and transcript inode/size/mtime are unchanged.
+      if (prior && (!canApply(file) || this.taskLogs.get(agentId) === prior)) {
+        const [rootStat, fileStat] = await Promise.all([
+          fs.lstat(root).catch(() => null),
+          fs.lstat(file).catch(() => null),
+        ]);
+        if (!current()) return undefined;
+        if (prior.missing) {
+          const sameMissingRoot =
+            !rootStat ||
+            (!rootStat.isSymbolicLink() &&
+              (prior.rootIno === 0 || (rootStat.dev === prior.rootDev && rootStat.ino === prior.rootIno)));
+          if (!fileStat && sameMissingRoot) {
+            if (canApply(file)) {
+              this.appliedTaskSeq.set(agentId, seq);
+              this.rememberTaskLog(agentId, prior);
+            }
+            return null;
+          }
+        } else if (
+          rootStat &&
+          !rootStat.isSymbolicLink() &&
+          rootStat.dev === prior.rootDev &&
+          rootStat.ino === prior.rootIno &&
+          fileStat &&
+          !fileStat.isSymbolicLink() &&
+          fileStat.dev === prior.dev &&
+          fileStat.ino === prior.ino &&
+          fileStat.size === prior.offset &&
+          fileStat.mtimeMs === prior.mtimeMs
+        ) {
+          if (canApply(file)) {
+            this.appliedTaskSeq.set(agentId, seq);
+            this.rememberTaskLog(agentId, prior);
+          }
+          return prior.unavailable ? undefined : prior.latest;
+        }
+      }
+
       try {
-        return await withSafeRelativeFile(brainDir(info.conversationId), [".system_generated", "logs", "transcript.jsonl"], true,
+        return await withSafeRelativeFile(root, [".system_generated", "logs", "transcript.jsonl"], true,
           async (handle) => {
-            const before = await handle.stat();
-            if (!current()) return undefined;
-            const sameFile = prior && prior.ino === before.ino && prior.dev === before.dev;
+            const [before, rootStat] = await Promise.all([
+              handle.stat(),
+              fs.lstat(root).catch(() => null),
+            ]);
+            if (!current() || !rootStat || rootStat.isSymbolicLink()) return undefined;
+            const sameFile = prior && !prior.missing && prior.ino === before.ino && prior.dev === before.dev;
             if (sameFile && prior.offset === before.size && prior.mtimeMs === before.mtimeMs &&
                 (!canApply(file) || this.taskLogs.get(agentId) === prior)) {
               // A cache hit also confirms this session ahead of any slower requests.
@@ -1176,24 +1388,65 @@ export class SubagentReader {
                 !current()) return undefined;
             const { result, earliestMutableOffset } = inspectTaskSteps([...steps.values()]);
             const committed = canApply(file) ? this.taskLogs.get(agentId) : undefined;
-            const baseline = committed?.file === file ? committed : prior;
+            const validPrior = prior && !prior.missing ? prior : undefined;
+            const validCommitted = committed && !committed.missing && committed.file === file ? committed : undefined;
+            const baseline = validCommitted ?? validPrior;
             const cleared = result.kind === "cleared" || (result.kind === "none" && baseline?.cleared === true);
             const latest = result.kind === "snapshot" ? result.snapshot : cleared ? null : baseline?.latest ?? null;
             const unavailable = result.kind === "none" && latest !== null;
             if (canApply(file)) {
               this.appliedTaskSeq.set(agentId, seq);
-              this.taskLogs.set(agentId, { ...cursor, file, ino: before.ino, dev: before.dev,
-                mtimeMs: before.mtimeMs, steps, earliestMutableOffset, latest, cleared, unavailable });
+              this.rememberTaskLog(agentId, {
+                ...cursor,
+                file,
+                rootDev: rootStat.dev,
+                rootIno: rootStat.ino,
+                ino: before.ino,
+                dev: before.dev,
+                mtimeMs: before.mtimeMs,
+                steps,
+                earliestMutableOffset,
+                latest,
+                cleared,
+                unavailable,
+              });
             }
             return unavailable ? undefined : latest;
           });
       } catch (error) {
         if (!current()) return undefined;
         const baseline = canApply(file) ? this.taskLogs.get(agentId) : previous;
-        if (baseline?.file !== file && (baseline || (error as NodeJS.ErrnoException)?.code === "ENOENT")) {
+        const nonMissingBaseline = baseline && !baseline.missing ? baseline : undefined;
+        const isEnoent =
+          (error as NodeJS.ErrnoException)?.code === "ENOENT" ||
+          ((error as Error)?.cause as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+        if (nonMissingBaseline?.file !== file && (nonMissingBaseline || isEnoent)) {
           if (canApply(file)) {
             this.appliedTaskSeq.set(agentId, seq);
-            this.taskLogs.delete(agentId);
+            if (isEnoent) {
+              const rootStat = await fs.lstat(root).catch(() => null);
+              if (current() && canApply(file)) {
+                this.rememberTaskLog(agentId, {
+                  offset: 0,
+                  anchorStart: 0,
+                  anchorBytes: Buffer.alloc(0),
+                  file,
+                  rootDev: rootStat && !rootStat.isSymbolicLink() ? rootStat.dev : 0,
+                  rootIno: rootStat && !rootStat.isSymbolicLink() ? rootStat.ino : 0,
+                  ino: 0,
+                  dev: 0,
+                  mtimeMs: 0,
+                  missing: true,
+                  steps: new Map(),
+                  earliestMutableOffset: null,
+                  latest: null,
+                  cleared: false,
+                  unavailable: false,
+                });
+              }
+            } else {
+              this.taskLogs.delete(agentId);
+            }
           }
           return null;
         }
@@ -1340,15 +1593,26 @@ export class SubagentReader {
   forget(agentId: string): void {
     if (this.inFlightCount.has(agentId)) this.agentGen.set(agentId, (this.agentGen.get(agentId) ?? 0) + 1);
     const file = this.taskLogs.get(agentId);
-    if (file) this.logs.delete(file.file);
+    if (file) {
+      this.logs.delete(file.file);
+      this.hotLogs.delete(file.file);
+    }
     this.taskLogs.delete(agentId);
     this.taskSeq.delete(agentId);
     this.appliedTaskSeq.delete(agentId);
     this.latestRoot.delete(agentId);
     const cached = this.listCache.get(agentId);
     if (cached) {
-      if (cached.value.conversationId) this.logs.delete(logPath(cached.value.conversationId));
-      for (const subagent of cached.value.subagents) this.logs.delete(logPath(subagent.id));
+      if (cached.value.conversationId) {
+        const rootLog = logPath(cached.value.conversationId);
+        this.logs.delete(rootLog);
+        this.hotLogs.delete(rootLog);
+      }
+      for (const subagent of cached.value.subagents) {
+        const subLog = logPath(subagent.id);
+        this.logs.delete(subLog);
+        this.hotLogs.delete(subLog);
+      }
     }
     this.listCache.delete(agentId);
   }
@@ -1362,6 +1626,7 @@ export class SubagentReader {
     this.appliedTaskSeq.clear();
     this.latestRoot.clear();
     this.logs.clear();
+    this.hotLogs.clear();
     this.listCache.clear();
   }
 }

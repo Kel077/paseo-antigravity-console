@@ -18,6 +18,7 @@ import { decode, int as number, message, seconds, text } from "./protobuf";
 
 const CONVERSATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DB_CACHE = 250;
+const MAX_AGENTS_CACHE = 500;
 
 interface GenerationUsage {
   idx: number;
@@ -120,6 +121,9 @@ function windowForModel(model: string | null): number | null {
 }
 
 const dbCache = new Map<string, IncrementalDbCache>();
+const inFlightDbReads = new Map<string, Promise<IncrementalDbCache | null>>();
+let missingDbDirMtimeMs = -1;
+const missingDbConversations = new Set<string>();
 
 function rememberDb(key: string, entry: IncrementalDbCache) {
   dbCache.delete(key);
@@ -134,8 +138,9 @@ function buildUsageFromCache(
   entry: IncrementalDbCache,
   model: string | null,
   customPricing: Readonly<Record<string, ModelRates>>,
+  precomputedPricingSig?: string,
 ): ContextUsage | null {
-  const pricingSig = JSON.stringify(customPricing);
+  const pricingSig = precomputedPricingSig ?? JSON.stringify(customPricing);
   if (entry.result?.pricingSig === pricingSig && entry.result.model === model) return entry.result.usage;
   if (entry.generations.length === 0) return null;
   if (entry.pricingSig !== pricingSig) {
@@ -200,91 +205,127 @@ export async function readConversationUsage(
   conversationId: string,
   model: string | null,
   customPricing: Readonly<Record<string, ModelRates>> = {},
+  options?: { pricingSig?: string; conversationsDirMtimeMs?: number | null },
 ): Promise<ContextUsage | null> {
   if (!CONVERSATION_ID.test(conversationId)) return null;
+  const dirMtime = options?.conversationsDirMtimeMs;
+  if (typeof dirMtime === "number" && dirMtime > 0) {
+    if (dirMtime !== missingDbDirMtimeMs) {
+      missingDbDirMtimeMs = dirMtime;
+      missingDbConversations.clear();
+    } else if (missingDbConversations.has(conversationId)) {
+      return null;
+    }
+  }
   const conversations = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
   const file = path.join(conversations, `${conversationId}.db`);
-  const stat = await fs.stat(file).catch(() => null);
+  const [stat, walStat] = await Promise.all([
+    fs.stat(file).catch(() => null),
+    fs.stat(`${file}-wal`).catch(() => null),
+  ]);
   if (!stat?.isFile()) {
     dbCache.delete(conversationId);
+    if (typeof dirMtime === "number" && dirMtime > 0 && dirMtime === missingDbDirMtimeMs) {
+      if (missingDbConversations.size >= MAX_DB_CACHE) {
+        const oldest = missingDbConversations.values().next().value;
+        if (oldest) missingDbConversations.delete(oldest);
+      }
+      missingDbConversations.add(conversationId);
+    }
     return null;
   }
-  const walStat = await fs.stat(`${file}-wal`).catch(() => null);
+  missingDbConversations.delete(conversationId);
   const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${walStat?.ino ?? 0}:${walStat?.mtimeMs ?? 0}:${walStat?.size ?? 0}`;
   const updatedAtMs = Math.max(stat.mtimeMs, walStat?.mtimeMs ?? 0);
-  const module = await loadSqlite();
   const cached = dbCache.get(conversationId);
 
-  // When only pricing or model label changed, recompute in memory without touching SQLite.
+  // O(1) memory cache hit when the SQLite file and WAL have identical inode, mtime, and byte size.
   if (cached && cached.signature === signature) {
     rememberDb(conversationId, cached);
-    return buildUsageFromCache(cached, model, customPricing);
+    return buildUsageFromCache(cached, model, customPricing, options?.pricingSig);
   }
 
-  if (!module) return cached ? buildUsageFromCache(cached, model, customPricing) : null;
-
-  let previous = cached && cached.ino === stat.ino && stat.size >= cached.size ? cached : undefined;
-  let nextLastGenIndex = previous?.lastGenIndex ?? -1;
-
-  let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
-  try {
-    db = openSqliteReadOnly(module, file);
-    db.exec("BEGIN");
-    if (previous && nextLastGenIndex >= 0) {
-      const maxRow = db.prepare("SELECT MAX(idx) AS maxIdx FROM gen_metadata").get() as { maxIdx?: number | null } | undefined;
-      const maxIdx = typeof maxRow?.maxIdx === "number" ? maxRow.maxIdx : -1;
-      if (maxIdx < nextLastGenIndex) {
-        // Table was truncated or rewritten: rebuild cleanly from scratch.
-        nextLastGenIndex = -1;
-        previous = undefined;
+  let inflight = inFlightDbReads.get(conversationId);
+  if (!inflight) {
+    inflight = (async (): Promise<IncrementalDbCache | null> => {
+      const module = await loadSqlite();
+      const latestCached = dbCache.get(conversationId);
+      if (latestCached && latestCached.signature === signature) {
+        rememberDb(conversationId, latestCached);
+        return latestCached;
       }
-    }
-    const rows = db
-      .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
-      .all(nextLastGenIndex) as Array<{ idx: number; data: Uint8Array | null }>;
-    const started = readStepTimestamps(db);
-    const appended: GenerationUsage[] = [];
-    for (const row of rows) {
-      nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
-      if (!row.data) continue;
-      const parsed = parseGeneration(row.idx, new Uint8Array(row.data));
-      if (!parsed) continue;
-      appended.push(parsed);
-    }
+      if (!module) return latestCached ?? null;
 
-    const prefixes = previous?.prefixes ?? [];
-    if (previous) {
-      const oldTimes = previous.started;
-      const changed = previous.generations.findIndex(({ responseId }) =>
-        responseId !== null && oldTimes.get(responseId) !== started.get(responseId));
-      if (changed >= 0 && changed < prefixes.length) prefixes.length = changed;
-    }
-    const generations = previous?.generations ?? [];
-    for (const gen of appended) generations.push(gen);
-    const entry: IncrementalDbCache = {
-      signature,
-      ino: stat.ino,
-      size: stat.size,
-      lastGenIndex: nextLastGenIndex,
-      generations,
-      started,
-      prefixes,
-      pricingSig: previous?.pricingSig,
-      fallbackAt: previous?.fallbackAt ?? (stat.birthtimeMs || stat.mtimeMs),
-      updatedAtMs,
-    };
-    rememberDb(conversationId, entry);
-    return buildUsageFromCache(entry, model, customPricing);
-  } catch (error) {
-    console.error(`antigravity-accounts: could not read context usage of ${conversationId}`, error);
-    return previous ? buildUsageFromCache(previous, model, customPricing) : null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Already closed.
-    }
+      let previous = latestCached && latestCached.ino === stat.ino && stat.size >= latestCached.size ? latestCached : undefined;
+      let nextLastGenIndex = previous?.lastGenIndex ?? -1;
+
+      let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
+      try {
+        db = openSqliteReadOnly(module, file);
+        db.exec("BEGIN");
+        if (previous && nextLastGenIndex >= 0) {
+          const maxRow = db.prepare("SELECT MAX(idx) AS maxIdx FROM gen_metadata").get() as { maxIdx?: number | null } | undefined;
+          const maxIdx = typeof maxRow?.maxIdx === "number" ? maxRow.maxIdx : -1;
+          if (maxIdx < nextLastGenIndex) {
+            // Table was truncated or rewritten: rebuild cleanly from scratch.
+            nextLastGenIndex = -1;
+            previous = undefined;
+          }
+        }
+        const rows = db
+          .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
+          .all(nextLastGenIndex) as Array<{ idx: number; data: Uint8Array | null }>;
+        const started = readStepTimestamps(db);
+        const appended: GenerationUsage[] = [];
+        for (const row of rows) {
+          nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
+          if (!row.data) continue;
+          const parsed = parseGeneration(row.idx, new Uint8Array(row.data));
+          if (!parsed) continue;
+          appended.push(parsed);
+        }
+
+        const prefixes = previous?.prefixes ?? [];
+        if (previous) {
+          const oldTimes = previous.started;
+          const changed = previous.generations.findIndex(({ responseId }) =>
+            responseId !== null && oldTimes.get(responseId) !== started.get(responseId));
+          if (changed >= 0 && changed < prefixes.length) prefixes.length = changed;
+        }
+        const generations = previous?.generations ?? [];
+        for (const gen of appended) generations.push(gen);
+        const entry: IncrementalDbCache = {
+          signature,
+          ino: stat.ino,
+          size: stat.size,
+          lastGenIndex: nextLastGenIndex,
+          generations,
+          started,
+          prefixes,
+          pricingSig: previous?.pricingSig,
+          fallbackAt: previous?.fallbackAt ?? (stat.birthtimeMs || stat.mtimeMs),
+          updatedAtMs,
+        };
+        rememberDb(conversationId, entry);
+        return entry;
+      } catch (error) {
+        console.error(`antigravity-accounts: could not read context usage of ${conversationId}`, error);
+        return previous ?? null;
+      } finally {
+        try {
+          db?.close();
+        } catch {
+          // Already closed.
+        }
+      }
+    })().finally(() => {
+      inFlightDbReads.delete(conversationId);
+    });
+    inFlightDbReads.set(conversationId, inflight);
   }
+
+  const entry = await inflight;
+  return entry ? buildUsageFromCache(entry, model, customPricing, options?.pricingSig) : null;
 }
 
 interface AgentInfo {
@@ -313,9 +354,14 @@ function providerConversationId(handle: unknown): string | null {
   return firstUuid(fields.sessionId, fields.conversationId);
 }
 
+const persistenceIdCache = new WeakMap<object, string | null>();
+
 /** Extracts an explicit Antigravity conversation UUID from Paseo persistence metadata. */
 export function conversationIdFrom(persistence: unknown): string | null {
-  if (!persistence || typeof persistence !== "object") return null;
+  if (!persistence) return null;
+  if (typeof persistence === "string") return firstUuid(persistence);
+  if (typeof persistence !== "object") return null;
+  if (persistenceIdCache.has(persistence)) return persistenceIdCache.get(persistence)!;
   const record = persistence as {
     conversationId?: unknown;
     nativeHandle?: unknown;
@@ -324,18 +370,32 @@ export function conversationIdFrom(persistence: unknown): string | null {
   };
   const meta = record.metadata as Record<string, unknown> | undefined;
   const structured = providerConversationId(meta?.pluginProviderPersistence);
-  if (structured) return structured;
+  if (structured) {
+    persistenceIdCache.set(persistence, structured);
+    return structured;
+  }
   for (const handle of [record.sessionId, record.nativeHandle]) {
     if (typeof handle !== "string" || !handle.startsWith("plugin:")) continue;
     try {
       const id = providerConversationId(JSON.parse(handle.slice("plugin:".length)));
-      if (id) return id;
+      if (id) {
+        persistenceIdCache.set(persistence, id);
+        return id;
+      }
     } catch {
       // Another handle or a legacy field may still identify the session.
     }
   }
-  return firstUuid(record.conversationId, record.nativeHandle, record.sessionId,
-    meta?.conversationId, meta?.nativeHandle, meta?.sessionId);
+  const resolved = firstUuid(
+    record.conversationId,
+    record.nativeHandle,
+    record.sessionId,
+    meta?.conversationId,
+    meta?.nativeHandle,
+    meta?.sessionId,
+  );
+  persistenceIdCache.set(persistence, resolved);
+  return resolved;
 }
 
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -360,8 +420,6 @@ interface AgentCache {
   freshBatch?: Promise<AgentInfo | null>;
 }
 
-const MAX_AGENTS_CACHE = 500;
-
 /** Maps agents to their agy conversations using the host's live snapshot when available. */
 export class ContextReader {
   private readonly agents = new Map<string, AgentCache>();
@@ -372,9 +430,8 @@ export class ContextReader {
     this.agents.set(agentId, entry);
     if (this.agents.size > MAX_AGENTS_CACHE) {
       for (const [key, candidate] of this.agents) {
-        if (key === agentId || candidate.refreshing) continue;
-        this.agents.delete(key);
         if (this.agents.size <= MAX_AGENTS_CACHE) break;
+        if (!candidate.refreshing) this.agents.delete(key);
       }
     }
   }
@@ -384,26 +441,36 @@ export class ContextReader {
     if (!entry) {
       entry = { info: null, appliedSeq: 0 };
       this.touchAgent(agentId, entry);
-    } else {
-      this.touchAgent(agentId, entry);
     }
     const cached = entry.info;
     const handle = paseo.agents.ref(agentId);
     const live = !fresh && typeof handle.current === "function" ? handle.current() : null;
-    if (live && (!cached || conversationIdFrom(live.persistence) !== cached.conversationId ||
-        Boolean(live.archivedAt) !== cached.archived)) {
+    if (live) {
       const info = agentInfo(live);
-      entry.appliedSeq = ++this.refreshSeq;
-      entry.refreshing = undefined;
-      entry.info = info;
-      return info;
+      if (
+        !cached ||
+        info.conversationId !== cached.conversationId ||
+        info.archived !== cached.archived ||
+        !entry.refreshing
+      ) {
+        if (info.conversationId !== cached?.conversationId || info.archived !== cached?.archived) {
+          entry.appliedSeq = ++this.refreshSeq;
+          entry.refreshing = undefined;
+        }
+        entry.info = info;
+        this.touchAgent(agentId, entry);
+        return info;
+      }
     }
     const pending = fresh ? entry.freshBatch : entry.refreshing;
     if (pending) return pending;
-    if (!fresh && cached && Date.now() - cached.fetchedAt < (live ? 20_000 : 3_000)) return cached;
+    const ttlMs = cached && (!cached.antigravity || cached.conversationId !== null) ? 5 * 60_000 : 30_000;
+    if (!fresh && cached && Date.now() - cached.fetchedAt < ttlMs) {
+      this.touchAgent(agentId, entry);
+      return cached;
+    }
     const seq = ++this.refreshSeq;
     const refresh = Promise.resolve().then(async () => {
-      if (entry.freshBatch === refresh) entry.freshBatch = undefined;
       if (entry.forgotten) return null;
       try {
         const snapshot = await handle.refresh().catch(() => null);
@@ -413,9 +480,11 @@ export class ContextReader {
         if (seq >= entry.appliedSeq) {
           entry.appliedSeq = seq;
           entry.info = info;
+          if (info && this.agents.get(agentId) === entry) this.touchAgent(agentId, entry);
         }
         return info;
       } finally {
+        if (entry.freshBatch === refresh) entry.freshBatch = undefined;
         if (entry.refreshing === refresh) entry.refreshing = undefined;
         if (!entry.refreshing && !entry.info && this.agents.get(agentId) === entry) this.agents.delete(agentId);
       }
@@ -432,8 +501,14 @@ export class ContextReader {
   ): Promise<{ usage: Record<string, ContextUsage | null>; native: string[] }> {
     const usage: Record<string, ContextUsage | null> = {};
     const native: string[] = [];
+    const uniqueIds = [...new Set(agentIds)];
+    if (uniqueIds.length === 0) return { usage, native };
+    const pricingSig = JSON.stringify(customPricing);
+    const conversationsDir = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
+    const dirStat = await fs.stat(conversationsDir).catch(() => null);
+    const conversationsDirMtimeMs = dirStat?.isDirectory() ? dirStat.mtimeMs : null;
     await Promise.all(
-      [...new Set(agentIds)].map(async (agentId) => {
+      uniqueIds.map(async (agentId) => {
         const info = await this.info(paseo, agentId);
         if (!info?.antigravity) {
           usage[agentId] = null;
@@ -444,7 +519,10 @@ export class ContextReader {
         }
         // Always read incremental usage so cumulative session stats remain available even with native context meters.
         usage[agentId] = info.conversationId
-          ? await readConversationUsage(info.conversationId, info.model, customPricing)
+          ? await readConversationUsage(info.conversationId, info.model, customPricing, {
+              pricingSig,
+              conversationsDirMtimeMs,
+            })
           : null;
       }),
     );

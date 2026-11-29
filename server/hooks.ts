@@ -1,6 +1,7 @@
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -142,6 +143,12 @@ export class PendingSwitches {
   private readonly recoveryAccount = new Map<string, string>();
   private sequence = 0;
   private loaded = false;
+  private initPromise: Promise<void> | null = null;
+  private saveScheduled = false;
+  private saveDirty = false;
+  private saveDirReady = false;
+  private saveSeq = 0;
+  private saveChain: Promise<void> = Promise.resolve();
   disposed = false;
 
   constructor(private readonly canPersist = () => false, private readonly file = path.join(dataDir(), "open-intents.json")) {}
@@ -164,78 +171,138 @@ export class PendingSwitches {
     this.diagnostics.add(problem);
   }
 
+  init(): Promise<void> {
+    if (this.loaded) return Promise.resolve();
+    this.initPromise ??= (async () => {
+      try {
+        const text = await fs.readFile(this.file, "utf8");
+        if (this.loaded) return;
+        this.loaded = true;
+        this.applyJournalJson(text);
+      } catch (error) {
+        if (this.loaded) return;
+        this.loaded = true;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.report(`Could not load open-intents.json: ${error instanceof SyntaxError ? "invalid JSON" : String(error)}`);
+      }
+    })();
+    return this.initPromise;
+  }
+
   load() {
     if (this.loaded) return;
     this.loaded = true;
     try {
-      const raw = JSON.parse(readFileSync(this.file, "utf8")) as unknown;
-      if (!raw || typeof raw !== "object") throw new Error("Expected a recovery journal");
-      let entries: unknown[];
-      if (Array.isArray(raw)) entries = raw;
-      else if ("version" in raw) {
-        if (raw.version !== 1) throw new Error("Unknown recovery journal version");
-        entries = "intents" in raw && Array.isArray(raw.intents) ? raw.intents : [];
-        if (!("intents" in raw) || !Array.isArray(raw.intents)) this.report("Invalid open-intents.json intents list.");
-        const watermarks = "revokedRuntimes" in raw && raw.revokedRuntimes;
-        if ("lastConfirmed" in raw && raw.lastConfirmed && typeof raw.lastConfirmed === "object") {
-          for (const [id, value] of Object.entries(raw.lastConfirmed)) {
-            const result = confirmedAccountSchema.safeParse(value);
-            if (result.success) this.lastConfirmed.set(id, result.data);
-            else this.report(`Skipped invalid confirmed account for "${id}".`);
-          }
-        }
-        if (watermarks && typeof watermarks === "object" && !Array.isArray(watermarks)) {
-          for (const [id, at] of Object.entries(watermarks)) {
-            if (id.trim() && typeof at === "number" && Number.isFinite(at) && at >= 0) this.revokedRuntime.set(id, at);
-            else this.report(`Skipped invalid open-intents.json revokedRuntimes entry for "${id}".`);
-          }
-        } else this.report("Invalid open-intents.json revokedRuntimes map.");
-        if ("revokedRequests" in raw) {
-          if (Array.isArray(raw.revokedRequests)) {
-            for (const key of raw.revokedRequests) {
-              try {
-                const [agentId, requestId] = z.tuple([identifier, identifier]).parse(JSON.parse(key));
-                this.revokedRequests.add(JSON.stringify([agentId, requestId]));
-              } catch { this.report("Skipped invalid open-intents.json revokedRequests entry."); }
-            }
-          } else this.report("Invalid open-intents.json revokedRequests list.");
-        }
-      } else {
-        entries = Object.entries(raw).map(([agentId, intent]) =>
-          intent && typeof intent === "object" && !Array.isArray(intent) ? { agentId, ...intent } : intent);
-      }
-      for (const [index, entry] of entries.entries()) {
-        const parsed = openIntentSchema.safeParse(entry);
-        if (!parsed.success) {
-          this.report(`Skipped invalid open-intents.json entry ${index + 1} (${parsed.error.issues.map(i => i.path.join(".")).join(", ")}).`);
-          continue;
-        }
-        const intent = { ...parsed.data, persistent: true, recovered: true,
-          preAlive: parsed.data.preAlive ?? !["closed", "error"].includes(parsed.data.preStatus ?? "unknown"),
-        };
-        if (intent.persistedToHost) continue;
-        if (intent.consumedRequestId) this.setRequestState(intent.agentId, intent.consumedRequestId, intent.confirmed ? "consumed" : "consuming");
-        this.openIntents.set(intent.agentId, intent);
-        this.sessions.set(intent.agentId, intent);
-        if (intent.confirmed && !this.lastConfirmed.has(intent.agentId)) this.rememberConfirmed(intent);
-        this.trackCreateRedirect(intent, intent.openedAt);
-        this.sequence = Math.max(this.sequence, intent.gen);
-      }
+      this.applyJournalJson(readFileSync(this.file, "utf8"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.report(`Could not load open-intents.json: ${error instanceof SyntaxError ? "invalid JSON" : String(error)}`);
     }
   }
 
+  private applyJournalJson(source: string) {
+    const raw = JSON.parse(source) as unknown;
+    if (!raw || typeof raw !== "object") throw new Error("Expected a recovery journal");
+    let entries: unknown[];
+    if (Array.isArray(raw)) entries = raw;
+    else if ("version" in raw) {
+      if (raw.version !== 1) throw new Error("Unknown recovery journal version");
+      entries = "intents" in raw && Array.isArray(raw.intents) ? raw.intents : [];
+      if (!("intents" in raw) || !Array.isArray(raw.intents)) this.report("Invalid open-intents.json intents list.");
+      const watermarks = "revokedRuntimes" in raw && raw.revokedRuntimes;
+      if ("lastConfirmed" in raw && raw.lastConfirmed && typeof raw.lastConfirmed === "object") {
+        for (const [id, value] of Object.entries(raw.lastConfirmed)) {
+          const result = confirmedAccountSchema.safeParse(value);
+          if (result.success) this.lastConfirmed.set(id, result.data);
+          else this.report(`Skipped invalid confirmed account for "${id}".`);
+        }
+      }
+      if (watermarks && typeof watermarks === "object" && !Array.isArray(watermarks)) {
+        for (const [id, at] of Object.entries(watermarks)) {
+          if (id.trim() && typeof at === "number" && Number.isFinite(at) && at >= 0) this.revokedRuntime.set(id, at);
+          else this.report(`Skipped invalid open-intents.json revokedRuntimes entry for "${id}".`);
+        }
+      } else this.report("Invalid open-intents.json revokedRuntimes map.");
+      if ("revokedRequests" in raw) {
+        if (Array.isArray(raw.revokedRequests)) {
+          for (const key of raw.revokedRequests) {
+            try {
+              const [agentId, requestId] = z.tuple([identifier, identifier]).parse(JSON.parse(key));
+              this.revokedRequests.add(JSON.stringify([agentId, requestId]));
+            } catch { this.report("Skipped invalid open-intents.json revokedRequests entry."); }
+          }
+        } else this.report("Invalid open-intents.json revokedRequests list.");
+      }
+    } else {
+      entries = Object.entries(raw).map(([agentId, intent]) =>
+        intent && typeof intent === "object" && !Array.isArray(intent) ? { agentId, ...intent } : intent);
+    }
+    for (const [index, entry] of entries.entries()) {
+      const parsed = openIntentSchema.safeParse(entry);
+      if (!parsed.success) {
+        this.report(`Skipped invalid open-intents.json entry ${index + 1} (${parsed.error.issues.map(i => i.path.join(".")).join(", ")}).`);
+        continue;
+      }
+      const intent = { ...parsed.data, persistent: true, recovered: true,
+        preAlive: parsed.data.preAlive ?? !["closed", "error"].includes(parsed.data.preStatus ?? "unknown"),
+      };
+      if (intent.persistedToHost) continue;
+      if (intent.consumedRequestId) this.setRequestState(intent.agentId, intent.consumedRequestId, intent.confirmed ? "consumed" : "consuming");
+      this.openIntents.set(intent.agentId, intent);
+      this.sessions.set(intent.agentId, intent);
+      if (intent.confirmed && !this.lastConfirmed.has(intent.agentId)) this.rememberConfirmed(intent);
+      this.trackCreateRedirect(intent, intent.openedAt);
+      this.sequence = Math.max(this.sequence, intent.gen);
+    }
+  }
+
+  private serializeJournal(): string {
+    return JSON.stringify({
+      version: 1, intents: [...this.openIntents.values()].filter(i => i.persistent),
+      lastConfirmed: Object.fromEntries([...this.lastConfirmed].filter(([, record]) => !record.persistedToHost)),
+      revokedRuntimes: Object.fromEntries(this.revokedRuntime), revokedRequests: [...this.revokedRequests],
+    });
+  }
+
   private save() {
     if (this.disposed || !this.canPersist()) return;
+    this.saveDirty = true;
+    if (this.saveScheduled) return;
+    this.saveScheduled = true;
+    queueMicrotask(() => {
+      this.saveScheduled = false;
+      if (this.disposed || !this.saveDirty || !this.canPersist()) return;
+      this.saveDirty = false;
+      const body = this.serializeJournal();
+      const seq = ++this.saveSeq;
+      const tmp = this.file + "." + randomUUID();
+      this.saveChain = this.saveChain
+        .then(async () => {
+          if (this.disposed || seq !== this.saveSeq) return;
+          if (!this.saveDirReady) {
+            await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+            this.saveDirReady = true;
+          }
+          await fs.writeFile(tmp, body, { mode: 0o600 });
+          if (this.disposed || seq !== this.saveSeq) {
+            await fs.rm(tmp, { force: true }).catch(() => undefined);
+            return;
+          }
+          await fs.rename(tmp, this.file);
+        })
+        .catch(async (error) => {
+          this.report(`Could not save open-intents.json (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
+          await fs.rm(tmp, { force: true }).catch(() => undefined);
+        });
+    });
+  }
+
+  private flushSaveSync() {
+    if (!this.saveDirty || !this.canPersist()) return;
+    this.saveDirty = false;
+    ++this.saveSeq;
     const tmp = this.file + "." + randomUUID();
     try {
       mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      writeFileSync(tmp, JSON.stringify({
-        version: 1, intents: [...this.openIntents.values()].filter(i => i.persistent),
-        lastConfirmed: Object.fromEntries([...this.lastConfirmed].filter(([, record]) => !record.persistedToHost)),
-        revokedRuntimes: Object.fromEntries(this.revokedRuntime), revokedRequests: [...this.revokedRequests],
-      }), { mode: 0o600 });
+      writeFileSync(tmp, this.serializeJournal(), { mode: 0o600 });
       renameSync(tmp, this.file);
     } catch (error) {
       this.report(`Could not save open-intents.json (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
@@ -952,6 +1019,7 @@ export class PendingSwitches {
   }
 
   dispose() {
+    this.flushSaveSync();
     this.disposed = true;
     this.unseenRefreshes.clear();
     this.orphanedCreateAccounts.clear();
@@ -1248,7 +1316,7 @@ export function registerHooks(
   observers?: HookObservers,
 ): Array<() => void> {
   const removers: Array<() => void> = [];
-  pending.load();
+  void pending.init();
   pending.noteOpen = fallback?.noteOpen.bind(fallback);
   pending.onConversationAccount = observers?.onConversationAccount;
   let disposed = false;

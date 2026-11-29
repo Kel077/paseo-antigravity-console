@@ -59,7 +59,7 @@ export default function contribute(server: PluginServerContext) {
   const subagents = new SubagentReader(context);
   const artifacts = new ArtifactReader(context, subagents);
   const orchestrator = new OrchestratorSettings(service);
-  const ready = Promise.all([service.init(), pricing.load()]).then(() => undefined);
+  const ready = Promise.all([service.init(), pricing.load(), stats.init(), pending.init()]).then(() => undefined);
 
   // Learn every account's state and model catalog once in the background so pickers can show them.
   const warmup = setTimeout(() => {
