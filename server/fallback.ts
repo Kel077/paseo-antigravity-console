@@ -48,6 +48,10 @@ export function classify(message: string, code?: string): FailureKind {
   return "error";
 }
 
+function isAccountScoped(reason: FailureKind): boolean {
+  return reason === "quota" || reason === "auth";
+}
+
 interface TentativeCooldown {
   accountId: string;
   pool: QuotaPool;
@@ -398,9 +402,10 @@ export class FallbackController {
         const latestTurn = this.latestTurn.get(agent.id);
         if (turnId && latestTurn && turnId !== latestTurn) return;
         const hadActiveTurn = Boolean(turnId || !latestTurn) && this.activeTurns.delete(agent.id);
-        // Ignore out-of-turn exits on idle sessions and upfront pre-turn rejections where no
-        // provider turn ever started (and preserve any pending retry timer if one is armed).
-        if (outcome.kind === "failed" && !turnId && !hadActiveTurn) {
+        // Ignore non-account-scoped out-of-turn exits on idle sessions and upfront pre-turn
+        // rejections where no provider turn ever started (preserving any armed retry timer).
+        if (outcome.kind === "failed" && !turnId && !hadActiveTurn &&
+            !isAccountScoped(classify(outcome.error.message, outcome.error.code))) {
           if (this.retryTimers.has(agent.id)) return;
           this.invalidatePreemptive(agent.id);
           this.latestTurn.delete(agent.id);
@@ -515,7 +520,7 @@ export class FallbackController {
   ): Promise<void> {
     const stale = () => historical || failedTurnStale() || (failedTurnId !== null && this.latestTurn.get(agentId) !== failedTurnId);
     const reason = classify(error.message, error.code);
-    const accountScoped = reason === "quota" || reason === "auth";
+    const accountScoped = isAccountScoped(reason);
     const pool = quotaPoolForModel(model);
     const fromLabel = this.service.labelOf(current);
     const message = error.message.slice(0, 400);
