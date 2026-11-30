@@ -48,11 +48,23 @@ export function classify(message: string, code?: string): FailureKind {
   return "error";
 }
 
+interface TentativeCooldown {
+  accountId: string;
+  pool: QuotaPool;
+  entry: CooldownEntry;
+}
+
 interface Chain {
   /** Retries spent on the current account. */
   attempts: number;
   /** Accounts this failure chain already ran on. */
   tried: Set<string>;
+  /** Unconfirmed cooldown from a first non-quota/non-auth failure, cleared if switching still fails. */
+  tentative?: TentativeCooldown;
+  /** Generation of the active failure handler currently owning this chain. */
+  ownerGen?: number;
+  /** True once this handler handed off to a scheduled retry or post-switch resume turn. */
+  resumed?: boolean;
 }
 
 interface CooldownEntry {
@@ -182,6 +194,7 @@ export class FallbackController {
   private readonly cooldowns = new Map<string, AccountCooldownState>();
   /** Per-agent pending retry timer, canceled when a new turn starts or completes. */
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
+  private readonly activeTurns = new Set<string>();
   private readonly latestTurn = new Map<string, string>();
   private readonly turnGen = new Map<string, number>();
   // The matching open belongs to this chain and must not cancel its next candidate.
@@ -236,12 +249,35 @@ export class FallbackController {
     return null;
   }
 
-  private setCooldown(accountId: string, pool: QuotaPool, until: number, reason: FailureKind): void {
+  private setCooldown(accountId: string, pool: QuotaPool, until: number, reason: FailureKind): CooldownEntry {
     const entry = this.cooldowns.get(accountId) ?? {};
-    entry[pool] = { until, reason, baseline: pool === "unknown" && reason === "quota"
+    const item: CooldownEntry = { until, reason, baseline: pool === "unknown" && reason === "quota"
       ? quotaSnapshot(this.service.knownQuota(accountId)) : undefined };
+    entry[pool] = item;
     this.cooldowns.set(accountId, entry);
     this.service.notifyChange();
+    return item;
+  }
+
+  private clearTentativeCooldown(tentative: TentativeCooldown | undefined): void {
+    if (!tentative) return;
+    const entry = this.cooldowns.get(tentative.accountId);
+    if (!entry || entry[tentative.pool] !== tentative.entry) return;
+    delete entry[tentative.pool];
+    if (!Object.keys(entry).length) this.cooldowns.delete(tentative.accountId);
+    this.service.notifyChange();
+  }
+
+  private dropChain(agentId: string, keepTentative = false): void {
+    const chain = this.chains.get(agentId);
+    if (chain) this.releaseChain(agentId, chain, undefined, keepTentative);
+  }
+
+  /** Releases a specific failure chain without ever dropping a newer replacement chain. */
+  private releaseChain(agentId: string, chain: Chain, ownerGen?: number, keepTentative = false): void {
+    if (ownerGen !== undefined && chain.ownerGen !== ownerGen) return;
+    if (!keepTentative) this.clearTentativeCooldown(chain.tentative);
+    if (this.chains.get(agentId) === chain) this.chains.delete(agentId);
   }
 
   /** Clears active cooldowns for one account (or all accounts when omitted). */
@@ -298,6 +334,7 @@ export class FallbackController {
   }
 
   invalidatePreemptive(agentId: string): void {
+    this.activeTurns.delete(agentId);
     this.onReloadOpen.delete(agentId);
     this.turnGen.set(agentId, ++this.sequence);
     this.cancelRetry(agentId);
@@ -306,13 +343,14 @@ export class FallbackController {
   /** Cancels any pending automatic retry and resets the failure chain for an agent (e.g. manual switch). */
   cancelAgent(agentId: string): void {
     this.invalidatePreemptive(agentId);
-    this.chains.delete(agentId);
+    this.dropChain(agentId);
   }
 
   /** Cancels all pending automatic retries and clears active failure chains (e.g. fallback turned off). */
   cancelAllRetries(): void {
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
+    for (const chain of this.chains.values()) this.clearTentativeCooldown(chain.tentative);
     this.chains.clear();
   }
 
@@ -340,15 +378,17 @@ export class FallbackController {
       server.addHook("agent.turn.before", async ({ agent, turnId }) => {
         if (!isAntigravityProvider(agent.provider)) return;
         this.invalidatePreemptive(agent.id);
+        this.activeTurns.add(agent.id);
         if (turnId) this.latestTurn.set(agent.id, turnId);
         else this.latestTurn.delete(agent.id);
       }),
       server.addHook("agent.archive.after", async ({ agent }) => {
         this.cancelRetry(agent.id);
+        this.activeTurns.delete(agent.id);
         this.onReloadOpen.delete(agent.id);
         this.turnGen.delete(agent.id);
         this.latestTurn.delete(agent.id);
-        this.chains.delete(agent.id);
+        this.dropChain(agent.id);
       }),
       // Invalidate old work on entry; confirm and attribute the finished turn
       // before its failure handler can open another provider session.
@@ -357,16 +397,28 @@ export class FallbackController {
         if (!isAntigravityProvider(agent.provider)) return;
         const latestTurn = this.latestTurn.get(agent.id);
         if (turnId && latestTurn && turnId !== latestTurn) return;
-        this.invalidatePreemptive(agent.id);
-        if (turnId) this.latestTurn.set(agent.id, turnId);
-        const failedTurnStale = this.cancellation(agent.id);
-        const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
-        const current = this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
-        if (outcome.kind !== "failed") {
-          // A finished or canceled turn ends the failure chain.
-          this.chains.delete(agent.id);
+        const hadActiveTurn = Boolean(turnId || !latestTurn) && this.activeTurns.delete(agent.id);
+        // Ignore out-of-turn exits on idle sessions and upfront pre-turn rejections where no
+        // provider turn ever started (and preserve any pending retry timer if one is armed).
+        if (outcome.kind === "failed" && !turnId && !hadActiveTurn) {
+          if (this.retryTimers.has(agent.id)) return;
+          this.invalidatePreemptive(agent.id);
+          this.latestTurn.delete(agent.id);
+          this.dropChain(agent.id);
           return;
         }
+        this.invalidatePreemptive(agent.id);
+        if (outcome.kind !== "failed") {
+          this.latestTurn.delete(agent.id);
+          // A completed turn confirms any tentative cooldown; a canceled turn clears it.
+          this.dropChain(agent.id, outcome.kind === "completed");
+          return;
+        }
+        if (turnId) this.latestTurn.set(agent.id, turnId);
+        const failedTurnStale = this.cancellation(agent.id);
+        const ownerGen = this.turnGen.get(agent.id)!;
+        const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
+        const current = this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
         const snapshotAtFailure = paseo.agents.ref(agent.id).refresh().catch(() => null);
         const processFailure = async (accountId: string, deferred: boolean, historical = false) => {
           await this.service.init();
@@ -387,7 +439,7 @@ export class FallbackController {
             settings.strategy,
             queued?.requestId === runtimeAccountFromMetadata(metadata)?.consumedRequestId ? null : queued,
             snapshot?.agent.model ?? null,
-            failedTurnStale, failedTurnId, deferred, historical,
+            failedTurnStale, failedTurnId, deferred, historical, ownerGen,
           );
         };
         const report = (error: unknown) => {
@@ -459,30 +511,57 @@ export class FallbackController {
     failedTurnId: string | null,
     deferred: boolean,
     historical: boolean,
+    ownerGen: number,
   ): Promise<void> {
     const stale = () => historical || failedTurnStale() || (failedTurnId !== null && this.latestTurn.get(agentId) !== failedTurnId);
     const reason = classify(error.message, error.code);
+    const accountScoped = reason === "quota" || reason === "auth";
     const pool = quotaPoolForModel(model);
     const fromLabel = this.service.labelOf(current);
     const message = error.message.slice(0, 400);
     // The failure may have changed the quota; the sidebar and the next choice should see it.
     await this.service.refreshOne(current).catch(() => undefined);
-    if (this.disposed || (stale() && (!deferred || reason === "transient"))) return;
-    const chain = this.chains.get(agentId) ?? { attempts: 0, tried: new Set<string>() };
-    if (!stale()) {
+    if (this.disposed || (stale() && (!deferred || !accountScoped))) return;
+    const existing = this.chains.get(agentId);
+    let chain: Chain;
+    if (!stale() && existing) {
+      if (existing.resumed) {
+        chain = existing;
+        chain.resumed = false;
+        chain.ownerGen = ownerGen;
+      } else {
+        this.clearTentativeCooldown(existing.tentative);
+        chain = { attempts: 0, tried: new Set<string>(), ownerGen };
+      }
       this.chains.set(agentId, chain);
       chain.tried.add(current);
+    } else if (!stale()) {
+      chain = { attempts: 0, tried: new Set<string>([current]), ownerGen };
+      this.chains.set(agentId, chain);
+    } else {
+      chain = { attempts: 0, tried: new Set<string>(), ownerGen };
     }
 
-    if (!stale() && (reason === "transient" || reason === "error") && chain.attempts < retries) {
+    const maxRetries = !accountScoped && chain.tentative ? 0 : retries;
+    if (!stale() && !accountScoped && chain.attempts < maxRetries) {
       chain.attempts += 1;
       const attempt = chain.attempts;
       await this.note(paseo, agentId, { event: "retry", reason, from: fromLabel, to: null, attempt, retries, message });
-      if (stale()) return;
-      this.scheduleRetry(agentId, attempt * 5000, () => this.resume(paseo, agentId, stale));
+      if (stale()) { this.releaseChain(agentId, chain, ownerGen); return; }
+      chain.resumed = true;
+      this.scheduleRetry(agentId, attempt * 5000, () => this.resume(paseo, agentId, stale, chain, ownerGen));
       return;
     }
 
+    if (!accountScoped && chain.tentative) {
+      this.releaseChain(agentId, chain, ownerGen);
+      if (!stale()) {
+        await this.note(paseo, agentId, { event: "exhausted", reason, from: fromLabel, to: null, attempt: chain.attempts, retries, message });
+      }
+      return;
+    }
+
+    const abortTentative = () => { if (!accountScoped) this.releaseChain(agentId, chain, ownerGen); };
     const cooldownPool: QuotaPool = reason === "auth" ? "all" : model?.trim() ? pool : "unknown";
     const until =
       reason === "quota"
@@ -490,8 +569,9 @@ export class FallbackController {
         : reason === "auth"
           ? Date.now() + 6 * 3_600_000
           : Date.now() + 10 * 60_000;
-    this.setCooldown(current, cooldownPool, until, reason);
-    if (stale()) return;
+    const cooldownEntry = this.setCooldown(current, cooldownPool, until, reason);
+    if (!accountScoped) chain.tentative = { accountId: current, pool: cooldownPool, entry: cooldownEntry };
+    if (stale()) { abortTentative(); return; }
 
     // Keep trying candidates when one fails to open (e.g. an account that lacks the agent's model).
     let preferred: string | null = null;
@@ -507,9 +587,9 @@ export class FallbackController {
     for (;;) {
       const next: string | null = preferred ?? await this.pickHealthyNext(current, chain.tried, model, strategy);
       preferred = null;
-      if (stale()) return;
+      if (stale()) { abortTentative(); return; }
       if (!next) {
-        this.chains.delete(agentId);
+        this.releaseChain(agentId, chain, ownerGen);
         await this.note(paseo, agentId, {
           event: "exhausted",
           reason,
@@ -523,13 +603,14 @@ export class FallbackController {
       }
       chain.tried.add(next);
       const continueOn = async (obsolete: () => boolean) => {
-        if (obsolete()) return;
+        if (obsolete()) { abortTentative(); return; }
         chain.attempts = 0;
         await this.note(paseo, agentId, {
           event: "switch", reason, from: fromLabel, to: this.service.labelOf(next),
           attempt: 0, retries, message,
         });
-        if (!obsolete()) await this.resume(paseo, agentId, obsolete);
+        if (!obsolete()) await this.resume(paseo, agentId, obsolete, chain, ownerGen);
+        else abortTentative();
       };
       let own: string | undefined;
       try {
@@ -541,9 +622,9 @@ export class FallbackController {
             this.onReloadOpen.set(agentId, requestId);
           },
         });
-        if (stale() || outcome.result !== "switched") return;
+        if (stale() || outcome.result !== "switched") { abortTentative(); return; }
       } catch (switchError) {
-        if (stale()) return;
+        if (stale()) { abortTentative(); return; }
         console.warn(
           `antigravity-accounts: fallback candidate ${next} could not take ${agentId}:`,
           switchError instanceof Error ? switchError.message : String(switchError),
@@ -826,21 +907,19 @@ export class FallbackController {
   }
 
   /** Sends the resume prompt unless the agent is already busy, archived, or fallback was turned off. */
-  private async resume(paseo: PaseoApi, agentId: string, stale: () => boolean): Promise<void> {
-    if (stale()) return;
-    if (!this.service.fallbackSettings().enabled) {
-      this.chains.delete(agentId);
-      return;
-    }
+  private async resume(paseo: PaseoApi, agentId: string, stale: () => boolean, chain: Chain, ownerGen: number): Promise<void> {
+    const release = () => this.releaseChain(agentId, chain, ownerGen);
+    if (stale() || !this.service.fallbackSettings().enabled) { release(); return; }
     const handle = paseo.agents.ref(agentId);
     const snapshot = await handle.refresh().catch(() => null);
-    if (stale()) return;
-    if (!snapshot || snapshot.agent.archivedAt) {
-      this.chains.delete(agentId);
+    if (stale() || !snapshot || snapshot.agent.archivedAt || snapshot.agent.activeTurn ||
+        snapshot.agent.status === "running" || snapshot.agent.status === "initializing") {
+      release();
       return;
     }
-    if (snapshot.agent.activeTurn || snapshot.agent.status === "running" || snapshot.agent.status === "initializing") return;
-    await handle.send(RESUME_PROMPT);
+    chain.resumed = true;
+    try { await handle.send(RESUME_PROMPT); }
+    catch (error) { release(); throw error; }
   }
 
   private async note(paseo: PaseoApi, agentId: string, event: FallbackEvent): Promise<void> {
@@ -869,6 +948,7 @@ export class FallbackController {
     this.disposed = true;
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
+    this.activeTurns.clear();
     this.turnGen.clear();
     this.latestTurn.clear();
     this.onReloadOpen.clear();
