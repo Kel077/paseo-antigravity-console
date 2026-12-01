@@ -20,7 +20,9 @@ export function FallbackNote({ item, theme }: PluginTimelineItemProps<FallbackEv
         : t("fallback.switch", { from, to: displayLabel(event.to ?? "", t), reason })
       : event.event === "retry"
         ? t("fallback.retry", { from, attempt: event.attempt, retries: event.retries })
-        : t("fallback.exhausted");
+        : event.sessionFailure
+          ? t("fallback.sessionStopped")
+          : t("fallback.exhausted");
   const icon = event.event === "switch" ? "ArrowLeftRight" : event.event === "retry" ? "RotateCcw" : "CircleAlert";
   const tone = event.event === "exhausted" ? colors.statusWarning : colors.foregroundMuted;
   const detail = event.message.trim();

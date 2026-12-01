@@ -11,10 +11,12 @@ import {
   removeAccountRpc,
   renameAccountRpc,
   setAccountOptionsRpc,
+  setBackgroundRefreshRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
   type AccountSummary,
+  type BackgroundRefreshMode,
   type DefaultAccountId,
   type FallbackStrategy,
   type OrchestratorState,
@@ -171,13 +173,44 @@ function AccountsGrid({
   );
 }
 
+function ManageAgentsDialogHost({
+  colors,
+  account,
+  accounts,
+  observation,
+  onOpenAgent,
+  onClose,
+}: {
+  colors: Colors;
+  account: AccountSummary;
+  accounts: readonly AccountSummary[];
+  observation: AgentObservation;
+  onOpenAgent?: (agentId: string) => void;
+  onClose(): void;
+}) {
+  const members = useSyncExternalStore(observation.subscribe, observation.members);
+  const filtered = useMemo(
+    () => members.filter((member) => member.account === account.id),
+    [members, account.id],
+  );
+  return (
+    <AccountAgentsDialog
+      colors={colors}
+      account={account}
+      accounts={accounts}
+      agents={filtered}
+      onOpenAgent={onOpenAgent}
+      onClose={onClose}
+    />
+  );
+}
+
 export function AccountsScreen({ theme, layout, navigation, host, observation }: PluginSurfaceProps & { observation: AgentObservation }) {
   const { colors } = theme;
   const { t } = useTranslation(messages);
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const counts = useSyncExternalStore(observation.subscribe, observation.counts);
-  const members = useSyncExternalStore(observation.subscribe, observation.members);
   const create = useRpc(createAccountRpc);
   const refresh = useRpc(refreshAccountsRpc);
   const rename = useRpc(renameAccountRpc);
@@ -187,6 +220,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const remove = useRpc(removeAccountRpc);
   const setDefault = useRpc(setDefaultAccountRpc);
   const setFallback = useRpc(setFallbackRpc);
+  const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -535,6 +569,21 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       .catch((reason: unknown) => toast.error(errorMessage(reason)));
                   }}
                 />
+                <SettingsSelect
+                  label={t("settings.backgroundRefresh")}
+                  hint={t("settings.backgroundRefreshHint")}
+                  value={data.backgroundRefresh}
+                  options={[
+                    { value: "all", label: t("settings.backgroundRefreshAll") },
+                    { value: "active", label: t("settings.backgroundRefreshActive") },
+                    { value: "manual", label: t("settings.backgroundRefreshManual") },
+                  ]}
+                  onValueChange={(value) => {
+                    void setBackgroundRefresh({ mode: value as BackgroundRefreshMode })
+                      .then(accept)
+                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                  }}
+                />
                 <OrchestratorRows colors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
                 <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
                   <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
@@ -625,11 +674,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
         <RecoverFilesDialog colors={colors} account={dialog.account} onClose={() => setDialog(null)} />
       ) : null}
       {dialog?.kind === "manageAgents" && data ? (
-        <AccountAgentsDialog
+        <ManageAgentsDialogHost
           colors={colors}
           account={dialog.account}
           accounts={data.accounts}
-          agents={members.filter((member) => member.account === dialog.account.id)}
+          observation={observation}
           onOpenAgent={openAgent}
           onClose={() => setDialog(null)}
         />

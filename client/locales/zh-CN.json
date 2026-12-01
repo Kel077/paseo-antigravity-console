@@ -344,13 +344,19 @@
     "preemptive": "低额度提前预切换",
     "preemptiveHint": "新建或重新打开会话时，若当前模型的可用额度不高于阈值，自动切到额度更充裕的账号。运行中的回合会继续。",
     "preemptiveOff": "关闭",
-    "preemptivePct": "低于等于 {{pct}}%"
+    "preemptivePct": "低于等于 {{pct}}%",
+    "backgroundRefresh": "后台额度刷新",
+    "backgroundRefreshHint": "控制定时后台额度与模型检查范围。空闲备用账号仍会在触发自动切换或手动点击刷新时按需查询。",
+    "backgroundRefreshAll": "全部账号（每 15 分钟）",
+    "backgroundRefreshActive": "仅当前默认账号",
+    "backgroundRefreshManual": "仅手动与按需刷新"
   },
   "fallback": {
     "switch": "「{{from}}」{{reason}}，已切换到「{{to}}」继续",
     "preemptive": "「{{from}}」额度将尽，已提前切换到「{{to}}」供下一轮使用",
     "retry": "「{{from}}」出错，正在重试（{{attempt}}/{{retries}}）",
     "exhausted": "没有可接手的 Antigravity 账号，已停止自动切换",
+    "sessionStopped": "备选账号同样出错，已停止自动切换以避免影响其他健康账号",
     "reason": {
       "quota": "额度用完",
       "low-quota": "额度将尽",

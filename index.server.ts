@@ -20,6 +20,7 @@ import {
   savedFilesRpc,
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
+  setBackgroundRefreshRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
@@ -60,13 +61,29 @@ export default function contribute(server: PluginServerContext) {
   const artifacts = new ArtifactReader(context, subagents);
   const orchestrator = new OrchestratorSettings(service);
   const ready = Promise.all([service.init(), pricing.load()]).then(() => undefined);
+  const activeRefreshTarget = (state: {
+    resolvedDefaultAccountId: string | null;
+    accounts: readonly { id: string; usable: boolean; status: string }[];
+  }): string | null =>
+    state.resolvedDefaultAccountId ??
+    state.accounts.find((account) => account.usable && account.status !== "signed-out")?.id ??
+    null;
 
-  // Learn every account's state and model catalog once in the background so pickers can show them.
+  // Learn account state and model catalog once in the background according to the configured refresh scope.
   const warmup = setTimeout(() => {
     void ready
       .then(async () => {
+        const mode = service.backgroundRefreshMode();
+        if (mode === "manual") return;
+        if (mode === "active") {
+          const state = await service.state();
+          const target = activeRefreshTarget(state);
+          if (target) await service.refreshOne(target);
+          await orchestrator.state(false, { background: true }).catch(() => undefined);
+          return;
+        }
         await service.refreshAll();
-        await orchestrator.state(false).catch(() => undefined);
+        await orchestrator.state(false, { background: true }).catch(() => undefined);
       })
       .catch((error: unknown) => {
         console.error("antigravity-accounts: initial refresh failed", error);
@@ -80,20 +97,25 @@ export default function contribute(server: PluginServerContext) {
     quotaRunning = true;
     void ready
       .then(async () => {
+        const mode = service.backgroundRefreshMode();
+        if (mode === "manual") return;
         const state = await service.state();
         const now = Date.now();
         const due = new Set<string>();
-        if (state.resolvedDefaultAccountId) due.add(state.resolvedDefaultAccountId);
-        for (const account of state.accounts) {
-          if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
-          const expired = account.quota.some((group) =>
-            group.buckets.some((bucket) => {
-              if (bucket.disabled || !bucket.resetTime) return false;
-              const resetAt = Date.parse(bucket.resetTime);
-              return Number.isFinite(resetAt) && resetAt <= now;
-            }),
-          );
-          if (expired) due.add(account.id);
+        const target = activeRefreshTarget(state);
+        if (target) due.add(target);
+        if (mode === "all") {
+          for (const account of state.accounts) {
+            if (!account.usable || account.status !== "signed-in" || !account.quota) continue;
+            const expired = account.quota.some((group) =>
+              group.buckets.some((bucket) => {
+                if (bucket.disabled || !bucket.resetTime) return false;
+                const resetAt = Date.parse(bucket.resetTime);
+                return Number.isFinite(resetAt) && resetAt <= now;
+              }),
+            );
+            if (expired) due.add(account.id);
+          }
         }
         await Promise.all([...due].map((id) => service.refreshOne(id)));
       })
@@ -109,7 +131,7 @@ export default function contribute(server: PluginServerContext) {
     if (sweepRunning) return;
     sweepRunning = true;
     void ready
-      .then(() => service.refreshAll())
+      .then(() => (service.backgroundRefreshMode() === "all" ? service.refreshAll() : undefined))
       .catch(() => undefined)
       .finally(() => {
         sweepRunning = false;
@@ -181,6 +203,27 @@ export default function contribute(server: PluginServerContext) {
     await service.setFallback(patch);
     if (patch.enabled === false) fallback.cancelAllRetries();
     return accountState();
+  });
+
+  server.handle(setBackgroundRefreshRpc, async ({ mode }) => {
+    await ready;
+    const prev = service.backgroundRefreshMode();
+    const changed = await service.setBackgroundRefresh(mode);
+    const state = await accountState();
+    if (changed && mode !== "manual") {
+      if (mode === "all") {
+        void service
+          .refreshAll()
+          .then(() => orchestrator.state(false, { background: true }))
+          .catch(() => undefined);
+      } else if (prev === "manual") {
+        const target = activeRefreshTarget(state);
+        void (target ? service.refreshOne(target) : Promise.resolve())
+          .then(() => orchestrator.state(false, { background: true }))
+          .catch(() => undefined);
+      }
+    }
+    return state;
   });
 
   server.handle(setDefaultAccountRpc, async ({ accountId }) => {
@@ -306,9 +349,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(searchArtifactsAttachmentRpc, async ({ query }) => artifacts.searchAttachments(query));
 
-  server.handle(getOrchestratorRpc, async ({ refresh }) => {
+  server.handle(getOrchestratorRpc, async ({ refresh, background, accountId }) => {
     await ready;
-    return orchestrator.state(refresh ?? false);
+    return orchestrator.state(refresh ?? false, { background, accountId });
   });
 
   server.handle(setOrchestratorRpc, async ({ planner, executor, accountId, inheritGlobal, applyTo }, { paseo }) => {

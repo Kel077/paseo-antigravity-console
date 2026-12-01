@@ -179,13 +179,21 @@ export class OrchestratorSettings {
     return email ?? "";
   }
 
-  /** Cached agy model IDs and display labels for `accountId`, or null when not fetched yet or stale. */
+  /** Cached agy model IDs, effort-stripped family IDs, and display labels for `accountId`, or null when unavailable. */
   cachedModelIds(accountId: string): string[] | null {
     const cached = this.catalogs.get(accountId);
     if (!cached) return null;
     const identity = this.currentIdentity(accountId);
     if (identity && cached.identity && cached.identity !== identity) return null;
-    return [...new Set(cached.models.flatMap(({ id, label }) => [id, label]))];
+    // Paseo stores base family IDs separately from thinkingOptionId, while `agy models` emits effort-suffixed IDs.
+    return [
+      ...new Set(
+        cached.models.flatMap(({ id, label }) => {
+          const family = id.replace(EFFORT_SUFFIX, "");
+          return family !== id ? [id, family, label] : [id, label];
+        }),
+      ),
+    ];
   }
 
   /**
@@ -251,15 +259,52 @@ export class OrchestratorSettings {
     return task;
   }
 
-  async state(refresh = false): Promise<OrchestratorState> {
+  private cachedCatalog(accountId: string, identity: string): CatalogModel[] | null {
+    const cached = this.catalogs.get(accountId);
+    if (!cached) return null;
+    if (identity && cached.identity && cached.identity !== identity) return null;
+    return cached.models;
+  }
+
+  async state(
+    refresh = false,
+    options?: { background?: boolean; accountId?: string },
+  ): Promise<OrchestratorState> {
     await this.service.init();
     const accountState = await this.service.state();
     const accounts = accountState.accounts.filter((account) => account.usable && account.status !== "signed-out");
+    const mode = this.service.backgroundRefreshMode();
+    const activeId =
+      accounts.find((account) => account.id === accountState.resolvedDefaultAccountId)?.id ??
+      accounts[0]?.id ??
+      SYSTEM_ACCOUNT_ID;
+    const background = options?.background === true;
+    const targetAccountId = options?.accountId;
+
+    const shouldProbe = (id: string): boolean => {
+      if (targetAccountId) return id === targetAccountId;
+      if (refresh) {
+        if (!background || mode === "all") return true;
+        return mode === "active" && id === activeId;
+      }
+      if (mode === "all") return true;
+      if (mode === "active") return id === activeId;
+      return !background && id === activeId;
+    };
+
     const catalogs = new Map<string, CatalogModel[]>();
     let error: string | null = null;
+    let probedAny = false;
     await runPool(accounts, CATALOG_CONCURRENCY, async (account) => {
+      const identity = account.email ?? "";
+      if (!shouldProbe(account.id)) {
+        const cached = this.cachedCatalog(account.id, identity);
+        if (cached) catalogs.set(account.id, cached);
+        return;
+      }
+      probedAny = true;
       try {
-        const models = await this.catalog(account.id, account.email ?? "", refresh);
+        const models = await this.catalog(account.id, identity, refresh);
         if (models) catalogs.set(account.id, models);
       } catch (failure) {
         error = failure instanceof Error ? failure.message : String(failure);
@@ -280,7 +325,7 @@ export class OrchestratorSettings {
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     }
-    if (!ordered.size && !error) error = "No signed-in account could list its models.";
+    if (!ordered.size && !error && probedAny) error = "No signed-in account could list its models.";
     const overrides: Record<string, OrchestratorChoice> = {};
     for (const account of accountState.accounts) {
       if (account.kind === "profile" && account.orchestratorOverride) {
@@ -309,7 +354,7 @@ export class OrchestratorSettings {
   }): Promise<OrchestratorState> {
     await this.service.store.load();
     this.service.store.assertWritable();
-    const state = await this.state();
+    const state = await this.state(false, { accountId: update.accountId });
     const known = (families: readonly ModelFamily[], label: string) =>
       families.some((family) => family.variants.some((variant) => variant.label === label));
     if (update.planner && !known(state.planners, update.planner)) {
@@ -324,7 +369,7 @@ export class OrchestratorSettings {
     if (update.accountId) {
       if (update.inheritGlobal) {
         await this.service.setAccountOptions(update.accountId, { orchestratorOverride: null });
-        return this.state();
+        return this.state(false, { accountId: update.accountId });
       }
       const existing = state.overrides[update.accountId] ?? { planner: state.planner, executor: state.executor };
       const next: OrchestratorChoice = {
@@ -332,7 +377,7 @@ export class OrchestratorSettings {
         executor: update.executor !== undefined ? update.executor : existing.executor,
       };
       await this.service.setAccountOptions(update.accountId, { orchestratorOverride: next });
-      return this.state();
+      return this.state(false, { accountId: update.accountId });
     }
 
     const run = this.writing.then(async () => {

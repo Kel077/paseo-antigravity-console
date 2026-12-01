@@ -344,13 +344,19 @@
     "preemptive": "Proactive low-quota switch",
     "preemptiveHint": "When a session is created or reopened, switch to an account with more quota if this model’s pool is at or below the threshold. Active turns continue uninterrupted.",
     "preemptiveOff": "Off",
-    "preemptivePct": "At or below {{pct}}%"
+    "preemptivePct": "At or below {{pct}}%",
+    "backgroundRefresh": "Background quota refresh",
+    "backgroundRefreshHint": "Controls scheduled background quota and model checks. Idle backup accounts still refresh on demand during fallback or when you click Refresh.",
+    "backgroundRefreshAll": "All accounts (every 15 min)",
+    "backgroundRefreshActive": "Active default only",
+    "backgroundRefreshManual": "Manual and on-demand only"
   },
   "fallback": {
     "switch": "{{from}}: {{reason}}. Switched to {{to}} and continued.",
     "preemptive": "{{from}} quota is running low. Switched to {{to}} for the next turn.",
     "retry": "{{from}} failed. Retrying ({{attempt}}/{{retries}}).",
     "exhausted": "No Antigravity account can take over. Automatic switching stopped.",
+    "sessionStopped": "Fallback also failed on another account. Stopped automatic switching to protect healthy accounts.",
     "reason": {
       "quota": "quota used up",
       "low-quota": "quota running low",

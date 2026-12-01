@@ -6,6 +6,7 @@ import {
   type AccountCooldown,
   type AccountSummary,
   type AccountsState,
+  type BackgroundRefreshMode,
   type DefaultAccountId,
   type FallbackSettings,
   type FallbackStrategy,
@@ -665,12 +666,28 @@ export class AccountService {
       agyVersion: this.agyVersionValue,
       problems,
       fallback: { ...data.fallback },
+      backgroundRefresh: data.backgroundRefresh,
       revision: this.revision,
     };
   }
 
   fallbackSettings(): FallbackSettings {
     return { ...this.store.readonlyData().fallback };
+  }
+
+  backgroundRefreshMode(): BackgroundRefreshMode {
+    return this.store.readonlyData().backgroundRefresh;
+  }
+
+  async setBackgroundRefresh(mode: BackgroundRefreshMode): Promise<boolean> {
+    await this.store.load();
+    this.store.assertWritable();
+    if (this.store.readonlyData().backgroundRefresh === mode) return false;
+    await this.store.update((data) => {
+      data.backgroundRefresh = mode;
+    });
+    this.changed();
+    return true;
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {

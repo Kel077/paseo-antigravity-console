@@ -270,6 +270,10 @@ export type QuotaBucket = z.infer<typeof quotaBucketSchema>;
 export const fallbackStrategySchema = z.enum(["order", "quota", "reset"]);
 export type FallbackStrategy = z.infer<typeof fallbackStrategySchema>;
 
+/** Controls which accounts are probed by background quota and model-catalog refresh timers. */
+export const backgroundRefreshModeSchema = z.enum(["all", "active", "manual"]);
+export type BackgroundRefreshMode = z.infer<typeof backgroundRefreshModeSchema>;
+
 /** Automatic account fallback when an Antigravity turn fails. */
 export const fallbackSettingsSchema = z.object({
   enabled: z.boolean(),
@@ -296,6 +300,8 @@ export const accountsStateSchema = z.object({
   /** Host-level problems to show above the list, for example "agy was not found". */
   problems: z.array(z.string()),
   fallback: fallbackSettingsSchema,
+  /** Background quota/model refresh scope: all accounts, active default only, or manual/on-demand only. */
+  backgroundRefresh: backgroundRefreshModeSchema,
   /** Increases on every change; clients can compare it with the watch event. */
   revision: z.number().int().nonnegative(),
 });
@@ -726,6 +732,12 @@ export const setFallbackRpc = defineRpc({
   output: accountsStateSchema,
 });
 
+export const setBackgroundRefreshRpc = defineRpc({
+  name: "accounts.set-background-refresh",
+  input: z.object({ mode: backgroundRefreshModeSchema }).strict(),
+  output: accountsStateSchema,
+});
+
 /** Timeline row the plugin appends when it retries or moves an agent to another account. */
 export const FALLBACK_TIMELINE_KIND = "antigravity-fallback";
 
@@ -738,6 +750,8 @@ export const fallbackEventSchema = z.object({
   attempt: z.number().int().nonnegative(),
   retries: z.number().int().nonnegative(),
   message: z.string().max(400),
+  /** True when stopping early because a fallback probe also hit a non-account error. */
+  sessionFailure: z.boolean().optional(),
 });
 
 export type FallbackEvent = z.infer<typeof fallbackEventSchema>;
@@ -785,7 +799,15 @@ export type OrchestratorState = z.infer<typeof orchestratorStateSchema>;
 
 export const getOrchestratorRpc = defineRpc({
   name: "orchestrator.get",
-  input: z.object({ refresh: z.boolean().optional() }).strict(),
+  input: z
+    .object({
+      refresh: z.boolean().optional(),
+      /** True for automatic background syncs so active/manual refresh modes avoid probing idle backups. */
+      background: z.boolean().optional(),
+      /** When set, ensures this specific account's catalog is queried without sweeping unrelated backups. */
+      accountId: accountIdSchema.optional(),
+    })
+    .strict(),
   output: orchestratorStateSchema,
 });
 

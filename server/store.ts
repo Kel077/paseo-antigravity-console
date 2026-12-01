@@ -4,6 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import {
   SYSTEM_ACCOUNT_ID,
+  backgroundRefreshModeSchema,
   fallbackStrategySchema,
   orchestratorChoiceSchema,
 } from "../shared/contracts";
@@ -44,6 +45,7 @@ const storeSchema = z.object({
       preemptiveThreshold: z.number().min(0).max(0.5).default(0),
     })
     .default({ enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 }),
+  backgroundRefresh: backgroundRefreshModeSchema.default("all"),
 });
 
 export type StoredAccount = z.infer<typeof storedAccountSchema>;
@@ -163,6 +165,11 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     warnings.push("fallback.preemptiveThreshold was out of range and reset");
   }
 
+  const backgroundRefreshResult = backgroundRefreshModeSchema.safeParse(src.backgroundRefresh);
+  if (src.backgroundRefresh !== undefined && !backgroundRefreshResult.success) {
+    warnings.push("backgroundRefresh was invalid and reset");
+  }
+
   const normalized = storeSchema.parse({
     defaultAccountId: typeof src.defaultAccountId === "string" && src.defaultAccountId ? src.defaultAccountId : SYSTEM_ACCOUNT_ID,
     systemLabel: typeof src.systemLabel === "string" && src.systemLabel.trim() ? src.systemLabel : "System sign-in",
@@ -177,6 +184,7 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       strategy: strategyResult.success ? strategyResult.data : "order",
       preemptiveThreshold,
     },
+    backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
   });
 
   if (warnings.length > 0) {
