@@ -1,19 +1,28 @@
-import { useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { usePaseo, useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { Icon, Modal, ScrollView, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
+  AUTO_ACCOUNT_ID,
   RECOVERY_FOLDER_NAME,
+  accountRemovalPreviewRpc,
   migrateAccountAgentsRpc,
   recoverSavedFilesRpc,
+  routingPreviewRpc,
   savedFilesRpc,
+  setWorkspaceDefaultAccountRpc,
+  type AccountRemovalPreview,
   type AccountSummary,
+  type AccountsState,
+  type DefaultAccountId,
+  type RoutingDecision,
   type SavedFiles,
 } from "../shared/contracts";
 import type { ObservedAgent } from "./agents";
+import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { errorMessage, messages } from "./messages";
-import { font, mono, radius, space, tint, type Colors } from "./theme";
+import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Button, Callout, Divider, Muted } from "./ui";
 
 export function NameDialog({
@@ -200,27 +209,32 @@ export function ConfirmRemove({
   colors,
   accountId,
   label,
+  onMigrateFirst,
   onConfirm,
   onClose,
 }: {
   colors: Colors;
   accountId: string;
   label: string;
-  onConfirm(): Promise<void>;
+  onMigrateFirst?: () => void;
+  onConfirm(force: boolean): Promise<void>;
   onClose(): void;
 }) {
   const { t } = useTranslation(messages);
-  const listSaved = useRpc(savedFilesRpc);
-  // null while checking; "unknown" when the check failed (removal still moves the files).
-  const [saved, setSaved] = useState<SavedFiles | "unknown" | null>(null);
+  const readPreview = useRpc(accountRemovalPreviewRpc);
+  // null while checking; "unknown" when the preview failed (removal still moves local files).
+  const [preview, setPreview] = useState<AccountRemovalPreview | "unknown" | null>(null);
+  const [forceChecked, setForceChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let live = true;
-    listSaved({ accountId }).then(
-      (result) => live && setSaved(result),
-      () => live && setSaved("unknown"),
+    setPreview(null);
+    setForceChecked(false);
+    readPreview({ accountId }).then(
+      (result) => live && setPreview(result),
+      () => live && setPreview("unknown"),
     );
     return () => {
       live = false;
@@ -228,12 +242,71 @@ export function ConfirmRemove({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId]);
 
+  const activeAgents = preview && preview !== "unknown" ? preview.activeAgents : [];
+  const runningCount = activeAgents.filter((agent) => agent.running).length;
+  const pendingInbound = preview && preview !== "unknown" ? preview.pendingInboundAgents : [];
+  const saved = preview && preview !== "unknown" ? preview.savedFiles : null;
+  const requiresForce = activeAgents.length > 0;
+  const canSubmit = preview !== null && (!requiresForce || forceChecked);
+
   return (
     <Modal open title={t("dialog.removeTitle", { label })} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
       <Modal.Content>
         <Muted colors={colors}>{t("dialog.removeBody")}</Muted>
+
+        {preview === null ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Muted colors={colors}>{t("loading")}</Muted>
+          </View>
+        ) : null}
+
+        {activeAgents.length > 0 ? (
+          <Callout
+            colors={colors}
+            tone="warning"
+            icon="TriangleAlert"
+            title={t("dialog.removeActiveAgentsTitle", {
+              total: activeAgents.length,
+              running: runningCount,
+            })}
+            action={
+              onMigrateFirst ? (
+                <Button
+                  colors={colors}
+                  size="sm"
+                  variant="secondary"
+                  icon="ArrowLeftRight"
+                  label={t("dialog.removeMigrateFirst")}
+                  disabled={busy}
+                  onPress={onMigrateFirst}
+                />
+              ) : undefined
+            }
+          >
+            <View style={{ gap: 2 }}>
+              {activeAgents.slice(0, 4).map((agent) => (
+                <Text key={agent.id} numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {`${agent.title?.trim() || agent.id.slice(0, 12)} (${agent.running ? t("dialog.agentsRunning") : t("dialog.agentsIdle")})`}
+                </Text>
+              ))}
+              {activeAgents.length > 4 ? (
+                <Muted colors={colors} small>
+                  {t("dialog.removeMore", { count: activeAgents.length - 4 })}
+                </Muted>
+              ) : null}
+            </View>
+          </Callout>
+        ) : null}
+
+        {pendingInbound.length > 0 ? (
+          <Muted colors={colors} small>
+            {t("dialog.removePendingInbound", { count: pendingInbound.length })}
+          </Muted>
+        ) : null}
+
         {/* The folder goes on a line of its own, so its spaces never split it. */}
-        {saved === "unknown" ? (
+        {preview === "unknown" ? (
           <Callout
             colors={colors}
             tone="neutral"
@@ -250,6 +323,26 @@ export function ConfirmRemove({
             <SavedList colors={colors} items={saved.items} />
           </Callout>
         ) : null}
+
+        {requiresForce ? (
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: forceChecked }}
+            disabled={busy}
+            onPress={() => setForceChecked((current) => !current)}
+            style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.xs }}
+          >
+            <Icon
+              name={forceChecked ? "CheckSquare" : "Square"}
+              size={16}
+              color={forceChecked ? colors.statusDanger : colors.foregroundMuted}
+            />
+            <Text style={{ ...font.small, color: colors.foreground, flex: 1 }}>
+              {t("dialog.removeForceAck")}
+            </Text>
+          </Pressable>
+        ) : null}
+
         {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}
         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
           <Button colors={colors} variant="ghost" label={t("dialog.cancel")} disabled={busy} onPress={onClose} />
@@ -257,14 +350,68 @@ export function ConfirmRemove({
             colors={colors}
             variant="danger"
             icon="Trash2"
-            label={t("dialog.removeConfirm")}
+            label={requiresForce ? t("dialog.removeForceConfirm") : t("dialog.removeConfirm")}
             loading={busy}
-            disabled={saved === null}
+            disabled={!canSubmit}
+            onPress={() => {
+              setBusy(true);
+              setError("");
+              void onConfirm(requiresForce).catch((reason: unknown) => {
+                setError(errorMessage(reason));
+                setBusy(false);
+              });
+            }}
+          />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+/** Confirmation modal before signing out a profile account. */
+export function ConfirmSignOut({
+  colors,
+  label,
+  activeCount,
+  onConfirm,
+  onClose,
+}: {
+  colors: Colors;
+  label: string;
+  activeCount: number;
+  onConfirm(): Promise<void>;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  return (
+    <Modal open title={t("dialog.signOutTitle", { label })} onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+      <Modal.Content>
+        <Muted colors={colors}>{t("dialog.signOutBody")}</Muted>
+        {activeCount > 0 ? (
+          <Callout
+            colors={colors}
+            tone="warning"
+            icon="TriangleAlert"
+            title={t("dialog.signOutActiveWarn", { count: activeCount })}
+          />
+        ) : null}
+        {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
+          <Button colors={colors} variant="ghost" label={t("dialog.cancel")} disabled={busy} onPress={onClose} />
+          <Button
+            colors={colors}
+            variant="danger"
+            icon="LogOut"
+            label={t("action.signOut")}
+            loading={busy}
             onPress={() => {
               setBusy(true);
               setError("");
               void onConfirm().catch((reason: unknown) => {
-                setError(reason instanceof Error ? reason.message : String(reason));
+                setError(errorMessage(reason));
                 setBusy(false);
               });
             }}
@@ -535,6 +682,7 @@ export function AccountAgentsDialog({
                 />
                 <SettingsSelect
                   label={t("dialog.migrateMode")}
+                  hint={mode === "after-turn" ? t("dialog.migrateModeAfterTurnHint") : undefined}
                   value={mode}
                   options={[
                     { value: "after-turn", label: t("dialog.migrateModeAfterTurn") },
@@ -563,6 +711,271 @@ export function AccountAgentsDialog({
               onPress={() => void onMigrate()}
             />
           ) : null}
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+const ROUTING_SAMPLE_MODELS = [
+  { value: "__default__", labelKey: "routing.sampleDefault" as const, model: null },
+  { value: "gemini-4-neon-high", labelKey: "cooldownPool.gemini" as const, model: "gemini-4-neon-high" },
+  { value: "gemini-4-argon-high", labelKey: "cooldownPool.argon" as const, model: "gemini-4-argon-high" },
+  { value: "claude-opus-5-5", labelKey: "cooldownPool.third-party" as const, model: "claude-opus-5-5" },
+] as const;
+
+/** Explains how Auto / fallback routing currently scores and filters accounts for a given model pool. */
+export function RoutingPreviewDialog({
+  colors,
+  onClose,
+}: {
+  colors: Colors;
+  onClose(): void;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const preview = useRpc(routingPreviewRpc);
+  const [selected, setSelected] = useState<string>("__default__");
+  const [decision, setDecision] = useState<RoutingDecision | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    const sample = ROUTING_SAMPLE_MODELS.find((entry) => entry.value === selected);
+    setLoading(true);
+    setError("");
+    preview({ model: sample?.model ?? null }).then(
+      (result) => {
+        if (!live) return;
+        setDecision(result);
+        setLoading(false);
+      },
+      (reason: unknown) => {
+        if (!live) return;
+        setError(errorMessage(reason));
+        setLoading(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+
+  return (
+    <Modal open title={t("routing.previewTitle")} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <Modal.Content>
+        <SettingsSelect
+          label={t("routing.previewPool")}
+          value={selected}
+          options={ROUTING_SAMPLE_MODELS.map((entry) => ({ value: entry.value, label: t(entry.labelKey) }))}
+          onValueChange={setSelected}
+        />
+
+        {loading ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Muted colors={colors}>{t("loading")}</Muted>
+          </View>
+        ) : error ? (
+          <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} />
+        ) : decision ? (
+          <View style={{ gap: space.sm }}>
+            <Muted colors={colors} small>
+              {t("routing.meta", {
+                pool: t(`cooldownPool.${decision.pool}`),
+                strategy: t(`routing.strategy.${decision.strategy}`),
+              })}
+            </Muted>
+            {decision.chosenLabel ? (
+              <Callout
+                colors={colors}
+                tone="accent"
+                icon="Sparkles"
+                title={t("routing.previewChosen", { label: displayLabel(decision.chosenLabel, t) })}
+              />
+            ) : (
+              <Callout colors={colors} tone="warning" icon="TriangleAlert" title={t("auto.noEligible")} />
+            )}
+            <View style={{ gap: space.xs }}>
+              {decision.candidates.map((candidate) => {
+                const chosen = candidate.accountId === decision.chosenId;
+                return (
+                  <View
+                    key={candidate.accountId}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: space.sm,
+                      paddingVertical: space.xs + 2,
+                      paddingHorizontal: space.sm,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: chosen ? tint(colors.accent, 0.45) : colors.border,
+                      backgroundColor: chosen ? tint(colors.accent, 0.06) : colors.surface1,
+                    }}
+                  >
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          ...font.small,
+                          fontWeight: chosen ? "600" : "500",
+                          color: chosen ? colors.accent : colors.foreground,
+                        }}
+                      >
+                        {displayLabel(candidate.label, t)}
+                      </Text>
+                      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                        {t(`routing.reason.${candidate.reason}`)}
+                        {candidate.checkedAt ? ` · ${relative(candidate.checkedAt, Date.now(), locale)}` : ""}
+                      </Text>
+                    </View>
+                    <Text style={{ ...font.small, ...tabular, fontWeight: "600", color: colors.foreground }}>
+                      {candidate.score !== null ? percent(candidate.score, locale) : "—"}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+          <Button colors={colors} variant="ghost" label={t("dialog.close")} onPress={onClose} />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+const INHERIT_GLOBAL_VALUE = "__inherit__";
+
+/** Configures per-workspace default Antigravity accounts (overriding the global default). */
+export function WorkspaceDefaultsDialog({
+  colors,
+  accounts,
+  workspaceDefaults,
+  onUpdated,
+  onClose,
+}: {
+  colors: Colors;
+  accounts: readonly AccountSummary[];
+  workspaceDefaults: Readonly<Record<string, DefaultAccountId>>;
+  onUpdated(state: AccountsState): void;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const paseo = usePaseo();
+  const toast = useToast();
+  const saveDefault = useRpc(setWorkspaceDefaultAccountRpc);
+  const [fetchedWorkspaces, setFetchedWorkspaces] = useState<Array<{ id: string; name: string; subtitle: string }>>([]);
+  const [loading, setLoading] = useState(true);
+  const [savingId, setSavingId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+
+  // Fetch host workspaces once on dialog mount so saving a default does not trigger a reload flash.
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    paseo.workspaces
+      .list({ page: { limit: 100 } })
+      .then((result) => {
+        if (!live) return;
+        const rows: Array<{ id: string; name: string; subtitle: string }> = [];
+        for (const ws of result.entries) {
+          if (ws.background || ws.archivingAt) continue;
+          const title = ws.title?.trim() || ws.name || ws.id;
+          rows.push({
+            id: ws.id,
+            name: title,
+            subtitle: ws.projectDisplayName && ws.projectDisplayName !== title ? ws.projectDisplayName : "",
+          });
+        }
+        setFetchedWorkspaces(rows);
+        setLoading(false);
+      })
+      .catch((reason: unknown) => {
+        if (!live) return;
+        setError(errorMessage(reason));
+        setLoading(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [paseo]);
+
+  const workspaces = useMemo(() => {
+    const seen = new Set(fetchedWorkspaces.map((ws) => ws.id));
+    const extra: Array<{ id: string; name: string; subtitle: string }> = [];
+    // Keep any persisted override whose workspace isn't on the first page so the user can clear it.
+    for (const wsId of Object.keys(workspaceDefaults)) {
+      if (seen.has(wsId)) continue;
+      extra.push({ id: wsId, name: wsId, subtitle: "" });
+    }
+    return [...fetchedWorkspaces, ...extra];
+  }, [fetchedWorkspaces, workspaceDefaults]);
+
+  const options = useMemo(
+    () => [
+      { value: INHERIT_GLOBAL_VALUE, label: t("workspaceDefaults.inherit") },
+      { value: AUTO_ACCOUNT_ID, label: t("auto.option") },
+      ...accounts
+        .filter((account) => account.usable)
+        .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) })),
+    ],
+    [accounts, t],
+  );
+
+  async function updateWorkspace(workspaceId: string, value: string) {
+    setSavingId(workspaceId);
+    setError("");
+    try {
+      const next = await saveDefault({
+        workspaceId,
+        accountId: value === INHERIT_GLOBAL_VALUE ? null : (value as DefaultAccountId),
+      });
+      onUpdated(next);
+      toast.show(t("workspaceDefaults.saved"), { variant: "success", durationMs: 2500 });
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setSavingId(null);
+    }
+  }
+
+  return (
+    <Modal open title={t("workspaceDefaults.title")} onOpenChange={(open) => { if (!open && !savingId) onClose(); }}>
+      <Modal.Content>
+        <Muted colors={colors}>{t("workspaceDefaults.hint")}</Muted>
+        {loading ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Muted colors={colors}>{t("loading")}</Muted>
+          </View>
+        ) : workspaces.length === 0 ? (
+          <Muted colors={colors}>{t("workspaceDefaults.empty")}</Muted>
+        ) : (
+          <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: space.sm }}>
+            {workspaces.map((ws) => {
+              const current = workspaceDefaults[ws.id] ?? INHERIT_GLOBAL_VALUE;
+              return (
+                <SettingsSelect
+                  key={ws.id}
+                  label={ws.name}
+                  hint={ws.subtitle || undefined}
+                  value={current}
+                  options={options}
+                  disabled={savingId !== null}
+                  onValueChange={(value) => void updateWorkspace(ws.id, value)}
+                />
+              );
+            })}
+          </ScrollView>
+        )}
+        {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+          <Button colors={colors} variant="ghost" label={t("dialog.close")} disabled={savingId !== null} onPress={onClose} />
         </View>
       </Modal.Content>
     </Modal>

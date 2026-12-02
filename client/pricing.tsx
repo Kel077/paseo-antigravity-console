@@ -3,18 +3,29 @@ import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { getPricingRpc, setPricingRpc, type PricingModelRow } from "../shared/contracts";
+import { getPricingOverridesRpc, getPricingRpc, setPricingRpc, type PricingModelRow } from "../shared/contracts";
 import type { ModelRates } from "../shared/pricing";
 import { errorMessage, messages } from "./messages";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Button, Callout, Divider, Muted } from "./ui";
 
 export const PRICING_QUERY_KEY = ["antigravity-accounts", "pricing"] as const;
+export const PRICING_OVERRIDES_QUERY_KEY = ["antigravity-accounts", "pricing-overrides"] as const;
 
 export function usePricing() {
   const read = useRpc(getPricingRpc);
   return useQuery({
     queryKey: PRICING_QUERY_KEY,
+    queryFn: () => read({}),
+    staleTime: 60_000,
+  });
+}
+
+/** Zero-scan custom pricing overrides query safe for timeline cards and popovers. */
+export function usePricingOverrides() {
+  const read = useRpc(getPricingOverridesRpc);
+  return useQuery({
+    queryKey: PRICING_OVERRIDES_QUERY_KEY,
     queryFn: () => read({}),
     staleTime: 60_000,
   });
@@ -398,7 +409,9 @@ export function PricingDialog({
     async (payload: { key?: string; rates?: ModelRates | null; resetAll?: boolean }) => {
       const next = await savePricing(payload);
       cache.setQueryData(PRICING_QUERY_KEY, next);
+      cache.setQueryData(PRICING_OVERRIDES_QUERY_KEY, { overrides: next.overrides });
       await cache.invalidateQueries({ queryKey: ["antigravity-accounts", "stats"] });
+      await cache.invalidateQueries({ queryKey: ["antigravity-accounts", "subagents"] });
     },
     [savePricing, cache],
   );

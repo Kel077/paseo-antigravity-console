@@ -16,6 +16,7 @@ import { font, space, type Colors } from "./theme";
 import { Button, Callout, Muted } from "./ui";
 
 const DEFAULT_VALUE = "__default__";
+const INHERIT_VALUE = "__inherit__";
 export const ORCHESTRATOR_QUERY_KEY = ["antigravity-accounts", "orchestrator"] as const;
 
 /** "Gemini 4 Carbon (High)" → "Carbon High". */
@@ -70,11 +71,34 @@ export function resolvePresets(state: OrchestratorState): OrchestratorPreset[] {
   return presets;
 }
 
-function options(families: readonly ModelFamily[], defaultLabel: string) {
+function options(
+  families: readonly ModelFamily[],
+  defaultLabel: string,
+  inheritLabel?: string,
+) {
   return [
+    ...(inheritLabel ? [{ value: INHERIT_VALUE, label: inheritLabel }] : []),
     { value: DEFAULT_VALUE, label: defaultLabel },
     ...families.flatMap((family) => family.variants.map((variant) => ({ value: variant.label, label: variant.label }))),
   ];
+}
+
+function filterFamiliesForAccount(
+  families: readonly ModelFamily[],
+  accountId: string,
+  accountVariants: readonly string[] | undefined,
+): ModelFamily[] {
+  if (accountVariants && accountVariants.length > 0) {
+    const allowed = new Set(accountVariants);
+    return families
+      .map((family) => ({
+        ...family,
+        variants: family.variants.filter((variant) => allowed.has(variant.label)),
+      }))
+      .filter((family) => family.variants.length > 0);
+  }
+  const byFamily = families.filter((family) => family.accounts.includes(accountId));
+  return byFamily.length ? byFamily : [...families];
 }
 
 /** Accounts among `accounts` that cannot run the family of `label`. */
@@ -125,6 +149,20 @@ export const OrchestratorRows = memo(function OrchestratorRows({
   const query = useQuery({ queryKey: ORCHESTRATOR_QUERY_KEY, queryFn: () => read({}), staleTime: 60_000 });
   const state = query.data;
 
+  if (query.isError && !state) {
+    return (
+      <SettingsRow label={t("orchestrator.settingsPlanner")} hint={errorMessage(query.error)}>
+        <Button
+          colors={colors}
+          size="sm"
+          icon="RefreshCw"
+          label={t("retry")}
+          loading={query.isFetching}
+          onPress={() => void query.refetch()}
+        />
+      </SettingsRow>
+    );
+  }
   if (!state) return null;
   if (!state.planners.length && !state.executors.length) {
     if (!state.error) return null;
@@ -256,21 +294,24 @@ export function AccountOrchestratorDialog({
   const label = displayLabel(account.label, t, account.kind);
 
   const [mode, setMode] = useState<"inherit" | "custom">(account.orchestratorOverride ? "custom" : "inherit");
-  const [planner, setPlanner] = useState<string>(account.orchestratorOverride?.planner ?? DEFAULT_VALUE);
-  const [executor, setExecutor] = useState<string>(account.orchestratorOverride?.executor ?? DEFAULT_VALUE);
+  const initialRoleValue = (value: string | null | undefined) =>
+    value === undefined ? INHERIT_VALUE : value === null ? DEFAULT_VALUE : value;
+  const [planner, setPlanner] = useState<string>(initialRoleValue(account.orchestratorOverride?.planner));
+  const [executor, setExecutor] = useState<string>(initialRoleValue(account.orchestratorOverride?.executor));
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState("");
   const seededCustomRef = useRef(Boolean(account.orchestratorOverride));
 
-  const plannerList = useMemo(() => {
-    const accountPlanners = (state?.planners ?? []).filter((family) => family.accounts.includes(account.id));
-    return accountPlanners.length ? accountPlanners : (state?.planners ?? []);
-  }, [state?.planners, account.id]);
-  const executorList = useMemo(() => {
-    const accountExecutors = (state?.executors ?? []).filter((family) => family.accounts.includes(account.id));
-    return accountExecutors.length ? accountExecutors : (state?.executors ?? []);
-  }, [state?.executors, account.id]);
+  const accountVariants = state?.accountVariants?.[account.id];
+  const plannerList = useMemo(
+    () => filterFamiliesForAccount(state?.planners ?? [], account.id, accountVariants),
+    [state?.planners, account.id, accountVariants],
+  );
+  const executorList = useMemo(
+    () => filterFamiliesForAccount(state?.executors ?? [], account.id, accountVariants),
+    [state?.executors, account.id, accountVariants],
+  );
 
   useEffect(() => {
     if (!state || mode !== "custom") return;
@@ -278,32 +319,50 @@ export function AccountOrchestratorDialog({
       Boolean(target && list.some((family) => family.variants.some((variant) => variant.label === target)));
     if (!seededCustomRef.current) {
       seededCustomRef.current = true;
-      setPlanner(hasLabel(plannerList, state.planner) ? state.planner! : DEFAULT_VALUE);
-      setExecutor(hasLabel(executorList, state.executor) ? state.executor! : DEFAULT_VALUE);
+      setPlanner(INHERIT_VALUE);
+      setExecutor(INHERIT_VALUE);
       return;
     }
-    if (planner !== DEFAULT_VALUE && plannerList.length > 0 && !hasLabel(plannerList, planner)) {
+    if (planner !== DEFAULT_VALUE && planner !== INHERIT_VALUE && plannerList.length > 0 && !hasLabel(plannerList, planner)) {
       setPlanner(DEFAULT_VALUE);
     }
-    if (executor !== DEFAULT_VALUE && executorList.length > 0 && !hasLabel(executorList, executor)) {
+    if (executor !== DEFAULT_VALUE && executor !== INHERIT_VALUE && executorList.length > 0 && !hasLabel(executorList, executor)) {
       setExecutor(DEFAULT_VALUE);
     }
   }, [state, mode, plannerList, executorList, planner, executor]);
+
+  const effectivePlanner =
+    mode === "inherit"
+      ? (state?.planner ?? null)
+      : planner === INHERIT_VALUE
+        ? (state?.planner ?? null)
+        : planner === DEFAULT_VALUE
+          ? null
+          : planner;
+  const effectiveExecutor =
+    mode === "inherit"
+      ? (state?.executor ?? null)
+      : executor === INHERIT_VALUE
+        ? (state?.executor ?? null)
+        : executor === DEFAULT_VALUE
+          ? null
+          : executor;
 
   async function submit() {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const result = await save(
-        mode === "inherit"
-          ? { accountId: account.id, inheritGlobal: true }
-          : {
-              accountId: account.id,
-              planner: planner === DEFAULT_VALUE ? null : planner,
-              executor: executor === DEFAULT_VALUE ? null : executor,
-            },
-      );
+      const bothInherited = mode === "inherit" || (planner === INHERIT_VALUE && executor === INHERIT_VALUE);
+      const payload = bothInherited
+        ? { accountId: account.id, inheritGlobal: true }
+        : {
+            accountId: account.id,
+            replaceOverride: true,
+            ...(planner !== INHERIT_VALUE ? { planner: planner === DEFAULT_VALUE ? null : planner } : {}),
+            ...(executor !== INHERIT_VALUE ? { executor: executor === DEFAULT_VALUE ? null : executor } : {}),
+          };
+      const result = await save(payload);
       cache.setQueryData(accountQueryKey, result.state);
       void cache.invalidateQueries({ queryKey: ORCHESTRATOR_QUERY_KEY, exact: true });
       onSaved(result.state);
@@ -344,7 +403,11 @@ export function AccountOrchestratorDialog({
                 <SettingsSelect
                   label={t("orchestrator.planner")}
                   value={planner}
-                  options={options(plannerList, t("orchestrator.default"))}
+                  options={options(
+                    plannerList,
+                    t("orchestrator.default"),
+                    t("orchestrator.inheritRole", { model: state.planner ?? t("orchestrator.default") }),
+                  )}
                   onValueChange={setPlanner}
                   disabled={busy}
                 />
@@ -353,7 +416,11 @@ export function AccountOrchestratorDialog({
                 <SettingsSelect
                   label={t("orchestrator.executor")}
                   value={executor}
-                  options={options(executorList, t("orchestrator.default"))}
+                  options={options(
+                    executorList,
+                    t("orchestrator.default"),
+                    t("orchestrator.inheritRole", { model: state.executor ?? t("orchestrator.default") }),
+                  )}
                   onValueChange={setExecutor}
                   disabled={busy}
                 />
@@ -392,13 +459,27 @@ export function AccountOrchestratorDialog({
           <Muted colors={colors}>{t("loading")}</Muted>
         ) : mode === "custom" && query.error ? (
           <Callout colors={colors} tone="danger" icon="CircleAlert" title={errorMessage(query.error)} />
-        ) : state ? (
-          <Text style={{ ...font.small, color: colors.foregroundMuted }}>
-            {t("orchestrator.slashCurrent", {
-              planner: state.planner ?? t("orchestrator.default"),
-              executor: state.executor ?? t("orchestrator.default"),
+        ) : null}
+
+        {state ? (
+          <Callout
+            colors={colors}
+            tone="neutral"
+            icon="Workflow"
+            title={t("orchestrator.effectivePreview", {
+              scope:
+                mode === "inherit" || (planner === INHERIT_VALUE && executor === INHERIT_VALUE)
+                  ? t("dialog.overrideInherit")
+                  : t("dialog.overrideCustom"),
             })}
-          </Text>
+          >
+            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+              {t("orchestrator.slashCurrent", {
+                planner: effectivePlanner ?? t("orchestrator.default"),
+                executor: effectiveExecutor ?? t("orchestrator.default"),
+              })}
+            </Text>
+          </Callout>
         ) : null}
 
         {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}

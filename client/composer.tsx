@@ -1,39 +1,81 @@
 import { useComposer, useTranslation, type PluginComposer } from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
+import { useEffect } from "react";
 import { ACCOUNT_METADATA_KEY, AUTO_ACCOUNT_ID, SYSTEM_ACCOUNT_ID, isAntigravityProvider } from "../shared/contracts";
 import { displayLabel, shortPlan } from "./labels";
 import { messages } from "./messages";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary, pickBestLocal } from "./quota";
 import { useAccounts } from "./useAccounts";
 
+const WORKSPACE_OR_GLOBAL_DEFAULT = "__default__";
+
 function DraftAccount({ composer }: { composer: PluginComposer }) {
   const { data } = useAccounts();
   const { t, locale } = useTranslation(messages);
-  if (!data) return null;
   const selected = composer.agent.metadata[ACCOUNT_METADATA_KEY];
+  const accounts = data?.accounts ?? [];
   const hasSelected =
     typeof selected === "string" &&
-    (selected === AUTO_ACCOUNT_ID || data.accounts.some((account) => account.id === selected));
+    (selected === AUTO_ACCOUNT_ID || accounts.some((account) => account.id === selected));
+  const hasWorkspaceDefaults =
+    composer.context === "draft" && Object.keys(data?.workspaceDefaults ?? {}).length > 0;
   const configuredDefault =
-    data.defaultAccountId === AUTO_ACCOUNT_ID
+    !data || data.defaultAccountId === AUTO_ACCOUNT_ID
       ? null
-      : data.accounts.find((account) => account.id === data.defaultAccountId);
-  const effectiveDefaultId =
-    configuredDefault && (!configuredDefault.usable || configuredDefault.status === "signed-out")
-      ? (data.accounts.find((account) => account.id === SYSTEM_ACCOUNT_ID && account.usable)?.id ?? data.defaultAccountId)
+      : accounts.find((account) => account.id === data.defaultAccountId);
+  const effectiveDefaultId = !data
+    ? SYSTEM_ACCOUNT_ID
+    : configuredDefault && (!configuredDefault.usable || configuredDefault.status === "signed-out")
+      ? (accounts.find((account) => account.id === SYSTEM_ACCOUNT_ID && account.usable)?.id ?? data.defaultAccountId)
       : data.defaultAccountId;
-  const activeValue = hasSelected ? selected : effectiveDefaultId;
   const draftModel = composer.agent.model ?? null;
   // Offer usable accounts that are not known to be signed out (keep the currently selected one visible if already picked).
-  const selectable = data.accounts.filter(
-    (account) => account.usable && (account.status !== "signed-out" || account.id === activeValue),
+  const selectable = accounts.filter(
+    (account) => account.usable && (account.status !== "signed-out" || account.id === (hasSelected ? selected : effectiveDefaultId)),
   );
-  const candidates = selectable.length > 0 ? selectable : data.accounts.filter((account) => account.usable);
+  const candidates = selectable.length > 0 ? selectable : accounts.filter((account) => account.usable);
+  const fallbackTarget =
+    hasWorkspaceDefaults
+      ? WORKSPACE_OR_GLOBAL_DEFAULT
+      : effectiveDefaultId === AUTO_ACCOUNT_ID || candidates.some((account) => account.id === effectiveDefaultId)
+        ? effectiveDefaultId
+        : (candidates[0]?.id ?? AUTO_ACCOUNT_ID);
+  // Ensure the Select value always matches an available option even if a previously picked account became unusable.
+  const rawActive = hasSelected ? selected : fallbackTarget;
+  const activeValue =
+    rawActive === WORKSPACE_OR_GLOBAL_DEFAULT ||
+    rawActive === AUTO_ACCOUNT_ID ||
+    candidates.some((account) => account.id === rawActive)
+      ? rawActive
+      : fallbackTarget;
+
+  // Sync draft metadata when a previously chosen account was removed or isolated so UI and payload never diverge.
+  useEffect(() => {
+    if (!data || typeof selected !== "string") return;
+    const stillValid =
+      selected === AUTO_ACCOUNT_ID || candidates.some((account) => account.id === selected);
+    if (!stillValid) {
+      void composer.setMetadata({
+        [ACCOUNT_METADATA_KEY]: activeValue === WORKSPACE_OR_GLOBAL_DEFAULT ? null : activeValue,
+      });
+    }
+  }, [data, selected, candidates, activeValue, composer]);
+
+  if (!data) return null;
   // Compute the Auto recommendation specifically for this draft's model rather than the global default.
-  const recommendedAuto = pickBestLocal(data.accounts, draftModel, data.fallback.strategy);
+  const recommendedAuto = pickBestLocal(accounts, draftModel, data.fallback.strategy);
   const recommendedName = recommendedAuto ? displayLabel(recommendedAuto.label, t, recommendedAuto.kind) : null;
 
   const options = [
+    ...(hasWorkspaceDefaults
+      ? [
+          {
+            value: WORKSPACE_OR_GLOBAL_DEFAULT,
+            label: t("composerWorkspaceDefault"),
+            description: t("composerWorkspaceDefaultDesc"),
+          },
+        ]
+      : []),
     {
       value: AUTO_ACCOUNT_ID,
       label: t("auto.label"),
@@ -75,7 +117,11 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
       value={activeValue}
       options={options}
       // An explicit value keeps that choice even when the global default changes later.
-      onValueChange={({ value }) => composer.setMetadata({ [ACCOUNT_METADATA_KEY]: value })}
+      onValueChange={({ value }) =>
+        composer.setMetadata({
+          [ACCOUNT_METADATA_KEY]: value === WORKSPACE_OR_GLOBAL_DEFAULT ? null : value,
+        })
+      }
     />
   );
 }

@@ -23,7 +23,16 @@ import {
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
-import { AccountAgentsDialog, ConfirmRemove, NameDialog, NoteDialog, RecoverFilesDialog } from "./dialogs";
+import {
+  AccountAgentsDialog,
+  ConfirmRemove,
+  ConfirmSignOut,
+  NameDialog,
+  NoteDialog,
+  RecoverFilesDialog,
+  RoutingPreviewDialog,
+  WorkspaceDefaultsDialog,
+} from "./dialogs";
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
 import { errorMessage, messages } from "./messages";
@@ -41,10 +50,13 @@ type Dialog =
   | { kind: "rename"; account: AccountSummary }
   | { kind: "editNote"; account: AccountSummary }
   | { kind: "remove"; account: AccountSummary }
+  | { kind: "signOut"; account: AccountSummary }
   | { kind: "signIn"; account: AccountSummary }
   | { kind: "recoverFiles"; account: AccountSummary }
   | { kind: "manageAgents"; account: AccountSummary }
-  | { kind: "orchestratorOverride"; account: AccountSummary };
+  | { kind: "orchestratorOverride"; account: AccountSummary }
+  | { kind: "routingPreview" }
+  | { kind: "workspaceDefaults" };
 
 function SectionTitle({ colors, title, count }: { colors: Colors; title: string; count?: number }) {
   return (
@@ -158,8 +170,8 @@ function AccountsGrid({
               canMoveUp={index > 0}
               canMoveDown={index < accounts.length - 1}
               menuOpen={isOpen}
-              onToggleMenu={() => onToggleMenu(account.id)}
-              onAction={(action) => onAction(account, action)}
+              onToggleMenu={onToggleMenu}
+              onAction={onAction}
             />
           </View>
         );
@@ -247,8 +259,10 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
 
   const compact = layout.compact || (width > 0 && width < 560);
   const useModalMenu = compact || Platform.OS !== "web";
+  const openMenuRef = useRef<string | null>(null);
+  openMenuRef.current = openMenuId;
 
-  function openDialog(next: Dialog, fromClosingModal = false) {
+  const openDialog = useCallback((next: Dialog, fromClosingModal = false) => {
     if (dialogTimerRef.current) {
       clearTimeout(dialogTimerRef.current);
       dialogTimerRef.current = null;
@@ -261,69 +275,73 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
       return;
     }
     setDialog(next);
-  }
+  }, []);
 
-  async function track(accountId: string, action: CardAction, task: () => Promise<void>) {
-    setBusy((current) => ({ ...current, [accountId]: action }));
-    try {
-      await task();
-    } catch (reason) {
-      toast.error(errorMessage(reason));
-    } finally {
-      setBusy((current) => ({ ...current, [accountId]: null }));
-    }
-  }
+  const track = useCallback(
+    async (accountId: string, action: CardAction, task: () => Promise<void>) => {
+      setBusy((current) => ({ ...current, [accountId]: action }));
+      try {
+        await task();
+      } catch (reason) {
+        toast.error(errorMessage(reason));
+      } finally {
+        setBusy((current) => ({ ...current, [accountId]: null }));
+      }
+    },
+    [toast],
+  );
 
-  function onAction(account: AccountSummary, action: CardAction) {
-    const wasModalMenuOpen = Boolean(openMenuId) && useModalMenu;
-    setOpenMenuId(null);
-    const input = { accountId: account.id };
-    switch (action) {
-      case "refresh":
-        return void track(account.id, action, async () => {
-          accept(await refresh(input));
-        });
-      case "makeDefault":
-        return void track(account.id, action, async () => {
-          accept(await setDefault(input));
-        });
-      case "moveUp":
-        return void track(account.id, action, async () => {
-          accept(await move({ accountId: account.id, direction: "up" }));
-        });
-      case "moveDown":
-        return void track(account.id, action, async () => {
-          accept(await move({ accountId: account.id, direction: "down" }));
-        });
-      case "toggleFallback":
-        return void track(account.id, action, async () => {
-          accept(await setOptions({ accountId: account.id, fallbackEnabled: !account.fallbackEnabled }));
-        });
-      case "clearCooldown":
-        return void track(account.id, action, async () => {
-          accept(await clearCooldown(input));
-          toast.show(t("cooldownCleared", { label: displayLabel(account.label, t, account.kind) }), { variant: "success" });
-        });
-      case "signOut":
-        return void track(account.id, action, async () => {
-          accept(await signOut(input));
-        });
-      case "rename":
-        return openDialog({ kind: "rename", account }, wasModalMenuOpen);
-      case "editNote":
-        return openDialog({ kind: "editNote", account }, wasModalMenuOpen);
-      case "remove":
-        return openDialog({ kind: "remove", account }, wasModalMenuOpen);
-      case "signIn":
-        return openDialog({ kind: "signIn", account }, wasModalMenuOpen);
-      case "recoverFiles":
-        return openDialog({ kind: "recoverFiles", account }, wasModalMenuOpen);
-      case "manageAgents":
-        return openDialog({ kind: "manageAgents", account }, wasModalMenuOpen);
-      case "orchestratorOverride":
-        return openDialog({ kind: "orchestratorOverride", account }, wasModalMenuOpen);
-    }
-  }
+  const onAction = useCallback(
+    (account: AccountSummary, action: CardAction) => {
+      const wasModalMenuOpen = Boolean(openMenuRef.current) && useModalMenu;
+      setOpenMenuId(null);
+      const input = { accountId: account.id };
+      switch (action) {
+        case "refresh":
+          return void track(account.id, action, async () => {
+            accept(await refresh({ accountId: account.id, async: true }));
+          });
+        case "makeDefault":
+          return void track(account.id, action, async () => {
+            accept(await setDefault(input));
+          });
+        case "moveUp":
+          return void track(account.id, action, async () => {
+            accept(await move({ accountId: account.id, direction: "up" }));
+          });
+        case "moveDown":
+          return void track(account.id, action, async () => {
+            accept(await move({ accountId: account.id, direction: "down" }));
+          });
+        case "toggleFallback":
+          return void track(account.id, action, async () => {
+            accept(await setOptions({ accountId: account.id, fallbackEnabled: !account.fallbackEnabled }));
+          });
+        case "clearCooldown":
+          return void track(account.id, action, async () => {
+            accept(await clearCooldown(input));
+            toast.show(t("cooldownCleared", { label: displayLabel(account.label, t, account.kind) }), { variant: "success" });
+          });
+        case "signOut":
+          return openDialog({ kind: "signOut", account }, wasModalMenuOpen);
+        case "rename":
+          return openDialog({ kind: "rename", account }, wasModalMenuOpen);
+        case "editNote":
+          return openDialog({ kind: "editNote", account }, wasModalMenuOpen);
+        case "remove":
+          return openDialog({ kind: "remove", account }, wasModalMenuOpen);
+        case "signIn":
+          return openDialog({ kind: "signIn", account }, wasModalMenuOpen);
+        case "recoverFiles":
+          return openDialog({ kind: "recoverFiles", account }, wasModalMenuOpen);
+        case "manageAgents":
+          return openDialog({ kind: "manageAgents", account }, wasModalMenuOpen);
+        case "orchestratorOverride":
+          return openDialog({ kind: "orchestratorOverride", account }, wasModalMenuOpen);
+      }
+    },
+    [useModalMenu, track, accept, refresh, setDefault, move, setOptions, clearCooldown, toast, t, openDialog],
+  );
 
   const padding = compact ? space.lg : space.xxl;
   const gap = compact ? space.md : space.lg;
@@ -396,11 +414,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               icon="RefreshCw"
               label={compact ? "" : t("refreshAll")}
               accessibilityLabel={t("refreshAll")}
-              loading={refreshingAll}
+              loading={refreshingAll || Boolean(data?.refreshing)}
               onPress={() => {
                 setOpenMenuId(null);
                 setRefreshingAll(true);
-                void refresh({})
+                void refresh({ async: true })
                   .then(accept)
                   .catch((reason: unknown) => toast.error(errorMessage(reason)))
                   .finally(() => setRefreshingAll(false));
@@ -584,6 +602,35 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                       .catch((reason: unknown) => toast.error(errorMessage(reason)));
                   }}
                 />
+                <SettingsRow
+                  label={t("workspaceDefaults.row")}
+                  hint={
+                    Object.keys(data.workspaceDefaults ?? {}).length > 0
+                      ? t("workspaceDefaults.configured", {
+                          count: Object.keys(data.workspaceDefaults ?? {}).length,
+                        })
+                      : t("workspaceDefaults.noneConfigured")
+                  }
+                >
+                  <Button
+                    colors={colors}
+                    size="sm"
+                    variant="secondary"
+                    icon="FolderCog"
+                    label={t("workspaceDefaults.manage")}
+                    onPress={() => setDialog({ kind: "workspaceDefaults" })}
+                  />
+                </SettingsRow>
+                <SettingsRow label={t("routing.previewRow")} hint={t("routing.previewRowHint")}>
+                  <Button
+                    colors={colors}
+                    size="sm"
+                    variant="secondary"
+                    icon="GitBranch"
+                    label={t("routing.previewButton")}
+                    onPress={() => setDialog({ kind: "routingPreview" })}
+                  />
+                </SettingsRow>
                 <OrchestratorRows colors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
                 <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
                   <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
@@ -653,9 +700,13 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           colors={colors}
           accountId={dialog.account.id}
           label={displayLabel(dialog.account.label, t, dialog.account.kind)}
+          onMigrateFirst={() => {
+            const target = dialog.account;
+            openDialog({ kind: "manageAgents", account: target }, Platform.OS !== "web");
+          }}
           onClose={() => setDialog(null)}
-          onConfirm={async () => {
-            const { state, moved } = await remove({ accountId: dialog.account.id });
+          onConfirm={async (force) => {
+            const { state, moved } = await remove({ accountId: dialog.account.id, ...(force ? { force: true } : {}) });
             accept(state);
             setDialog(null);
             if (moved) {
@@ -665,6 +716,30 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               });
             }
           }}
+        />
+      ) : null}
+      {dialog?.kind === "signOut" ? (
+        <ConfirmSignOut
+          colors={colors}
+          label={displayLabel(dialog.account.label, t, dialog.account.kind)}
+          activeCount={counts?.get(dialog.account.id) ?? 0}
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            accept(await signOut({ accountId: dialog.account.id }));
+            setDialog(null);
+          }}
+        />
+      ) : null}
+      {dialog?.kind === "routingPreview" ? (
+        <RoutingPreviewDialog colors={colors} onClose={() => setDialog(null)} />
+      ) : null}
+      {dialog?.kind === "workspaceDefaults" && data ? (
+        <WorkspaceDefaultsDialog
+          colors={colors}
+          accounts={data.accounts}
+          workspaceDefaults={data.workspaceDefaults ?? {}}
+          onUpdated={accept}
+          onClose={() => setDialog(null)}
         />
       ) : null}
       {dialog?.kind === "signIn" ? (

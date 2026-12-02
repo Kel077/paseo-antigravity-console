@@ -1,29 +1,23 @@
 import {
   accountSupportsModel,
+  groupForPool,
+  isProbeTimedOut,
   quotaPoolForModel,
   type AccountCooldown,
   type AccountSummary,
   type FallbackStrategy,
+  type ModelQuotaPool,
   type QuotaBucket,
   type QuotaGroup,
 } from "../shared/contracts";
-export { accountSupportsModel };
+export { accountSupportsModel, groupForPool };
 import { percent } from "./format";
 
-/** Picks the primary QuotaGroup matching a model pool (`gemini` vs `third-party`). */
-export function groupForPool(
-  groups: readonly QuotaGroup[] | null | undefined,
-  pool: "gemini" | "third-party",
-): QuotaGroup | null {
-  if (!groups?.length) return null;
-  if (pool === "third-party") {
-    return (
-      groups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
-      groups.find((group) => !/gemini/i.test(group.name)) ??
-      null
-    );
-  }
-  return groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ?? groups[0] ?? null;
+/** True when a bucket's reported reset timestamp has already passed. */
+export function isBucketResetExpired(bucket: QuotaBucket | null | undefined, now = Date.now()): boolean {
+  if (!bucket || bucket.disabled || !bucket.resetTime) return false;
+  const at = Date.parse(bucket.resetTime);
+  return Number.isFinite(at) && at <= now;
 }
 
 /**
@@ -51,7 +45,7 @@ export function bucketForWindow(group: QuotaGroup | null | undefined, window: st
 /** Minimum remaining fraction (0..1) across all active buckets of `pool`, or -1 when unknown. */
 export function poolRemainingFraction(
   groups: readonly QuotaGroup[] | null | undefined,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.max(poolRemainingFraction(groups, "gemini", now), poolRemainingFraction(groups, "third-party", now));
@@ -70,7 +64,7 @@ export function poolRemainingFraction(
 /** Earliest future reset timestamp among active buckets of `pool`, or Infinity when unknown. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null | undefined,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
@@ -147,7 +141,7 @@ export function pickBestLocal(
   const candidates: Array<{ account: AccountSummary; orderIndex: number; score: number; soonestReset: number }> = [];
   for (let index = 0; index < accounts.length; index += 1) {
     const account = accounts[index]!;
-    if (!account.usable || !account.fallbackEnabled || account.status === "signed-out") continue;
+    if (!account.usable || !account.fallbackEnabled || account.status === "signed-out" || isProbeTimedOut(account)) continue;
     if (activeCooldownForModel(account, model, now)) continue;
     if (hasModel && accountSupportsModel(account, model) === false) continue;
     const score = poolRemainingFraction(account.quota, pool, now);

@@ -5,6 +5,8 @@ import {
   DAILY_HISTORY_DAYS,
   UNATTRIBUTED_ACCOUNT_ID,
   isAntigravityProvider,
+  type ConversationRequestRow,
+  type ConversationUsageDetail,
   type StatsRange,
   type StatsScope,
   type TopConversation,
@@ -19,7 +21,12 @@ import {
   type ModelRates,
 } from "../shared/pricing";
 import { readSafeRelativeFile } from "./artifacts";
-import { conversationIdFrom, openSqliteReadOnly, readStepTimestamps } from "./context";
+import {
+  conversationIdFrom,
+  openSqliteReadOnly,
+  readStepTimestampsIncremental,
+  type StepTimestampCache,
+} from "./context";
 import { readTranscriptHead } from "./transcriptHead";
 import { REAL_CLI_DIR, SHARED_CLI_DIRS, dataDir } from "./paths";
 import { decode, int, message, seconds, text } from "./protobuf";
@@ -51,7 +58,12 @@ interface CallRecord extends Generation {
   at: number;
   conversationId: string;
   isSubagent: boolean;
-  accountId: string | null;
+  subagentSpawnAt?: number;
+}
+
+interface CollectedSnapshot {
+  records: CallRecord[];
+  parentById: Map<string, string>;
 }
 
 interface FileCache {
@@ -61,14 +73,19 @@ interface FileCache {
   signature: string;
   lastGenIndex: number;
   generations: Generation[];
-  started: Map<string, number>;
+  steps: StepTimestampCache;
   fallback: number;
 }
 
 const COLLECT_CACHE_TTL_MS = 5000;
+const LIVE_AGENTS_TTL_MS = 15_000;
 const STAT_CONCURRENCY = 16;
+const MAX_CACHED_FILES = 5000;
+const MAX_ATTRIBUTION_CONVERSATIONS = 10_000;
+const MAX_ATTRIBUTION_SPANS = 500;
 /** Allows slight async hook dispatch delay (`agent.turn.before`) relative to SQLite step timestamps. */
 const TURN_START_SKEW_MS = 2000;
+const DAEMON_TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 async function mapConcurrent<T, R>(
   items: readonly T[],
@@ -91,6 +108,7 @@ async function mapConcurrent<T, R>(
 interface BinWindow {
   start: number;
   end: number;
+  dayKey: string;
 }
 
 const RANGES: Record<StatsRange, { binMs: number; bins: number }> = {
@@ -154,27 +172,31 @@ export async function readConversationMeta(
   const wal = await fs.stat(`${file}-wal`).catch(() => null);
   const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
 
-  if (summariesCache && summariesCache.signature === signature) {
+  const sameSignature = Boolean(summariesCache && summariesCache.signature === signature);
+  if (sameSignature && summariesCache) {
     if (!requested && summariesCache.fullLoaded) return summariesCache.entries;
     if (requested && requested.every((id) => summariesCache!.entries.has(id))) {
       return summariesCache.entries;
     }
-  } else {
-    summariesCache = { signature, fullLoaded: false, entries: new Map() };
   }
 
+  // Keep previously cached titles intact while backing off after a SQLITE_BUSY/read error.
   if (Date.now() < summariesBackoffUntil) {
-    return summariesCache.entries;
+    return summariesCache?.entries ?? new Map();
   }
 
   const module = await loadSqlite();
-  if (!module) return summariesCache.entries;
+  if (!module) return summariesCache?.entries ?? new Map();
   let db: InstanceType<SqliteModule["DatabaseSync"]> | null = null;
   try {
     db = openSqliteReadOnly(module, file);
     const colRows = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
     const cols = new Set(colRows.map((c) => (typeof c.name === "string" ? c.name : "")));
-    if (!cols.has("conversation_id")) return summariesCache.entries;
+    if (!cols.has("conversation_id")) return summariesCache?.entries ?? new Map();
+
+    const targetCache: SummariesCache = sameSignature && summariesCache
+      ? summariesCache
+      : { signature, fullLoaded: false, entries: new Map() };
 
     const selectCols = ["conversation_id"];
     if (cols.has("title")) selectCols.push("title");
@@ -189,7 +211,7 @@ export async function readConversationMeta(
     }> = [];
 
     if (requested) {
-      const missing = requested.filter((id) => !summariesCache!.entries.has(id));
+      const missing = requested.filter((id) => !targetCache.entries.has(id));
       for (let i = 0; i < missing.length; i += 200) {
         const batch = missing.slice(i, i + 200);
         const placeholders = batch.map(() => "?").join(", ");
@@ -198,15 +220,15 @@ export async function readConversationMeta(
           .all(...batch) as typeof rows;
         rows.push(...found);
         for (const id of batch) {
-          if (!summariesCache.entries.has(id)) {
-            summariesCache.entries.set(id, { title: null, workspaceName: null, parentId: null });
+          if (!targetCache.entries.has(id)) {
+            targetCache.entries.set(id, { title: null, workspaceName: null, parentId: null });
           }
         }
       }
     } else {
       const allRows = db.prepare(`SELECT ${selectCols.join(", ")} FROM conversation_summaries`).all() as typeof rows;
       rows.push(...allRows);
-      summariesCache.fullLoaded = true;
+      targetCache.fullLoaded = true;
     }
 
     for (const row of rows) {
@@ -217,12 +239,13 @@ export async function readConversationMeta(
         typeof row.parent_conversation_id === "string" && row.parent_conversation_id.trim()
           ? row.parent_conversation_id.trim()
           : null;
-      summariesCache.entries.set(row.conversation_id, { title, workspaceName, parentId });
+      targetCache.entries.set(row.conversation_id, { title, workspaceName, parentId });
     }
-    return summariesCache.entries;
+    summariesCache = targetCache;
+    return targetCache.entries;
   } catch {
     summariesBackoffUntil = Date.now() + 10_000;
-    return summariesCache.entries;
+    return summariesCache?.entries ?? new Map();
   } finally {
     try {
       db?.close();
@@ -299,7 +322,7 @@ export function buildCalendarBins(now: number, range: StatsRange): BinWindow[] {
       const offset = index - (count - 1);
       const start = new Date(year, month, day + offset, 0, 0, 0, 0).getTime();
       const end = new Date(year, month, day + offset + 1, 0, 0, 0, 0).getTime();
-      return { start, end };
+      return { start, end, dayKey: dayKey(start) };
     });
   }
   if (range === "7d") {
@@ -317,14 +340,14 @@ export function buildCalendarBins(now: number, range: StatsRange): BinWindow[] {
       const nextSlot = ((next % 4) + 4) % 4;
       const start = new Date(year, month, targetDay, targetSlot * 6, 0, 0, 0).getTime();
       const end = new Date(year, month, nextDay, nextSlot * 6, 0, 0, 0).getTime();
-      return { start, end };
+      return { start, end, dayKey: dayKey(start) };
     });
   }
   // 24h: walk back 24 real hours from the current hour start so spring/fall DST hours stay monotonic.
   const currentHour = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate(), anchor.getHours(), 0, 0, 0).getTime();
   return Array.from({ length: count }, (_, index) => {
     const start = currentHour - (count - 1 - index) * binMs;
-    return { start, end: start + binMs };
+    return { start, end: start + binMs, dayKey: dayKey(start) };
   });
 }
 
@@ -370,33 +393,49 @@ export class UsageStatsReader {
   private readonly costs = new WeakMap<Generation, { signature: string; at: number; cost: number | null }>();
   /** Raw timestamped account observations, compacted only outside the reorder window. */
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
-  private running: Promise<CallRecord[]> | null = null;
-  private cachedRecords: { at: number; records: CallRecord[] } | null = null;
-  private cacheVersion = 0;
+  /** Preserves display labels for accounts that were later removed so historical stats avoid raw IDs. */
+  private readonly accountLabels = new Map<string, string>();
+  private running: Promise<CollectedSnapshot> | null = null;
+  private cachedSnapshot: { at: number; snapshot: CollectedSnapshot } | null = null;
+  private liveAgentsCache: {
+    at: number;
+    entries: Map<string, { agentId: string; title: string | null; running: boolean; activityAt: number }>;
+  } | null = null;
   private loadedAttribution = false;
   private saveTimer: NodeJS.Timeout | null = null;
   private saveSeq = 0;
   private saving = false;
+  private disposed = false;
+  private readonly attributionPath: () => string;
 
-  private invalidateCache(): void {
-    this.cacheVersion += 1;
-    this.cachedRecords = null;
+  constructor(attributionPath: () => string = attributionFile) {
+    this.attributionPath = attributionPath;
   }
 
   private loadAttribution(): void {
     if (this.loadedAttribution) return;
     this.loadedAttribution = true;
     try {
-      const raw = JSON.parse(fsSync.readFileSync(attributionFile(), "utf8")) as Record<string, unknown>;
-      for (const [conversationId, value] of Object.entries(raw)) {
+      const raw = JSON.parse(fsSync.readFileSync(this.attributionPath(), "utf8")) as Record<string, unknown>;
+      const entries =
+        raw && typeof raw === "object" && raw.__labels && typeof raw.__labels === "object" && !Array.isArray(raw.__labels)
+          ? raw
+          : raw;
+      if (entries && typeof entries.__labels === "object" && entries.__labels && !Array.isArray(entries.__labels)) {
+        for (const [accId, label] of Object.entries(entries.__labels as Record<string, unknown>)) {
+          if (accId && typeof label === "string" && label.trim()) this.accountLabels.set(accId, label.trim());
+        }
+      }
+      for (const [conversationId, value] of Object.entries(entries)) {
+        if (conversationId === "__labels") continue;
         if (typeof value === "string" && value) {
           this.conversationAccounts.set(conversationId, { spans: [{ accountId: value, since: 0 }], watermark: -1 });
         } else {
           const history = value as { spans?: unknown; watermark?: unknown } | null;
-          const entries = Array.isArray(value) ? value : history?.spans;
-          if (!Array.isArray(entries)) continue;
+          const list = Array.isArray(value) ? value : history?.spans;
+          if (!Array.isArray(list)) continue;
           const watermark = history?.watermark;
-          const spans = entries.filter((span): span is AccountSpan =>
+          const spans = list.filter((span): span is AccountSpan =>
             span && typeof span.accountId === "string" && (span.accountId !== "" || span.since === 0) &&
             Number.isFinite(span.since));
           if (spans.length) {
@@ -438,7 +477,7 @@ export class UsageStatsReader {
     if (own) return own;
     const visited = new Set<string>([conversationId.toLowerCase()]);
     let current = parentById.get(conversationId.toLowerCase());
-    for (let depth = 0; depth < 5 && current; depth += 1) {
+    for (let depth = 0; depth < 8 && current; depth += 1) {
       const key = current.toLowerCase();
       if (visited.has(key)) break;
       visited.add(key);
@@ -454,9 +493,12 @@ export class UsageStatsReader {
   }
 
   /** Records the account running a conversation from `at` onward without rewriting earlier turns. */
-  recordConversationAccount(conversationId: string, accountId: string, at = Date.now()): void {
-    if (!conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
+  recordConversationAccount(conversationId: string, accountId: string, at = Date.now(), accountLabel?: string): void {
+    if (this.disposed || !conversationId || !accountId || !Number.isFinite(at) || at < 0) return;
     this.loadAttribution();
+    if (accountLabel && accountLabel.trim()) {
+      this.accountLabels.set(accountId, accountLabel.trim());
+    }
     const history = this.conversationAccounts.get(conversationId);
     let watermark = history?.watermark ?? -1;
     if (at <= watermark) return;
@@ -466,7 +508,14 @@ export class UsageStatsReader {
     const next = observations.findIndex((point) => point.since >= at);
     const index = next < 0 ? observations.length : next;
     const replace = observations[index]?.since === at;
-    if (replace && observations[index]?.accountId === accountId) return;
+    if (replace && observations[index]?.accountId === accountId) {
+      // Refresh LRU recency even when the span didn't change.
+      if (history) {
+        this.conversationAccounts.delete(conversationId);
+        this.conversationAccounts.set(conversationId, history);
+      }
+      return;
+    }
     observations.splice(index, replace ? 1 : 0, { accountId, since: at });
     // A delayed batch may be replaying older event times. Keep its reorder window too.
     const cutoff = Math.min(at, Date.now()) - 10 * 60_000;
@@ -475,34 +524,42 @@ export class UsageStatsReader {
       watermark = Math.max(watermark, point.since);
       return false;
     });
-    if (retained.length > 200) {
-      const dropped = retained.splice(0, retained.length - 199, { accountId: "", since: 0 });
+    if (retained.length > MAX_ATTRIBUTION_SPANS) {
+      const dropped = retained.splice(0, retained.length - (MAX_ATTRIBUTION_SPANS - 1), { accountId: "", since: 0 });
       watermark = Math.max(watermark, dropped[dropped.length - 1]!.since);
     }
+    // True LRU: re-insert at the tail so long-lived active sessions are never evicted ahead of idle ones.
+    this.conversationAccounts.delete(conversationId);
     this.conversationAccounts.set(conversationId, { spans: retained, watermark });
-    this.invalidateCache();
-    if (this.conversationAccounts.size > 2000) {
+    while (this.conversationAccounts.size > MAX_ATTRIBUTION_CONVERSATIONS) {
       const oldest = this.conversationAccounts.keys().next().value;
       if (oldest) this.conversationAccounts.delete(oldest);
+      else break;
     }
+    // Note: account attribution is resolved dynamically on read, so no need to invalidate the file scan cache.
     this.scheduleSaveAttribution();
   }
 
   private scheduleSaveAttribution(): void {
-    if (this.saveTimer) return;
+    if (this.disposed || this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      void this.saveAttribution();
+      if (!this.disposed) void this.saveAttribution();
     }, 2000);
   }
 
   private async saveAttribution(sync = false): Promise<void> {
-    const file = attributionFile();
+    if (this.disposed && !sync) return;
+    const file = this.attributionPath();
     const seq = ++this.saveSeq;
     const temp = `${file}.${process.pid}.${Date.now()}.${seq}.tmp`;
     this.saving = true;
     try {
-      const body = JSON.stringify(Object.fromEntries(this.conversationAccounts));
+      const serialized: Record<string, unknown> = Object.fromEntries(this.conversationAccounts);
+      if (this.accountLabels.size > 0) {
+        serialized.__labels = Object.fromEntries(this.accountLabels);
+      }
+      const body = JSON.stringify(serialized);
       if (sync) {
         fsSync.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         fsSync.writeFileSync(temp, body, { mode: 0o600 });
@@ -510,7 +567,7 @@ export class UsageStatsReader {
         await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
         await fs.writeFile(temp, body, { mode: 0o600 });
         // A newer timer or dispose() may already have published a later snapshot.
-        if (seq !== this.saveSeq) {
+        if (seq !== this.saveSeq || this.disposed) {
           await fs.rm(temp, { force: true });
           return;
         }
@@ -615,13 +672,13 @@ export class UsageStatsReader {
         const generation = parseGeneration(new Uint8Array(row.data));
         if (generation) appended.push(generation);
       }
-      // Re-read `steps` only when new generations arrived or any previous generation lacked a timestamp.
+      // Incrementally read new `steps` rows only when new generations arrived or timestamps were missing.
       const prev = previous;
       const needsSteps =
         !prev ||
         rows.length > 0 ||
-        prev.generations.some((generation) => generation.responseId !== null && !prev.started.has(generation.responseId));
-      const started = needsSteps ? readStepTimestamps(db) : prev.started;
+        prev.generations.some((generation) => generation.responseId !== null && !prev.steps.started.has(generation.responseId));
+      const steps = needsSteps ? readStepTimestampsIncremental(db, prev?.steps).cache : prev.steps;
       for (const generation of appended) nextGenerations.push(generation);
       const next: FileCache = {
         ino: stat.ino,
@@ -630,10 +687,16 @@ export class UsageStatsReader {
         signature,
         lastGenIndex: nextLastGenIndex,
         generations: nextGenerations,
-        started,
+        steps,
         fallback: previous?.fallback ?? (stat.birthtimeMs || stat.mtimeMs),
       };
+      this.files.delete(file);
       this.files.set(file, next);
+      while (this.files.size > MAX_CACHED_FILES) {
+        const oldest = this.files.keys().next().value;
+        if (oldest) this.files.delete(oldest);
+        else break;
+      }
       return next;
     } catch (error) {
       console.error(`antigravity-accounts: could not read usage from ${path.basename(file)}`, error);
@@ -647,15 +710,18 @@ export class UsageStatsReader {
     }
   }
 
-  private async collect(): Promise<CallRecord[]> {
+  private async collect(): Promise<CollectedSnapshot> {
     this.loadAttribution();
     const dir = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
-    let names: string[] = [];
-    try {
-      names = (await fs.readdir(dir)).filter((name) => /^[0-9a-f-]{36}\.db$/i.test(name));
-    } catch {
-      return [];
-    }
+    const brainRoot = path.join(REAL_CLI_DIR, "brain");
+    const [rawNames, rawBrainDirs] = await Promise.all([
+      fs.readdir(dir).catch(() => [] as string[]),
+      fs.readdir(brainRoot).catch(() => [] as string[]),
+    ]);
+    const names = rawNames.filter((name) => /^[0-9a-f-]{36}\.db$/i.test(name));
+    if (names.length === 0) return { records: [], parentById: new Map() };
+    const brainExists = new Set(rawBrainDirs);
+
     const statEntries = await mapConcurrent(names, STAT_CONCURRENCY, async (name) => {
       const conversationId = name.slice(0, -3);
       const file = path.join(dir, name);
@@ -676,6 +742,7 @@ export class UsageStatsReader {
     const orphanSubagents: string[] = [];
     const seen = new Set<string>();
     let dbReads = 0;
+    const candidates: Array<{ conversationId: string; cache: FileCache }> = [];
     for (const entry of statEntries) {
       if (!entry) continue;
       const { conversationId, file, stat, signature } = entry;
@@ -687,11 +754,25 @@ export class UsageStatsReader {
         cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
       if (!cache) continue;
-      const lineage = await this.conversationLineage(conversationId);
+      candidates.push({ conversationId, cache });
+    }
+
+    // Only stat transcript heads for conversations that actually have a brain directory (avoids thousands of ENOENTs).
+    const lineages = await mapConcurrent(candidates, STAT_CONCURRENCY, async ({ conversationId }) => {
+      if (!brainExists.has(conversationId)) {
+        this.subagentFlags.delete(conversationId);
+        return { isSubagent: false, parentId: null };
+      }
+      return this.conversationLineage(conversationId);
+    });
+    for (let i = 0; i < candidates.length; i += 1) {
+      const { conversationId, cache } = candidates[i]!;
+      const lineage = lineages[i]!;
       if (lineage.parentId) parentById.set(conversationId.toLowerCase(), lineage.parentId);
       else if (lineage.isSubagent) orphanSubagents.push(conversationId);
       loaded.push({ conversationId, cache, isSubagent: lineage.isSubagent, parentId: lineage.parentId });
     }
+
     if (orphanSubagents.length > 0) {
       const metaMap = await readConversationMeta(orphanSubagents);
       const stillMissing = new Set<string>();
@@ -701,7 +782,9 @@ export class UsageStatsReader {
         else stillMissing.add(id.toLowerCase());
       }
       if (stillMissing.size > 0) {
-        const parents = loaded.filter((item) => !item.isSubagent).map((item) => item.conversationId);
+        const parents = loaded
+          .filter((item) => !item.isSubagent && brainExists.has(item.conversationId))
+          .map((item) => item.conversationId);
         const memberLists = await mapConcurrent(parents, STAT_CONCURRENCY, async (parentId) => ({
           parentId,
           members: await this.swarmWorkersOf(parentId),
@@ -720,9 +803,9 @@ export class UsageStatsReader {
     for (const { conversationId, cache, isSubagent } of loaded) {
       // Earliest step timestamp for a subagent/worker, used when an async child finishes after the parent's turn.
       let subagentSpawnAt: number | undefined;
-      if (isSubagent && cache.started.size > 0) {
+      if (isSubagent && cache.steps.started.size > 0) {
         let earliest = Infinity;
-        for (const ts of cache.started.values()) {
+        for (const ts of cache.steps.started.values()) {
           if (ts < earliest) earliest = ts;
         }
         if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
@@ -730,10 +813,9 @@ export class UsageStatsReader {
       // A call whose step is missing takes the time of the call before it.
       let last = cache.fallback;
       for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.started.get(generation.responseId)) || last;
+        const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
         last = at;
-        const accountId = this.accountForConversationCall(conversationId, at, parentById, subagentSpawnAt);
-        records.push({ ...generation, source: generation, at, conversationId, isSubagent, accountId });
+        records.push({ ...generation, source: generation, at, conversationId, isSubagent, subagentSpawnAt });
       }
     }
     for (const file of this.files.keys()) {
@@ -746,22 +828,19 @@ export class UsageStatsReader {
         this.files.delete(file);
       }
     }
-    return records;
+    return { records, parentById };
   }
 
-  private records(): Promise<CallRecord[]> {
-    if (this.cachedRecords && Date.now() - this.cachedRecords.at < COLLECT_CACHE_TTL_MS) {
-      return Promise.resolve(this.cachedRecords.records);
+  private snapshot(): Promise<CollectedSnapshot> {
+    if (this.cachedSnapshot && Date.now() - this.cachedSnapshot.at < COLLECT_CACHE_TTL_MS) {
+      return Promise.resolve(this.cachedSnapshot.snapshot);
     }
     // Concurrent requests share one scan.
     if (!this.running) {
-      const version = this.cacheVersion;
       const task = this.collect()
-        .then((records) => {
-          if (this.cacheVersion === version) {
-            this.cachedRecords = { at: Date.now(), records };
-          }
-          return records;
+        .then((snapshot) => {
+          this.cachedSnapshot = { at: Date.now(), snapshot };
+          return snapshot;
         })
         .finally(() => {
           if (this.running === task) this.running = null;
@@ -771,9 +850,18 @@ export class UsageStatsReader {
     return this.running;
   }
 
+  private resolveAccountLabel(accountId: string, labelOf: (id: string) => string): string {
+    const live = labelOf(accountId);
+    if (live && live !== accountId) {
+      this.accountLabels.set(accountId, live);
+      return live;
+    }
+    return this.accountLabels.get(accountId) ?? live;
+  }
+
   /** Map of pricingKey → display label for models observed in local conversation databases. */
   async seenPricingModels(): Promise<Map<string, string>> {
-    const records = await this.records();
+    const { records } = await this.snapshot();
     const seen = new Map<string, string>();
     for (const record of records) {
       if (!seen.has(record.pricingKey)) {
@@ -781,6 +869,140 @@ export class UsageStatsReader {
       }
     }
     return seen;
+  }
+
+  /** Single-conversation exact per-request cost summary (shared by subagent views to match stats page). */
+  async conversationCost(
+    conversationId: string,
+    customPricing: Readonly<Record<string, ModelRates>> = {},
+  ): Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null> {
+    const dir = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
+    const file = path.join(dir, `${conversationId}.db`);
+    const [stat, wal] = await Promise.all([
+      fs.stat(file).catch(() => null),
+      fs.stat(`${file}-wal`).catch(() => null),
+    ]);
+    if (!stat?.isFile()) return null;
+    const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
+    let cache = this.files.get(file);
+    if (!cache || cache.signature !== signature) {
+      cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
+    }
+    if (!cache) return null;
+    const pricingSig = JSON.stringify(customPricing);
+    let cost = 0;
+    let pricedRequests = 0;
+    let unpricedRequests = 0;
+    let last = cache.fallback;
+    for (const generation of cache.generations) {
+      const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
+      last = at;
+      const c = this.requestCost({ ...generation, source: generation, at, conversationId, isSubagent: false }, pricingSig, customPricing);
+      if (c !== null) {
+        cost += c;
+        pricedRequests += 1;
+      } else {
+        unpricedRequests += 1;
+      }
+    }
+    return { cost: pricedRequests > 0 ? cost : null, pricedRequests, unpricedRequests };
+  }
+
+  /** Per-request usage & pricing audit breakdown for a single conversation or subagent. */
+  async conversationDetail(
+    conversationId: string,
+    labelOf: (accountId: string) => string = (id) => id,
+    customPricing: Readonly<Record<string, ModelRates>> = {},
+  ): Promise<ConversationUsageDetail> {
+    this.loadAttribution();
+    const dir = path.join(REAL_CLI_DIR, SHARED_CLI_DIRS[0]);
+    const file = path.join(dir, `${conversationId}.db`);
+    const [stat, wal, metaMap] = await Promise.all([
+      fs.stat(file).catch(() => null),
+      fs.stat(`${file}-wal`).catch(() => null),
+      readConversationMeta([conversationId]),
+    ]);
+    const meta = metaMap.get(conversationId);
+    // Start from the aggregate snapshot's parentById graph (which includes swarm/members.json edges)
+    // and extend up to 8 hops so per-request audit matches summary attribution identically.
+    const snap = await this.snapshot().catch(() => null);
+    const parentById = new Map<string, string>(snap?.parentById ?? []);
+    const visitedChain = new Set<string>([conversationId.toLowerCase()]);
+    let cursorId: string | null = conversationId;
+    for (let hop = 0; hop < 8 && cursorId; hop += 1) {
+      const cursorKey = cursorId.toLowerCase();
+      let parentId: string | null = parentById.get(cursorKey) ?? null;
+      if (!parentId) {
+        if (hop === 0) {
+          parentId = meta?.parentId ?? null;
+        } else {
+          const nextMeta = await readConversationMeta([cursorId]);
+          parentId = nextMeta.get(cursorId)?.parentId ?? null;
+        }
+        if (!parentId) {
+          const lineage = await this.conversationLineage(cursorId);
+          parentId = lineage.parentId;
+        }
+      }
+      if (!parentId) break;
+      const parentKey = parentId.toLowerCase();
+      if (visitedChain.has(parentKey)) break;
+      parentById.set(cursorKey, parentId);
+      visitedChain.add(parentKey);
+      cursorId = parentId;
+    }
+    const totals = emptyTotals();
+    const requests: ConversationRequestRow[] = [];
+    let unpricedRequests = 0;
+    if (stat?.isFile()) {
+      const signature = `${stat.ino}:${stat.mtimeMs}:${stat.size}:${wal?.ino ?? 0}:${wal?.mtimeMs ?? 0}:${wal?.size ?? 0}`;
+      let cache = this.files.get(file);
+      if (!cache || cache.signature !== signature) {
+        cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
+      }
+      if (cache) {
+        let subagentSpawnAt: number | undefined;
+        if (parentById.has(conversationId.toLowerCase()) && cache.steps.started.size > 0) {
+          let earliest = Infinity;
+          for (const ts of cache.steps.started.values()) if (ts < earliest) earliest = ts;
+          if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
+        }
+        let last = cache.fallback;
+        for (const generation of cache.generations) {
+          const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
+          last = at;
+          const accId = this.accountForConversationCall(conversationId, at, parentById, subagentSpawnAt);
+          const rates = resolveEffectiveRates(generation.pricingKey, at, customPricing);
+          const cost = rates ? estimateRequestCost(generation, rates) : null;
+          const totalInput = generation.input + generation.cached;
+          const longContext = Boolean(rates?.longContextThreshold && totalInput > rates.longContextThreshold);
+          add(totals, { ...generation, source: generation, at, conversationId, isSubagent: false }, cost);
+          if (cost === null) unpricedRequests += 1;
+          requests.push({
+            timestamp: at,
+            model: generation.label,
+            pricingKey: generation.pricingKey,
+            accountId: accId,
+            accountLabel: accId ? this.resolveAccountLabel(accId, labelOf) : null,
+            input: generation.input,
+            cached: generation.cached,
+            output: generation.output,
+            cost,
+            priced: cost !== null,
+            longContext,
+          });
+        }
+      }
+    }
+    return {
+      conversationId,
+      title: meta?.title ?? null,
+      workspaceName: meta?.workspaceName ?? null,
+      timeZone: DAEMON_TIME_ZONE,
+      totals,
+      unpricedRequests,
+      requests,
+    };
   }
 
   private requestCost(record: CallRecord, signature: string, pricing: Readonly<Record<string, ModelRates>>): number | null {
@@ -804,7 +1026,12 @@ export class UsageStatsReader {
     const windows = buildCalendarBins(now, range);
     const firstStart = windows[0]!.start;
     const lastEnd = Math.max(windows[windows.length - 1]!.end, now + 60_000);
-    const bins = windows.map((window) => ({ start: window.start, end: window.end, ...emptyTotals() }));
+    const bins = windows.map((window) => ({
+      start: window.start,
+      end: window.end,
+      dayKey: window.dayKey,
+      ...emptyTotals(),
+    }));
     const totals = emptyTotals();
     const breakdown = { main: emptyTotals(), subagent: emptyTotals() };
     const models = new Map<string, { totals: UsageTotals; pricingKey: string }>();
@@ -820,17 +1047,23 @@ export class UsageStatsReader {
       }
     >();
 
-    const records = await this.records();
+    const { records, parentById } = await this.snapshot();
     const signature = JSON.stringify(customPricing);
     for (const record of records) {
       if (record.at < firstStart || record.at > lastEnd) continue;
 
       // Estimate this request's API cost using its exact token counts, prompt tier, and timestamp.
       const cost = this.requestCost(record, signature, customPricing);
+      const recordAccountId = this.accountForConversationCall(
+        record.conversationId,
+        record.at,
+        parentById,
+        record.subagentSpawnAt,
+      );
 
-      // Track per-account totals across the time range (before account/model filters so selectors stay complete).
-      if (scope === "all" || (scope === "subagent") === record.isSubagent) {
-        const bucketId = record.accountId ?? UNATTRIBUTED_ACCOUNT_ID;
+      // Track per-account totals respecting scope and selected model so account rows match the top tiles.
+      if ((scope === "all" || (scope === "subagent") === record.isSubagent) && (!model || record.label === model)) {
+        const bucketId = recordAccountId ?? UNATTRIBUTED_ACCOUNT_ID;
         let entry = accounts.get(bucketId);
         if (!entry) {
           entry = { totals: emptyTotals(), conversations: new Set() };
@@ -842,7 +1075,7 @@ export class UsageStatsReader {
 
       if (accountId) {
         const matchesAccount =
-          accountId === UNATTRIBUTED_ACCOUNT_ID ? record.accountId === null : record.accountId === accountId;
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
         if (!matchesAccount) continue;
       }
 
@@ -880,7 +1113,7 @@ export class UsageStatsReader {
       }
       add(conv.totals, record, cost);
       if (record.at > conv.lastAt) conv.lastAt = record.at;
-      conv.accountIds.add(record.accountId);
+      conv.accountIds.add(recordAccountId);
       conv.modelCounts.set(record.label, (conv.modelCounts.get(record.label) ?? 0) + 1);
     }
 
@@ -901,8 +1134,13 @@ export class UsageStatsReader {
     }
 
     const fetchLiveAgents = async () => {
+      if (!paseo || topIds.size === 0) {
+        return new Map<string, { agentId: string; title: string | null; running: boolean; activityAt: number }>();
+      }
+      if (this.liveAgentsCache && Date.now() - this.liveAgentsCache.at < LIVE_AGENTS_TTL_MS) {
+        return this.liveAgentsCache.entries;
+      }
       const map = new Map<string, { agentId: string; title: string | null; running: boolean; activityAt: number }>();
-      if (!paseo || topIds.size === 0) return map;
       let cursor: string | undefined;
       const seenCursors = new Set<string>();
       while (true) {
@@ -913,7 +1151,7 @@ export class UsageStatsReader {
         for (const { agent } of res.entries) {
           if (agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
           const convId = conversationIdFrom(agent.persistence);
-          if (!convId || !topIds.has(convId)) continue;
+          if (!convId) continue;
           const running = agent.status === "running" || agent.status === "initializing";
           const activityAt = Math.max(Date.parse(agent.updatedAt ?? "") || 0,
             Date.parse(agent.lastUserMessageAt ?? "") || 0, Date.parse(agent.createdAt ?? "") || 0);
@@ -927,6 +1165,7 @@ export class UsageStatsReader {
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       }
+      this.liveAgentsCache = { at: Date.now(), entries: map };
       return map;
     };
 
@@ -956,7 +1195,7 @@ export class UsageStatsReader {
           workspaceName: meta?.workspaceName ?? null,
           agentId: live?.agentId ?? null,
           accountId: mixedAccounts ? null : singleAccount,
-          accountLabel: mixedAccounts ? null : singleAccount ? labelOf(singleAccount) : null,
+          accountLabel: mixedAccounts ? null : singleAccount ? this.resolveAccountLabel(singleAccount, labelOf) : null,
           mixedAccounts: mixedAccounts || undefined,
           isSubagent: entry.isSubagent,
           primaryModel,
@@ -974,6 +1213,7 @@ export class UsageStatsReader {
     return {
       range,
       binMs,
+      timeZone: DAEMON_TIME_ZONE,
       bins,
       totals,
       breakdown,
@@ -983,7 +1223,7 @@ export class UsageStatsReader {
       accounts: [...accounts.entries()]
         .map(([id, value]) => ({
           accountId: id,
-          label: id === UNATTRIBUTED_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : labelOf(id),
+          label: id === UNATTRIBUTED_ACCOUNT_ID ? UNATTRIBUTED_ACCOUNT_ID : this.resolveAccountLabel(id, labelOf),
           conversations: value.conversations.size,
           ...value.totals,
         }))
@@ -1017,13 +1257,19 @@ export class UsageStatsReader {
     const lastEnd = Math.max(tomorrowStart, now + 60_000);
     const days = new Map<string, UsageTotals>();
 
-    const records = await this.records();
+    const { records, parentById } = await this.snapshot();
     const signature = JSON.stringify(customPricing);
     for (const record of records) {
       if (record.at < firstStart || record.at > lastEnd) continue;
       if (accountId) {
+        const recordAccountId = this.accountForConversationCall(
+          record.conversationId,
+          record.at,
+          parentById,
+          record.subagentSpawnAt,
+        );
         const matchesAccount =
-          accountId === UNATTRIBUTED_ACCOUNT_ID ? record.accountId === null : record.accountId === accountId;
+          accountId === UNATTRIBUTED_ACCOUNT_ID ? recordAccountId === null : recordAccountId === accountId;
         if (!matchesAccount) continue;
       }
       if (scope === "main" && record.isSubagent) continue;
@@ -1050,6 +1296,7 @@ export class UsageStatsReader {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (!this.saveTimer && !this.saving) return;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;

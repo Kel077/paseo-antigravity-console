@@ -24,46 +24,46 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 
 - **Multiple Google accounts, notes, & agent migration**
   - Add any number of Google accounts alongside the system sign-in stored in `agy`'s keychain, using a guided browser OAuth code / redirect-URL flow.
-  - Add short **notes/tags** (e.g. `Main`, `Claude only`, `Backup Ultra`) to any account, reorder account priority, choose a fixed default or **Auto (pick by strategy)** for new agents, rename accounts, sign in again, sign out, or remove accounts.
-  - Switch an active agent's account mid-conversation (**immediately** or **on next session open** without interrupting a running turn) from the composer pill or `/account`, with inline **5H/7D remaining quota** for the active model's pool, cooldown warnings, and **model compatibility indicators**.
+  - Add short **notes/tags** (e.g. `Main`, `Claude only`, `Backup Ultra`) to any account, reorder account priority, choose a fixed default, **Auto (pick by strategy)**, or **Workspace default accounts**, rename accounts, sign in again, sign out (with confirmation), or remove accounts (with pre-removal active-agent & saved-file preview).
+  - Switch an active agent's account mid-conversation (**immediately** or **on next session open** without interrupting a running turn, with one-click cancel for queued switches) from the composer pill or `/account`, with inline **5H/7D remaining quota** for the active model's pool, cooldown warnings, and **model compatibility indicators**.
   - Inspect all active agents running on an account (**Agents on this account…**), jump straight to any agent, or bulk-migrate agents to another signed-in account (`Switch on next session open`, `Closed agents only`, or `Switch immediately`).
   - Inspect and recover files saved inside a profile account's isolated `HOME` (**Saved home files…**) to `~/Antigravity Console/<account>` at any time without removing the account.
 
 - **Smart auto-routing, model-aware fallback, & proactive low-quota switching**
-  - **Auto default mode** automatically selects the best eligible account for each new agent based on your chosen strategy and the model's quota pool (`Gemini` vs `Claude / GPT`).
+  - **Auto default mode** automatically selects the best eligible account for each new agent based on your chosen strategy and the model's quota pool (`Gemini`, `Argon`, or `Claude / GPT`).
   - **Proactive low-quota switching** (configurable `5%`–`20%` threshold) switches to a healthier account automatically when creating a new agent or interactively opening a session whose active pool is at or below the threshold, without interrupting a live turn.
-  - Classifies failed turns into `quota` (`429` / rate limits), `auth` (`401` / `403`), `transient` (`5xx`, timeouts, network, unexpected exit), and general errors.
+  - Classifies failed turns into `quota` (verified rate limits), `auth` (credential/sign-in failures), `transient` (`5xx`, transient `429` capacity bursts, timeouts, network, unexpected exit), and general errors.
   - Retries temporary failures on the current account (`0–3` configurable retries), then switches to the next eligible account and sends `"Continue."` to resume automatically.
-  - Three selection strategies: **Priority order**, **Most remaining quota**, or **Soonest quota reset** (spend quota that resets earliest first).
-  - Exclude individual accounts from automatic switching (**Manual only**), view active per-pool cooldown countdowns on each account card, and clear cooldowns with one click (**Resume now**). Idle disconnects outside an active turn never auto-resume (quota or auth errors only record a cooldown), and non-quota/non-auth errors probe at most one backup account before releasing the first account's tentative cooldown if the backup also fails. Every retry and switch is recorded inline in the agent timeline.
+  - Three selection strategies: **Priority order**, **Most remaining quota**, or **Soonest quota reset** (spend quota that resets earliest first), plus a **Routing decision preview** in Settings and expandable decision details on timeline switch rows.
+  - Exclude individual accounts from automatic switching (**Manual only**), receive gentle toast notifications when an exhausted quota pool recovers, view active per-pool cooldown countdowns on each account card, and clear cooldowns with one click (**Resume now**). Idle disconnects outside an active turn never auto-resume (quota or auth errors only record a cooldown), and non-quota/non-auth errors probe at most one backup account before releasing the first account's tentative cooldown if the backup also fails. Every retry and switch is recorded inline in the agent timeline.
 
 - **Quick sidebar quota popover, configurable background refresh, & Paseo Usage integration**
   - Displays each account's Google AI plan (such as `Google AI Pro` or `Google AI Ultra` via `agy acp`) and remaining `5h`, `weekly`, `daily`, or `monthly` quota meters with reset countdowns.
   - Configure **Background quota refresh** in Settings (`All accounts (every 15 min)`, `Active default only`, or `Manual and on-demand only`) to avoid scheduled background polling on idle backup accounts while still probing on demand during fallback or manual refresh.
-  - Adds a compact **Sidebar Footer** bar showing the active default account's `5H` and `7D` remaining quota; clicking it opens a **quick popover** with every account's quota, reset timers, one-click default switch, auto-routing toggle, refresh, and a link to the full Console.
+  - Adds a compact **Sidebar Footer** bar showing the active default account's `5H` and `7D` remaining quota; clicking it opens a clean, **sidebar-aligned quick popover** with every account's quota, reset timers, one-click default switch, multi-account auto-routing toggle, async refresh, and a link to the full Console.
   - Registers all added profile accounts as a Paseo usage source so they appear alongside the system sign-in in Paseo's built-in **Usage** view.
 
-- **Usage analytics, per-session cost, & top conversations**
+- **Usage analytics, per-session cost audit, & top conversations**
   - A GitHub-style **daily token calendar** covers the last year (fewer weeks on narrow screens), shaded by quartiles of your active days, with active days, busiest day, average per active day, and current streak. Hover or tap a day for its tokens, requests, and cost.
-  - Tracks total tokens (input, cached, and output), estimated USD cost, requests, output speed (`tok/s`), cache hit rate, and time to first token across **24 hours** (hourly), **7 days** (6-hour), or **30 days** (DST-safe calendar days).
+  - Tracks total tokens (input, cached, and output), estimated USD cost, requests, output speed (`tok/s`), cache hit rate, and time to first token across **24 hours** (hourly), **7 days** (6-hour), or **30 days** (daemon-timezone DST-safe calendar days).
   - Filter by **conversation scope** (`All`, `Main`, `Subagents`), **attributed account** (including **Unattributed** and parent-chain attribution for subagents and `/swarm` workers), or **model** (click any account or model row to filter the whole dashboard, calendar included).
   - Click a stat tile to chart that metric; hover a bar to read every metric for that period.
   - Sortable **By account** and **By model** tables sort by any column, show each row's share of the sorted total, and end with a totals row.
-  - **Top conversations** table ranks your highest-cost, highest-token, or busiest conversations in the selected window, displaying titles, workspaces, primary model, attributed account, and one-click jump buttons to active Paseo agents.
+  - **Top conversations** table ranks your highest-cost, highest-token, or busiest conversations in the selected window, displaying titles, workspaces, primary model, attributed account, **per-request cost audit breakdown modal with CSV copy**, and one-click jump buttons to active Paseo agents.
   - Built-in official token pricing for Google AI Studio, Anthropic, and OpenAI models (including scheduled rate changes and `>200K` long-context tiers). Open **API pricing** (or click any model's cost) to customize input/cached/output and `>200K` rates, add custom model keys, or reset to official defaults.
 
 - **Artifacts browser & composer attachment source**
-  - Dedicated **Artifacts** agent panel lists Markdown, code, text, and image files produced under `~/.gemini/antigravity-cli/brain` by both the main conversation and its subagents, with owner filtering, search, inline Markdown/code/image preview (images up to 2 MB, text up to 256 KB), copy path/content, and one-click insertion into the composer.
+  - Dedicated **Artifacts** agent panel lists Markdown, code, text, and image files produced under `~/.gemini/antigravity-cli/brain` by both the main conversation and its subagents, with owner filtering, search, inline Markdown/code/image preview (images up to 2 MB, text up to 256 KB), copy path/content, **Attach to composer**, and optional text insertion.
   - Registers an **Antigravity artifact** composer attachment source so you can search recent artifacts and subagent reports across conversations and attach them directly to any new prompt.
 
 - **Subagents & `/swarm` workers timeline cards, composer popover, workspace badges, & inspector panel**
-  - Replaces raw `invoke_subagent` and `/swarm` (`action: "add"`) tool calls in the timeline with live status cards showing role, type, task preview, current tool or thinking status, step count, elapsed time, output tokens, and estimated cost; condenses `manage_subagents` (`list`, `kill`, `kill_all`) and `swarm` (`status`, `kill`, `model`, `title`) into one-line summaries.
+  - Replaces raw `invoke_subagent` and `/swarm` (`action: "add"`) tool calls in the timeline with live status cards showing role, type, task preview, current tool or thinking status, step count, elapsed time, output tokens, and server-calculated cost; condenses `manage_subagents` (`list`, `kill`, `kill_all`) and `swarm` (`status`, `kill`, `model`, `title`) into one-line summaries.
   - Clicking the **Subagents** composer pill opens a live **expandable popover** listing every subagent and `/swarm` worker with status, current activity, and step/duration/cost summary, jumping straight to any worker's detail or opening the full panel.
   - Displays a live running-subagent count badge on workspace rows in the sidebar while subagents or `/swarm` workers are active.
-  - Dedicated **Subagents** agent panel (split master-detail on desktop, stacked navigation on mobile) with nested hierarchy indentation, search, state filters (`All`, `Running`, `Failed`), token split bar (`Cache`, `New input`, `Output`), expandable task and Markdown report, **Insert into composer** to drop a subagent's report into the parent prompt, **Artifacts** browser with inline Markdown/text preview (up to 256 KiB), filterable step-by-step activity log (`All`, `Tools`, `Errors`, search, `Follow` auto-scroll), and one-click full Markdown transcript copy.
+  - Dedicated **Subagents** agent panel (split master-detail on desktop, stacked navigation on mobile) with nested hierarchy indentation, search, state filters (`All`, `Running`, `Failed`), token split bar (`Cache`, `New input`, `Output`), expandable task and Markdown report, **Insert into composer** to drop a subagent's report into the parent prompt, **Artifacts** browser with inline Markdown/text/image preview, filterable step-by-step activity log (`All`, `Tools`, `Errors`, search, `Follow` auto-scroll), and full Markdown transcript export.
 
 - **Interactive `ask_question` cards & native Antigravity tool renderers**
-  - Renders Antigravity's `ask_question` tool calls as interactive choice cards supporting single-select radios, multi-select checkboxes, multi-question tabs, `Recommended` badges, custom `Other` free-text input, **Skip**, and **Edit in composer**.
+  - Renders Antigravity's `ask_question` tool calls as interactive choice cards supporting single-select radios, multi-select checkboxes, multi-question tabs, `Recommended` badges, custom `Other` free-text input, **Skip**, and **Edit in composer**, with workspace badges and a Command Center shortcut (`Jump to pending Antigravity question`) when questions await input.
   - Hides the duplicate plain-text `- [1] ...` list printed by `agy acp`, delivers replies via `steer` so deferred turns resume immediately without interrupting running tools or subagents, and collapses answered or historical cards into compact read-only summaries.
   - Renders each `update_steps` call as a compact expandable progress row (collapsed by default to avoid timeline spam, click to inspect the snapshot) and adds a live **Tasks** composer pill (`done/total`) with the latest confirmed checklist popover.
   - Condenses `schedule`, `run_workflow`, and `send_message` tool calls into compact expandable summary rows.
@@ -81,7 +81,7 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 | --- | --- | --- |
 | **Screen & Settings** | **Command Center** → `Antigravity Console`, **Settings → Antigravity Console**, or **Console** inside the **Sidebar Footer** popover | Full console: Usage, Top conversations & API pricing, Accounts grid, Fallback & Orchestrator settings |
 | **Sidebar Footer** | Click the `5H / 7D` quota row | Quick multi-account quota popover, one-click default switch, and auto-routing toggle |
-| **Command Center** | `Refresh Antigravity quotas`, `Open Antigravity artifacts` (`⌘K` / `Ctrl+K`) | Re-check sign-in/quota across accounts, or open the current agent's Artifacts panel |
+| **Command Center** | `Refresh Antigravity quotas`, `Open Antigravity artifacts`, `Jump to pending Antigravity question` (`⌘K` / `Ctrl+K`) | Re-check sign-in/quota across accounts, open the current agent's Artifacts panel, or jump to an agent waiting on `ask_question` |
 | **Draft Composer** | **Account** selector | Pick `Auto` or a specific Google account (with live 5H/7D quota & notes) for a new agent |
 | **Composer Attachments** | **Antigravity artifact** attachment source | Search and attach recent brain artifacts or subagent reports to any prompt |
 | **Agent Composer Pills** | **Account**, **Context**, **Tasks**, **Subagents**, **Orchestrator** | Switch account (with pool quota & model compatibility), inspect context & session cost, view live task checklist, open Subagents, or tune Orchestrator models |
@@ -127,12 +127,13 @@ See [OVERVIEW.md](OVERVIEW.md) ([简体中文](OVERVIEW.zh-CN.md)) for the full 
 ```bash
 npm install
 npm run typecheck
+npm test
 paseo plugin install "$PWD" --id antigravity-accounts   # install from local checkout
 paseo plugin reload antigravity-accounts                # reload after edits
 paseo plugin logs antigravity-accounts                  # inspect daemon-side logs
 ```
 
-The plugin uses only runtime modules supplied by Paseo (`react`, `react-native`, `@tanstack/react-query`, `zod`, `@getpaseo/plugin`), so it has zero runtime `dependencies` and no build step.
+The plugin uses only runtime modules supplied by Paseo (`react`, `react-native`, `@tanstack/react-query`, `zod`, `@getpaseo/plugin`), so it has zero runtime `dependencies` and no build step. Running `npm test` requires Node.js `>=22.15` (for native `module.registerHooks`).
 
 ## License
 

@@ -280,18 +280,33 @@ const DATE_PRESET_OPTIONS: Record<DatePreset, Intl.DateTimeFormatOptions> = {
 /** Formatters are costly to build and charts format hundreds of dates, so each one is made once. */
 const dateFormatters = new Map<string, Intl.DateTimeFormat | null>();
 
-function dateText(date: Date, locale: string, preset: DatePreset, fallback: () => string): string {
+function dateText(
+  date: Date,
+  locale: string,
+  preset: DatePreset,
+  fallback: () => string,
+  timeZone?: string,
+): string {
   if (!Number.isFinite(date.getTime())) return "";
   const loc = safeLocale(locale);
-  const key = `${loc}|${preset}`;
+  const tz = timeZone?.trim() || "";
+  const key = `${loc}|${preset}|${tz}`;
   let formatter = dateFormatters.get(key);
   if (formatter === undefined) {
     formatter = null;
     if (typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function") {
       try {
-        formatter = new Intl.DateTimeFormat(loc, DATE_PRESET_OPTIONS[preset]);
+        const opts = tz ? { ...DATE_PRESET_OPTIONS[preset], timeZone: tz } : DATE_PRESET_OPTIONS[preset];
+        formatter = new Intl.DateTimeFormat(loc, opts);
       } catch {
-        // Fall back to the built-in names.
+        // Fall back to local timezone or built-in names if this runtime lacks IANA tz data.
+        if (tz) {
+          try {
+            formatter = new Intl.DateTimeFormat(loc, DATE_PRESET_OPTIONS[preset]);
+          } catch {
+            // Fall through.
+          }
+        }
       }
     }
     dateFormatters.set(key, formatter);
@@ -307,12 +322,52 @@ function dateText(date: Date, locale: string, preset: DatePreset, fallback: () =
 }
 
 /** 24-hour clock string ("14:05" or "14:05:09"), safe across mobile ICU implementations. */
-export function clockTime(timestamp: string | number | Date, locale: string, withSeconds = false): string {
+export function clockTime(
+  timestamp: string | number | Date,
+  locale: string,
+  withSeconds = false,
+  timeZone?: string,
+): string {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
-  return dateText(date, locale, withSeconds ? "clockHMS" : "clockHM", () => {
-    const base = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
-    return withSeconds ? `${base}:${pad2(date.getSeconds())}` : base;
-  });
+  return dateText(
+    date,
+    locale,
+    withSeconds ? "clockHMS" : "clockHM",
+    () => {
+      const base = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+      return withSeconds ? `${base}:${pad2(date.getSeconds())}` : base;
+    },
+    timeZone,
+  );
+}
+
+/** Hour of day (0-23) for `timestamp` in `timeZone`, falling back to local time if unsupported. */
+export function hourInTimeZone(timestamp: number, timeZone?: string): number {
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return 0;
+  const tz = timeZone?.trim();
+  if (tz && typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function") {
+    const key = `hour|${tz}`;
+    let formatter = dateFormatters.get(key);
+    if (formatter === undefined) {
+      formatter = null;
+      try {
+        formatter = new Intl.DateTimeFormat("en-US", { hour: "2-digit", hourCycle: "h23", timeZone: tz });
+      } catch {
+        // Fall back to local hours.
+      }
+      dateFormatters.set(key, formatter);
+    }
+    if (formatter) {
+      try {
+        const parsed = Number.parseInt(formatter.format(date), 10);
+        if (Number.isFinite(parsed)) return parsed % 24;
+      } catch {
+        // Fall through.
+      }
+    }
+  }
+  return date.getHours();
 }
 
 /** Short month name ("Nov", "11月"). */
@@ -330,9 +385,33 @@ export function weekdayShort(date: Date, locale: string): string {
 }
 
 /** Month and day in words ("Nov 23", "11月23日"). */
-export function dayLabel(date: Date, locale: string): string {
-  return dateText(date, locale, "dayLabel", () =>
-    isChineseLocale(locale) ? `${date.getMonth() + 1}月${date.getDate()}日` : `${EN_MONTHS[date.getMonth()]} ${date.getDate()}`,
+export function dayLabel(date: Date, locale: string, timeZone?: string): string {
+  return dateText(
+    date,
+    locale,
+    "dayLabel",
+    () =>
+      isChineseLocale(locale)
+        ? `${date.getMonth() + 1}月${date.getDate()}日`
+        : `${EN_MONTHS[date.getMonth()]} ${date.getDate()}`,
+    timeZone,
+  );
+}
+
+/** Formats a daemon-generated YYYY-MM-DD calendar day without local timezone drift. */
+export function dayKeyLabel(dayKey: string, locale: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+  if (!match) return dayKey;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const utcNoon = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  return dateText(
+    utcNoon,
+    locale,
+    "dayLabel",
+    () => (isChineseLocale(locale) ? `${month}月${day}日` : `${EN_MONTHS[month - 1] ?? month} ${day}`),
+    "UTC",
   );
 }
 

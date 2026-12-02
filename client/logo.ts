@@ -8,6 +8,9 @@ const TOP_BLADE =
 const BOTTOM_BLADE =
   "M 52.95 57.54 Q 56.00 54.00 60.68 54.00 L 91.05 54.00 Q 111.00 54.00 97.98 69.12 L 83.05 86.46 Q 80.00 90.00 75.32 90.00 L 44.95 90.00 Q 25.00 90.00 38.02 74.88 Z";
 
+const ANTIGRAVITY_ARCH =
+  "M89.6992 93.695C94.3659 97.195 101.366 94.8617 94.9492 88.445C75.6992 69.7783 79.7825 18.445 55.8659 18.445C31.9492 18.445 36.0325 69.7783 16.7825 88.445C9.78251 95.445 17.3658 97.195 22.0325 93.695C40.1159 81.445 38.9492 59.8617 55.8659 59.8617C72.7825 59.8617 71.6159 81.445 89.6992 93.695Z";
+
 const logoSvgCache = new Map<string, string>();
 
 /**
@@ -15,7 +18,8 @@ const logoSvgCache = new Map<string, string>();
  * sidebar icon never shadows visible gradient references on Web/Electron.
  */
 export function antigravityLogoSvg(scope = "main"): string {
-  const cached = logoSvgCache.get(scope);
+  const key = `console:${scope}`;
+  const cached = logoSvgCache.get(key);
   if (cached !== undefined) return cached;
   const s = scope ? `-${scope}` : "";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
@@ -51,11 +55,46 @@ export function antigravityLogoSvg(scope = "main"): string {
 <circle cx="90.5" cy="46" r="3" fill="url(#ac-dot${s})"/>
 <path d="${BOTTOM_BLADE}" fill="url(#ac-glass${s})" stroke="url(#ac-glass-rim${s})" stroke-width="1.25"/>
 </svg>`;
-  logoSvgCache.set(scope, svg);
+  logoSvgCache.set(key, svg);
   return svg;
 }
 
-export const antigravityLogo = antigravityLogoSvg("main");
+/**
+ * Official Antigravity arch logo (blue body with green-yellow-orange-red crown).
+ * Uses distinct `<defs>` IDs per surface so hidden SVGs never shadow visible gradients/masks.
+ */
+export function antigravityBrandLogoSvg(scope = "main"): string {
+  const key = `brand:${scope}`;
+  const cached = logoSvgCache.get(key);
+  if (cached !== undefined) return cached;
+  const s = scope ? `-${scope}` : "";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="8.8 10.5 94 94">
+<defs>
+<linearGradient id="agy-body${s}" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0" stop-color="#3A78EF"/>
+<stop offset="1" stop-color="#5E9DF9"/>
+</linearGradient>
+<linearGradient id="agy-crown${s}" x1="0.1" y1="0" x2="0.9" y2="0">
+<stop offset="0" stop-color="#34A853"/>
+<stop offset="0.38" stop-color="#8BC34A"/>
+<stop offset="0.52" stop-color="#FBBC04"/>
+<stop offset="0.72" stop-color="#F57C1F"/>
+<stop offset="1" stop-color="#EA4335"/>
+</linearGradient>
+<linearGradient id="agy-fade${s}" x1="0" y1="0" x2="0" y2="1">
+<stop offset="0.18" stop-color="#ffffff" stop-opacity="1"/>
+<stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+</linearGradient>
+<mask id="agy-mask${s}" maskUnits="userSpaceOnUse" x="0" y="0" width="120" height="120">
+<rect x="0" y="0" width="120" height="120" fill="url(#agy-fade${s})"/>
+</mask>
+</defs>
+<path d="${ANTIGRAVITY_ARCH}" fill="url(#agy-body${s})"/>
+<path d="${ANTIGRAVITY_ARCH}" fill="url(#agy-crown${s})" mask="url(#agy-mask${s})"/>
+</svg>`;
+  logoSvgCache.set(key, svg);
+  return svg;
+}
 
-/** Single-color mark that follows the surface's icon color. */
-export const antigravityMark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none"><path d="${TOP_BLADE}" fill="currentColor"/><path d="${BOTTOM_BLADE}" fill="currentColor" fill-opacity="0.32" stroke="currentColor" stroke-width="4"/></svg>`;
+/** Official monochrome Antigravity arch mark matching Paseo's built-in provider icon. */
+export const antigravityBrandMark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path transform="translate(12 12) scale(0.24) translate(-55.738 -56.945)" d="${ANTIGRAVITY_ARCH}"/></svg>`;

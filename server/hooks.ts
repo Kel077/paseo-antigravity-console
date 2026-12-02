@@ -1,6 +1,7 @@
 import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -11,6 +12,7 @@ import {
   CREATED_MODEL_METADATA_KEY,
   CREATED_AUTO_METADATA_KEY,
   CREATED_REDIRECT_METADATA_KEY,
+  CREATED_DEFAULT_SOURCE_METADATA_KEY,
   createdRedirectFromMetadata,
   RUNTIME_ACCOUNT_METADATA_KEY,
   accountIdSchema,
@@ -23,6 +25,7 @@ import {
   accountIdFromMetadata,
   isAntigravityProvider,
   isUnsupportedBackgroundFilterError,
+  type AccountRemovalPreview,
   type FallbackEvent,
   type PendingSwitchRecord,
 } from "../shared/contracts";
@@ -143,6 +146,8 @@ export class PendingSwitches {
   private sequence = 0;
   private loaded = false;
   disposed = false;
+  private saveDirty = false;
+  private saveQueue: Promise<void> = Promise.resolve();
 
   constructor(private readonly canPersist = () => false, private readonly file = path.join(dataDir(), "open-intents.json")) {}
   noteOpen?: OpenFallback["noteOpen"];
@@ -226,21 +231,51 @@ export class PendingSwitches {
     }
   }
 
-  private save() {
-    if (this.disposed || !this.canPersist()) return;
-    const tmp = this.file + "." + randomUUID();
+  private serializeJournal(): string {
+    // Bound revokedRequests so long-running hosts never grow open-intents.json without limit.
+    while (this.revokedRequests.size > 500) {
+      const oldest = this.revokedRequests.values().next().value;
+      if (oldest) this.revokedRequests.delete(oldest);
+      else break;
+    }
+    while (this.revokedRuntime.size > 500) {
+      const oldest = this.revokedRuntime.keys().next().value;
+      if (oldest) this.revokedRuntime.delete(oldest);
+      else break;
+    }
+    return JSON.stringify({
+      version: 1,
+      intents: [...this.openIntents.values()].filter((i) => i.persistent),
+      lastConfirmed: Object.fromEntries([...this.lastConfirmed].filter(([, record]) => !record.persistedToHost)),
+      revokedRuntimes: Object.fromEntries(this.revokedRuntime),
+      revokedRequests: [...this.revokedRequests],
+    });
+  }
+
+  private async writeJournalAtomic(): Promise<void> {
+    const payload = this.serializeJournal();
+    const tmp = `${this.file}.${randomUUID()}`;
     try {
-      mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      writeFileSync(tmp, JSON.stringify({
-        version: 1, intents: [...this.openIntents.values()].filter(i => i.persistent),
-        lastConfirmed: Object.fromEntries([...this.lastConfirmed].filter(([, record]) => !record.persistedToHost)),
-        revokedRuntimes: Object.fromEntries(this.revokedRuntime), revokedRequests: [...this.revokedRequests],
-      }), { mode: 0o600 });
-      renameSync(tmp, this.file);
+      await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      await fs.writeFile(tmp, payload, { mode: 0o600 });
+      await fs.rename(tmp, this.file);
     } catch (error) {
       this.report(`Could not save open-intents.json (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
-      try { rmSync(tmp, { force: true }); } catch { /* Recovery is best effort. */ }
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
     }
+  }
+
+  private save() {
+    if (this.disposed || !this.canPersist()) return;
+    if (this.saveDirty) return;
+    this.saveDirty = true;
+    const run = this.saveQueue.then(async () => {
+      // Always clear saveDirty even if persistence is currently disabled so later saves are never permanently wedged.
+      this.saveDirty = false;
+      if (this.disposed || !this.canPersist()) return;
+      await this.writeJournalAtomic();
+    });
+    this.saveQueue = run.catch(() => undefined);
   }
 
   beginOpen(agentId: string, metadata: Metadata) {
@@ -255,6 +290,15 @@ export class PendingSwitches {
   inflightIntent(agentId: string) {
     const intent = this.openIntents.get(agentId);
     return intent?.confirmed ? undefined : intent;
+  }
+
+  /** Agent IDs with an unconfirmed in-flight session open intent targeting `accountId` (before host registration). */
+  activeAgentIdsForAccount(accountId: string): string[] {
+    const ids = new Set<string>();
+    for (const intent of this.openIntents.values()) {
+      if (!intent.confirmed && intent.accountId === accountId) ids.add(intent.agentId);
+    }
+    return [...ids];
   }
 
   openedAccount(agentId: string) {
@@ -754,23 +798,34 @@ export class PendingSwitches {
     }, delay));
   }
 
-  async accountForTurn(paseo: PaseoApi, agentId: string, metadata: Metadata, turnId: string | null,
-    before: boolean, ready: Promise<unknown>, read = () => paseo.agents.ref(agentId).refresh()) {
-    const atTurn = this.openIntents.get(agentId);
+  async accountForTurn(
+    paseo: PaseoApi,
+    agentId: string,
+    metadata: Metadata,
+    turnId: string | null,
+    before: boolean,
+    ready: Promise<unknown>,
+    read = () => paseo.agents.ref(agentId).refresh(),
+    frozen?: { atTurn: OpenIntent | undefined; previousAccount: string },
+  ) {
+    const atTurn = frozen ? frozen.atTurn : this.openIntents.get(agentId);
     const skippedAtTurn = atTurn?.skipCycles;
     const closedBeforeTurn = atTurn?.sawClosedPhase || atTurn?.sawInitializingPhase;
     await ready;
-    const previous = this.effectiveAccountId(agentId, metadata, paseo);
+    const previous = frozen ? frozen.previousAccount : this.effectiveAccountId(agentId, metadata, paseo);
+    if (frozen && !atTurn) return previous;
     const intent = this.openIntents.get(agentId);
     if (!intent) return previous;
-    if (intent !== atTurn) return intent.previousAccount ?? previous;
+    if (intent !== atTurn) return frozen ? previous : (intent.previousAccount ?? previous);
     if (!intent.confirmed && (skippedAtTurn || intent.skipCycles)) return previous;
     const newTurn = before && (!turnId || turnId !== intent.preTurnId);
     if (intent.recovered && !intent.probesExhausted && !this.probes.has(agentId)) this.probe(paseo, intent, 0);
     let changedSession = false;
     if (!intent.confirmed && intent.preAlive && !closedBeforeTurn) {
       const snapshot = await read().catch(() => null);
-      if (this.openIntents.get(agentId) !== intent) return this.openedAccount(agentId) ?? previous;
+      if (this.openIntents.get(agentId) !== intent) {
+        return frozen ? previous : (this.openedAccount(agentId) ?? previous);
+      }
       const agent = snapshot?.agent;
       if (!intent.confirmed && agent && !this.stalePhase(intent, agent.updatedAt)) {
         if (agent.status === "closed") this.sawClose(agentId);
@@ -865,7 +920,8 @@ export class PendingSwitches {
       const consume = !!storedId && (storedId === intent.consumedRequestId || intent.supersededRequestIds?.includes(storedId));
       const clearCreated = !!createdRedirectFromMetadata(metadata);
       const clearAuto = metadata?.[CREATED_AUTO_METADATA_KEY] === true;
-      if (intent.persistent && (intent.accountId !== intent.forAccount || runtime || consume || clearCreated || clearAuto)) {
+      const clearDefaultSource = metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
+      if (intent.persistent && (intent.accountId !== intent.forAccount || runtime || consume || clearCreated || clearAuto || clearDefaultSource)) {
         await handle.setMetadata({
           [RUNTIME_ACCOUNT_METADATA_KEY]: intent.accountId === intent.forAccount ? null : {
             accountId: intent.accountId, forAccount: intent.forAccount,
@@ -874,6 +930,7 @@ export class PendingSwitches {
           ...(consume ? { [PENDING_ACCOUNT_METADATA_KEY]: null } : {}),
           ...(clearCreated ? { [CREATED_REDIRECT_METADATA_KEY]: null } : {}),
           ...(clearAuto ? { [CREATED_AUTO_METADATA_KEY]: null } : {}),
+          ...(clearDefaultSource ? { [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null } : {}),
         });
       }
       if (!active()) return;
@@ -941,17 +998,28 @@ export class PendingSwitches {
     this.failedRedirects = this.failedRedirects.filter(failure => failure.agentId !== agentId);
     this.load();
     const hadConfirmed = this.lastConfirmed.delete(agentId);
+    const hadRevokedRuntime = this.revokedRuntime.delete(agentId);
+    const prefix = `${agentId}:`;
+    let hadRevokedReq = false;
+    for (const key of [...this.revokedRequests]) {
+      if (key.startsWith(prefix)) {
+        this.revokedRequests.delete(key);
+        hadRevokedReq = true;
+      }
+    }
     const intent = this.openIntents.get(agentId);
     if (intent) this.pendingFailures.delete(intent);
     this.dropOpen(agentId);
-    if (hadConfirmed) this.save();
+    if (hadConfirmed || hadRevokedRuntime || hadRevokedReq) this.save();
     this.generations.delete(agentId);
     this.latestPending.delete(agentId);
     this.publishing.delete(agentId);
     this.recoveryAccount.delete(agentId);
   }
 
-  dispose() {
+  async dispose(): Promise<void> {
+    const needsFinalFlush = this.saveDirty;
+    this.saveDirty = false;
     this.disposed = true;
     this.unseenRefreshes.clear();
     this.orphanedCreateAccounts.clear();
@@ -960,6 +1028,12 @@ export class PendingSwitches {
     this.failedRedirects = [];
     for (const timer of this.probes.values()) clearTimeout(timer);
     this.probes.clear();
+    // Wait for any in-flight async rename to settle before writing the final snapshot, guaranteeing
+    // monotonic ordering so an older async write can never overwrite newer state on reload/shutdown.
+    await this.saveQueue;
+    if (needsFinalFlush && this.canPersist()) {
+      await this.writeJournalAtomic();
+    }
   }
 }
 
@@ -986,8 +1060,11 @@ class InvalidSwitchTarget extends Error {}
 function switchTarget(service: AccountService, id: string) {
   try {
     service.assertAccountOpenable(id);
+    if (service.isRemoving(id)) throw new Error("That Antigravity account is being removed.");
     const account = service.requireAccount(id);
-    if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
+    if (account?.unsafeDetail || service.isUnsafe(id)) {
+      throw new Error(account?.unsafeDetail ?? "That Antigravity account is disabled.");
+    }
     return account;
   } catch (error) {
     if (isRetryableOpenError(error)) throw error;
@@ -1154,21 +1231,26 @@ export interface MigrateOutcome {
   targetLabel: string;
 }
 
-/** Moves all matching Antigravity agents from one account onto another. */
-export async function migrateAccountAgents(
+/** Clears any queued pending account switch on an Antigravity agent. */
+export async function cancelPendingSwitch(
   paseo: PaseoApi,
-  service: AccountService,
   pending: PendingSwitches,
-  input: MigrateInput,
-  onBeforeSwitch?: (agentId: string) => void,
-): Promise<MigrateOutcome> {
-  if (input.fromAccountId === input.toAccountId) {
-    throw new Error("Choose a different target account.");
+  agentId: string,
+): Promise<{ cancelled: boolean }> {
+  const handle = paseo.agents.ref(agentId);
+  const snapshot = await handle.refresh().catch(() => null);
+  if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) {
+    return { cancelled: false };
   }
-  await service.init();
-  service.requireAccount(input.fromAccountId);
-  await validateSwitchTarget(service, input.toAccountId);
-  const targetLabel = service.labelOf(input.toAccountId);
+  const queued = pending.queued(agentId, snapshot.agent.metadata);
+  if (!queued) return { cancelled: false };
+  pending.revokeRequest(agentId, queued.requestId);
+  await pending.clearRequest(paseo, agentId, queued.requestId);
+  return { cancelled: true };
+}
+
+/** Lists all agents across pages (falling back cleanly on hosts without includeBackground). */
+export async function listAllAgents(paseo: PaseoApi) {
   const entries: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] = [];
   let cursor: string | undefined;
   const seenCursors = new Set<string>();
@@ -1189,6 +1271,111 @@ export async function migrateAccountAgents(
     if (seenCursors.has(cursor)) break;
     seenCursors.add(cursor);
   }
+  return entries;
+}
+
+/** Inspects unarchived Antigravity agents bound to or queued for `accountId` and files to preserve before removal. */
+export async function previewAccountRemoval(
+  paseo: PaseoApi,
+  service: AccountService,
+  pending: PendingSwitches,
+  accountId: string,
+): Promise<AccountRemovalPreview> {
+  await service.init();
+  // Capture in-flight open intents BEFORE host pagination so an agent that finishes registering
+  // mid-pagination cannot slip between pages and disappear from the unconfirmed set.
+  const inflightBefore = pending.activeAgentIdsForAccount(accountId);
+  const [entries, savedFiles] = await Promise.all([
+    listAllAgents(paseo),
+    service.savedFiles(accountId, { forRemoval: true }),
+  ]);
+  const activeAgents: AccountRemovalPreview["activeAgents"] = [];
+  const pendingInboundAgents: AccountRemovalPreview["pendingInboundAgents"] = [];
+  const seenAgentIds = new Set<string>();
+  const archivedAgentIds = new Set<string>();
+  for (const { agent } of entries) {
+    if (agent.archivedAt) {
+      archivedAgentIds.add(agent.id);
+      continue;
+    }
+    if (!isAntigravityProvider(agent.provider)) continue;
+    const effective = pending.effectiveAccountId(agent.id, agent.metadata, paseo);
+    if (effective === accountId) {
+      seenAgentIds.add(agent.id);
+      activeAgents.push({
+        id: agent.id,
+        title: agent.title ?? null,
+        running: turnInProgress(agent),
+      });
+    } else if (pendingAccountIdFromMetadata(agent.metadata) === accountId) {
+      pendingInboundAgents.push({
+        id: agent.id,
+        title: agent.title ?? null,
+      });
+    }
+  }
+  // Merge both pre-pagination and post-pagination in-flight open intents.
+  for (const agentId of new Set([...inflightBefore, ...pending.activeAgentIdsForAccount(accountId)])) {
+    if (seenAgentIds.has(agentId) || archivedAgentIds.has(agentId)) continue;
+    seenAgentIds.add(agentId);
+    activeAgents.push({ id: agentId, title: null, running: true });
+  }
+  return { activeAgents, pendingInboundAgents, savedFiles };
+}
+
+/** Counts unarchived Antigravity agents currently using or launching on `accountId`. Fail-closed when agent enumeration fails. */
+export async function countActiveAgentsOnAccount(
+  paseo: PaseoApi,
+  pending: PendingSwitches,
+  accountId: string,
+): Promise<number> {
+  // Capture unconfirmed intents synchronously BEFORE the first await (while `removing` is already set)
+  // so an agent that confirms mid-pagination is never dropped from the union.
+  const inflightBefore = pending.activeAgentIdsForAccount(accountId);
+  let entries: Awaited<ReturnType<typeof listAllAgents>>;
+  try {
+    entries = await listAllAgents(paseo);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Could not verify whether active agents are using this account (${detail}). Retry or confirm force removal.`,
+    );
+  }
+  const activeIds = new Set<string>();
+  const archivedIds = new Set<string>();
+  for (const { agent } of entries) {
+    if (agent.archivedAt) {
+      archivedIds.add(agent.id);
+      continue;
+    }
+    if (!isAntigravityProvider(agent.provider)) continue;
+    if (pending.effectiveAccountId(agent.id, agent.metadata, paseo) === accountId) {
+      activeIds.add(agent.id);
+    }
+  }
+  // Merge both pre-pagination and post-pagination unconfirmed open intents.
+  for (const agentId of new Set([...inflightBefore, ...pending.activeAgentIdsForAccount(accountId)])) {
+    if (!archivedIds.has(agentId)) activeIds.add(agentId);
+  }
+  return activeIds.size;
+}
+
+/** Moves all matching Antigravity agents from one account onto another. */
+export async function migrateAccountAgents(
+  paseo: PaseoApi,
+  service: AccountService,
+  pending: PendingSwitches,
+  input: MigrateInput,
+  onBeforeSwitch?: (agentId: string) => void,
+): Promise<MigrateOutcome> {
+  if (input.fromAccountId === input.toAccountId) {
+    throw new Error("Choose a different target account.");
+  }
+  await service.init();
+  service.requireAccount(input.fromAccountId);
+  await validateSwitchTarget(service, input.toAccountId);
+  const targetLabel = service.labelOf(input.toAccountId);
+  const entries = await listAllAgents(paseo);
   let switched = 0;
   let scheduled = 0;
   let skipped = 0;
@@ -1233,6 +1420,7 @@ export interface OpenFallback {
   pickHealthyNext(current: string, tried: ReadonlySet<string>, model?: string | null): Promise<string | null>;
   pickHealthyBest(model?: string | null, excluded?: ReadonlySet<string>): Promise<string | null>;
   noteOpen(paseo: PaseoApi, agentId: string, from: string, to: string, reason: FallbackEvent["reason"]): Promise<void>;
+  enqueueAgentWork?(agentId: string, task: () => Promise<void>, onError?: (error: unknown) => void): void;
 }
 
 export interface HookObservers {
@@ -1246,15 +1434,15 @@ export function registerHooks(
   pending: PendingSwitches,
   fallback?: OpenFallback,
   observers?: HookObservers,
-): Array<() => void> {
-  const removers: Array<() => void> = [];
+): Array<() => void | Promise<void>> {
+  const removers: Array<() => void | Promise<void>> = [];
   pending.load();
   pending.noteOpen = fallback?.noteOpen.bind(fallback);
   pending.onConversationAccount = observers?.onConversationAccount;
   let disposed = false;
-  removers.push(() => {
+  removers.push(async () => {
     disposed = true;
-    pending.dispose();
+    await pending.dispose();
   });
 
   // New Antigravity agents get the default account (or smart Auto pick / best fallback).
@@ -1263,18 +1451,45 @@ export function registerHooks(
       if (!isAntigravityProvider(request.config.provider)) return undefined;
       await service.init();
       const model = request.config.model?.trim() || null;
-      const metadata = { ...request.metadata, ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}) };
-      const original = model ? { ...request, metadata } : undefined;
+      const baseMetadata = { ...request.metadata, ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}) };
       const selected = request.metadata?.[ACCOUNT_METADATA_KEY];
       const explicit = typeof selected === "string" ? selected : null;
-      if (explicit && explicit !== AUTO_ACCOUNT_ID) return original;
+      if (explicit && explicit !== AUTO_ACCOUNT_ID) {
+        const hasStaleMarker = request.metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
+        if (hasStaleMarker) {
+          return { ...request, metadata: { ...baseMetadata, [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null } };
+        }
+        return model ? { ...request, metadata: baseMetadata } : undefined;
+      }
       const state = await service.state();
-      if (explicit === AUTO_ACCOUNT_ID || state.defaultAccountId === AUTO_ACCOUNT_ID) {
+      const workspaceId =
+        "workspaceId" in request && typeof (request as { workspaceId?: unknown }).workspaceId === "string"
+          ? (request as { workspaceId: string }).workspaceId
+          : "workspaceId" in request.config && typeof (request.config as { workspaceId?: unknown }).workspaceId === "string"
+            ? (request.config as { workspaceId: string }).workspaceId
+            : null;
+      // Paseo 0.17.1-0.17.4 omits workspaceId from agent.create.before; mark default-sourced creations so
+      // the immediate initial agent.open.before (which carries request.workspaceId) can apply workspace defaults.
+      const deferWorkspaceDefault = !explicit && !workspaceId && service.hasWorkspaceDefaults();
+      const hasStaleDefaultSource = !deferWorkspaceDefault && request.metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
+      const metadata = deferWorkspaceDefault
+        ? { ...baseMetadata, [CREATED_DEFAULT_SOURCE_METADATA_KEY]: "global" }
+        : hasStaleDefaultSource
+          ? { ...baseMetadata, [CREATED_DEFAULT_SOURCE_METADATA_KEY]: null }
+          : baseMetadata;
+      const original = model || deferWorkspaceDefault || hasStaleDefaultSource ? { ...request, metadata } : undefined;
+      const workspaceDefault = service.workspaceDefaultFor(workspaceId);
+      const effectiveDefault = workspaceDefault ?? state.defaultAccountId;
+      if (explicit === AUTO_ACCOUNT_ID || effectiveDefault === AUTO_ACCOUNT_ID) {
         const picked = await fallback?.pickHealthyBest(model, pending.confirmedFailedRedirects(CREATE_REDIRECT_SCOPE, model));
         if (picked) return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: picked, [CREATED_AUTO_METADATA_KEY]: true } };
+        if (deferWorkspaceDefault) {
+          // Preserve AUTO_ACCOUNT_ID so open.before still enforces Auto failure if this workspace has no override.
+          return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: AUTO_ACCOUNT_ID } };
+        }
         throw new Error("Auto account routing found no eligible account for this model. Select a signed-in account.");
       }
-      const chosen = state.defaultAccountId;
+      const chosen = effectiveDefault;
       if (service.fallbackSettings().enabled && fallback) {
         const failed = pending.confirmedFailedRedirects(CREATE_REDIRECT_SCOPE, model);
         failed.add(chosen);
@@ -1286,7 +1501,12 @@ export function registerHooks(
           ? await fallback.pickHealthyNext(chosen, excluded, model)
           : model ? await fallback.lowQuotaTarget(chosen, model, excluded) : null;
         if (!next && problem && excluded.size > failed.size) next = await fallback.pickHealthyNext(chosen, failed, model);
-        if (!next && healthProblem) throw new Error("No healthy account is available for this model. Retry after account availability changes.");
+        if (!next && healthProblem) {
+          if (deferWorkspaceDefault) {
+            return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: chosen } };
+          }
+          throw new Error("No healthy account is available for this model. Retry after account availability changes.");
+        }
         if (next) return {
           ...request,
           metadata: {
@@ -1302,6 +1522,7 @@ export function registerHooks(
       if (
         !account ||
         account.unsafeDetail ||
+        service.isRemoving(account.id) ||
         service.knownStatus(account.id) === "signed-out" ||
         !(await service.hasSignInFile(account.id))
       ) {
@@ -1356,8 +1577,9 @@ export function registerHooks(
         pending.checkPreviousOpen(paseo, agentId, snapshot);
       }
       const createdModel = request.metadata?.[CREATED_MODEL_METADATA_KEY];
-      const isInitialCreate = request.reason === "create" && !snapshotFailed;
-      const model = snapshot ? snapshot.model ?? null : isInitialCreate && typeof createdModel === "string" ? createdModel : null;
+      const isCreateRequest = request.reason === "create";
+      const isInitialCreate = isCreateRequest && !snapshotFailed;
+      const model = snapshot ? snapshot.model ?? null : isCreateRequest && typeof createdModel === "string" ? createdModel : null;
       const preStatus = snapshot?.status ?? (isInitialCreate ? null : "unknown");
       const baseline = {
         preStatus, openReason: request.reason, sawClosedPhase: false,
@@ -1399,8 +1621,12 @@ export function registerHooks(
         const excluded = pending.confirmedFailedRedirects(agentId, model);
         for (const id of unavailable) excluded.add(id);
         const marker = createdRedirectFromMetadata(metadata);
-        const creation = isInitialCreate && !history && !queued ? marker : null;
-        const createScope = isInitialCreate || replayRedirect?.createdRedirect;
+        const workspaceDefault =
+          isCreateRequest && !history && !consumed && metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] === "global"
+            ? service.workspaceDefaultFor(request.workspaceId)
+            : null;
+        const creation = isCreateRequest && !history && !queued && !workspaceDefault ? marker : null;
+        const createScope = isCreateRequest || replayRedirect?.createdRedirect;
         if (createScope) {
           for (const id of pending.confirmedFailedRedirects(CREATE_REDIRECT_SCOPE, model)) excluded.add(id);
         }
@@ -1409,11 +1635,11 @@ export function registerHooks(
           ? fallbackOrigin ?? ((!replayRedirect?.confirmed || excludedReplay) ? replayRedirect?.redirectFrom ?? creation?.from : undefined)
           : undefined;
         const automaticOrigin = rawAutomaticOrigin && rawAutomaticOrigin !== AUTO_ACCOUNT_ID ? rawAutomaticOrigin : undefined;
-        const redirect = automaticOrigin || excludedReplay ? undefined : replayRedirect;
-        const origin = automaticOrigin ?? ((excludedReplay || excluded.has(previousAccount)) ? expectedEffective : previousAccount);
+        const redirect = automaticOrigin || excludedReplay || workspaceDefault ? undefined : replayRedirect;
+        const origin = automaticOrigin ?? workspaceDefault ?? ((excludedReplay || excluded.has(previousAccount)) ? expectedEffective : previousAccount);
         let accountId = consumed?.accountId ?? redirect?.accountId ?? origin;
-        const createdAuto = !history && request.reason === "create" && !consumed && metadata?.[CREATED_AUTO_METADATA_KEY] === true;
-        const auto = createdAuto || expectedEffective === AUTO_ACCOUNT_ID;
+        const createdAuto = !history && request.reason === "create" && !consumed && !workspaceDefault && metadata?.[CREATED_AUTO_METADATA_KEY] === true;
+        const auto = createdAuto || workspaceDefault === AUTO_ACCOUNT_ID || (!workspaceDefault && expectedEffective === AUTO_ACCOUNT_ID);
         if (!consumed && auto && (excluded.has(accountId) || (createdAuto &&
             (!fallback?.isEligible(accountId, model) || await wait(fallback.healthOf(accountId, model)))))) {
           accountId = AUTO_ACCOUNT_ID;
@@ -1429,12 +1655,12 @@ export function registerHooks(
         const confirmedReplay = Boolean(redirect?.confirmed && redirect.accountId === accountId);
         const cancelled = preparingRequest && pending.requestState(agentId, preparingRequest) === "cancelled";
         const chooseRedirect = async (from: string) => {
-          if (!fallback || !service.fallbackSettings().enabled) return null;
+          if (history || !fallback || !service.fallbackSettings().enabled) return null;
           const healthProblem = await wait(fallback.healthOf(from, model));
-          const unsupported = Boolean(!history && model?.trim() && fallback.supportsModel?.(from, model) === false);
+          const unsupported = Boolean(model?.trim() && fallback.supportsModel?.(from, model) === false);
           const problem = healthProblem ?? (unsupported ? "error" as const : null);
           check();
-          const checkQuota = !history && (automaticOrigin || snapshot) && model && !ignored &&
+          const checkQuota = (automaticOrigin || snapshot) && model && !ignored &&
             (automaticOrigin || !superseded) && !pending.recoveringOn(agentId, from);
           const tried = new Set([from, ...excluded]);
           const avoid = createScope ? new Set([...tried, ...pending.pendingCreateAccounts(model, agentId)]) : tried;
@@ -1443,12 +1669,12 @@ export function registerHooks(
             : checkQuota ? await wait(fallback.lowQuotaTarget(from, model, avoid)) : null;
           if (!next && problem && avoid.size > tried.size) next = await wait(fallback.pickHealthyNext(from, tried, model));
           check();
-          if (!next && healthProblem && !history) {
+          if (!next && healthProblem) {
             throw new Error("No healthy account is available for this agent. Retry after account availability changes.");
           }
           return next && service.fallbackSettings().enabled ? { accountId: next, reason: problem ?? "low-quota" as const } : null;
         };
-        if (!consumed && !cancelled && !redirect) {
+        if (!history && !consumed && !cancelled && !redirect) {
           const next = await chooseRedirect(accountId);
           if (next) {
             redirectFrom = accountId;
@@ -1469,10 +1695,13 @@ export function registerHooks(
           }
           if (accountId !== SYSTEM_ACCOUNT_ID) {
             const account = service.store.get(accountId);
-            const problem = !account
+            const removing = service.isRemoving(accountId);
+            const hasToken = account && !removing && !account.unsafeDetail ? await wait(service.hasSignInFile(accountId)) : false;
+            check();
+            const problem = !account || removing
               ? "The Antigravity account this agent was using has been removed."
               : account.unsafeDetail ??
-                (!(await service.hasSignInFile(accountId)) ? "This Antigravity account has no independent sign-in." : null);
+                (!hasToken ? "This Antigravity account has no independent sign-in." : null);
             if (problem && !history) throw new InvalidSwitchTarget(problem + " Switch the agent to another account.");
             if (problem) accountId = SYSTEM_ACCOUNT_ID;
             else {
@@ -1520,7 +1749,9 @@ export function registerHooks(
         }
         check();
         const configured = configuredAccountIdFromMetadata(metadata);
+        const hasDefaultSourceMarker = metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
         const needsIntentPersistence = Boolean(consumed || redirectFrom || replay || configured === AUTO_ACCOUNT_ID ||
+          workspaceDefault || hasDefaultSourceMarker ||
           accountId !== expectedEffective || accountId !== previousAccount || redirect || marker || createdAuto);
         const watchDelivery = needsIntentPersistence || request.reason === "refresh";
         using feed = !history && watchDelivery && typeof handle.subscribe === "function" ? pending.acquireFeed(paseo) : undefined;
@@ -1585,6 +1816,20 @@ export function registerHooks(
           superseded = true;
           continue;
         }
+        // Final synchronous check after the last await and immediately before commitOpenAccount so
+        // concurrent account removal/isolation can never slip between validation and env delivery.
+        if (!history && accountId !== SYSTEM_ACCOUNT_ID) {
+          const liveAccount = service.store.get(accountId);
+          if (!liveAccount || service.isRemoving(accountId) || service.isUnsafe(accountId)) {
+            if (auto || automaticOrigin || redirect) {
+              unavailable.add(accountId);
+              continue;
+            }
+            throw new InvalidSwitchTarget(
+              "The Antigravity account this agent was using has been removed or disabled. Switch the agent to another account.",
+            );
+          }
+        }
         const env = { ...request.env, ...sessionEnv(accountId, request.env) };
         check();
         if (opening !== null) {
@@ -1615,13 +1860,19 @@ export function registerHooks(
   removers.push(server.addHook("agent.close.after", async ({ agent }) => {
     if (isAntigravityProvider(agent.provider)) pending.sawClose(agent.id);
   }));
-  async function recordTurn(paseo: PaseoApi, agent: PluginHookAgent, turnId: string | null, before: boolean) {
-    const at = Date.now();
-    const intent = pending.inflightIntent(agent.id);
+  async function recordTurn(
+    paseo: PaseoApi,
+    agent: PluginHookAgent,
+    turnId: string | null,
+    before: boolean,
+    at = Date.now(),
+    frozen?: { atTurn: OpenIntent | undefined; previousAccount: string },
+  ) {
+    const intent = frozen ? frozen.atTurn : pending.inflightIntent(agent.id);
     const handle = paseo.agents.ref(agent.id);
     let snapshot: ReturnType<typeof handle.refresh> | undefined;
     const read = () => snapshot ??= handle.refresh();
-    const account = pending.accountForTurn(paseo, agent.id, agent.metadata, turnId, before, service.init(), read);
+    const account = pending.accountForTurn(paseo, agent.id, agent.metadata, turnId, before, service.init(), read, frozen);
     if (observers?.onConversationAccount) {
       const knownId = conversationIdFrom("persistence" in agent ? agent.persistence : null);
       const conversation = knownId ?? read().then(s => conversationIdFrom(s?.agent.persistence));
@@ -1640,22 +1891,36 @@ export function registerHooks(
     if (isAntigravityProvider(agent.provider)) await recordTurn(paseo, agent, turnId, true);
   }));
 
-  // A finished turn used quota: re-read that account's quota shortly after and record attribution.
+  // A finished turn used quota: capture turn-boundary account & open intent synchronously, then
+  // confirm attribution and schedule quota refresh on the shared per-agent queue so turn.after returns immediately.
   const quotaRefresh = new Map<string, NodeJS.Timeout>();
   removers.push(
     server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo }) => {
       if (!isAntigravityProvider(agent.provider)) return;
-      const accountId = await recordTurn(paseo, agent, turnId, false);
-      if (disposed) return;
-      if (accountId === AUTO_ACCOUNT_ID) return;
-      clearTimeout(quotaRefresh.get(accountId));
-      quotaRefresh.set(
-        accountId,
-        setTimeout(() => {
-          quotaRefresh.delete(accountId);
-          void service.refreshOne(accountId).catch(() => undefined);
-        }, 15_000),
-      );
+      const finishedAt = Date.now();
+      const frozen = {
+        atTurn: pending.inflightIntent(agent.id),
+        previousAccount: pending.effectiveAccountId(agent.id, agent.metadata, paseo),
+      };
+      const runPostTurn = async () => {
+        const accountId = await recordTurn(paseo, agent, turnId, false, finishedAt, frozen);
+        if (disposed || accountId === AUTO_ACCOUNT_ID) return;
+        clearTimeout(quotaRefresh.get(accountId));
+        quotaRefresh.set(
+          accountId,
+          setTimeout(() => {
+            quotaRefresh.delete(accountId);
+            void service.refreshOne(accountId).catch(() => undefined);
+          }, 15_000),
+        );
+      };
+      if (fallback?.enqueueAgentWork) {
+        fallback.enqueueAgentWork(agent.id, runPostTurn);
+      } else {
+        void runPostTurn().catch((error: unknown) => {
+          console.error(`antigravity-accounts: post-turn attribution for ${agent.id} failed`, error);
+        });
+      }
     }),
   );
   removers.push(() => {

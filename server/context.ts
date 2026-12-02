@@ -35,12 +35,18 @@ interface IncrementalDbCache {
   size: number;
   lastGenIndex: number;
   generations: GenerationUsage[];
-  started: Map<string, number>;
+  steps: StepTimestampCache;
   pricingSig?: string;
   prefixes: Array<{ totals: SessionUsage; lastAt: number; window: number | null }>;
   result?: { pricingSig: string; model: string | null; usage: ContextUsage | null };
   fallbackAt: number;
   updatedAtMs: number;
+}
+
+export interface StepTimestampCache {
+  lastStepIdx: number;
+  stepCount: number;
+  started: Map<string, number>;
 }
 
 function parseGeneration(idx: number, data: Uint8Array): GenerationUsage | null {
@@ -149,7 +155,7 @@ function buildUsageFromCache(
     { requests: 0, input: 0, cached: 0, output: 0, cost: 0, pricedRequests: 0 };
   for (let i = entry.prefixes.length; i < entry.generations.length; i++) {
     const gen = entry.generations[i]!;
-    lastAt = (gen.responseId && entry.started.get(gen.responseId)) || lastAt;
+    lastAt = (gen.responseId && entry.steps.started.get(gen.responseId)) || lastAt;
     if (gen.window) window = gen.window;
     session.requests += 1;
     session.input += gen.input;
@@ -180,20 +186,84 @@ function buildUsageFromCache(
   return usage;
 }
 
-/** Steps can be updated or removed after their generation has already been priced. */
+/** Full scan fallback for reading step timestamps. */
 export function readStepTimestamps(db: InstanceType<SqliteModule["DatabaseSync"]>): Map<string, number> {
-  const started = new Map<string, number>();
+  return readStepTimestampsIncremental(db).cache.started;
+}
+
+/**
+ * Incrementally reads `steps.metadata` timestamps by primary key `idx`, avoiding full-table
+ * protobuf decodes on large (up to 49 MB) conversation DBs. Falls back to a full scan whenever
+ * rows were truncated or deleted (`maxIdx < lastStepIdx` or `stepCount < previous.stepCount`),
+ * and always re-checks the last 2 trailing steps in case an in-progress step updated in place.
+ */
+export function readStepTimestampsIncremental(
+  db: InstanceType<SqliteModule["DatabaseSync"]>,
+  previous?: StepTimestampCache,
+): { cache: StepTimestampCache; rebuilt: boolean; changedIds: Set<string> } {
+  const changedIds = new Set<string>();
   try {
-    for (const step of db.prepare("SELECT metadata FROM steps WHERE metadata IS NOT NULL").iterate()) {
-      const meta = decode(step.metadata as Uint8Array);
+    const summary = db
+      .prepare("SELECT COUNT(*) AS count, MAX(idx) AS maxIdx FROM steps")
+      .get() as { count?: number | null; maxIdx?: number | null } | undefined;
+    const stepCount = typeof summary?.count === "number" ? summary.count : 0;
+    const maxIdx = typeof summary?.maxIdx === "number" ? summary.maxIdx : -1;
+
+    const canIncrement =
+      Boolean(previous) &&
+      maxIdx >= previous!.lastStepIdx &&
+      stepCount >= previous!.stepCount;
+
+    if (canIncrement && previous) {
+      const started = previous.started;
+      const fromIdx = Math.max(-1, previous.lastStepIdx - 2);
+      const rows = db
+        .prepare("SELECT idx, metadata FROM steps WHERE idx > ? AND metadata IS NOT NULL ORDER BY idx")
+        .all(fromIdx) as Array<{ idx: number; metadata: Uint8Array }>;
+      let lastStepIdx = previous.lastStepIdx;
+      for (const step of rows) {
+        if (step.idx > lastStepIdx) lastStepIdx = step.idx;
+        const meta = decode(step.metadata);
+        const id = text(message(meta, [9]), 7);
+        const at = seconds(message(meta, [1]));
+        if (id && at > 0) {
+          const ts = at * 1000;
+          if (started.get(id) !== ts) {
+            started.set(id, ts);
+            changedIds.add(id);
+          }
+        }
+      }
+      return {
+        cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
+        rebuilt: false,
+        changedIds,
+      };
+    }
+
+    const started = new Map<string, number>();
+    let lastStepIdx = -1;
+    for (const step of db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx").iterate() as Iterable<{
+      idx: number;
+      metadata: Uint8Array;
+    }>) {
+      if (step.idx > lastStepIdx) lastStepIdx = step.idx;
+      const meta = decode(step.metadata);
       const id = text(message(meta, [9]), 7);
       const at = seconds(message(meta, [1]));
       if (id && at > 0) started.set(id, at * 1000);
     }
+    return {
+      cache: { lastStepIdx: Math.max(lastStepIdx, maxIdx), stepCount, started },
+      rebuilt: true,
+      changedIds,
+    };
   } catch (error) {
-    if (!(error instanceof Error && /no such table: steps/i.test(error.message))) throw error;
+    if (error instanceof Error && /no such table: steps/i.test(error.message)) {
+      return { cache: { lastStepIdx: -1, stepCount: 0, started: new Map() }, rebuilt: false, changedIds };
+    }
+    throw error;
   }
-  return started;
 }
 
 export async function readConversationUsage(
@@ -242,7 +312,7 @@ export async function readConversationUsage(
     const rows = db
       .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
       .all(nextLastGenIndex) as Array<{ idx: number; data: Uint8Array | null }>;
-    const started = readStepTimestamps(db);
+    const stepUpdate = readStepTimestampsIncremental(db, previous?.steps);
     const appended: GenerationUsage[] = [];
     for (const row of rows) {
       nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
@@ -254,10 +324,14 @@ export async function readConversationUsage(
 
     const prefixes = previous?.prefixes ?? [];
     if (previous) {
-      const oldTimes = previous.started;
-      const changed = previous.generations.findIndex(({ responseId }) =>
-        responseId !== null && oldTimes.get(responseId) !== started.get(responseId));
-      if (changed >= 0 && changed < prefixes.length) prefixes.length = changed;
+      if (stepUpdate.rebuilt) {
+        prefixes.length = 0;
+      } else if (stepUpdate.changedIds.size > 0) {
+        const changed = previous.generations.findIndex(
+          ({ responseId }) => responseId !== null && stepUpdate.changedIds.has(responseId),
+        );
+        if (changed >= 0 && changed < prefixes.length) prefixes.length = changed;
+      }
     }
     const generations = previous?.generations ?? [];
     for (const gen of appended) generations.push(gen);
@@ -267,7 +341,7 @@ export async function readConversationUsage(
       size: stat.size,
       lastGenIndex: nextLastGenIndex,
       generations,
-      started,
+      steps: stepUpdate.cache,
       prefixes,
       pricingSig: previous?.pricingSig,
       fallbackAt: previous?.fallbackAt ?? (stat.birthtimeMs || stat.mtimeMs),

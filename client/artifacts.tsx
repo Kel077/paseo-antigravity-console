@@ -1,4 +1,4 @@
-import { defineAttachmentSource } from "@getpaseo/plugin";
+import { defineAttachmentSource, type PluginAttachmentItem } from "@getpaseo/plugin";
 import {
   useAgent,
   useRpc,
@@ -21,18 +21,37 @@ import {
 import { relative } from "./format";
 import { errorMessage, messages } from "./messages";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
-import { Badge, Button, Muted } from "./ui";
+import { Badge, Button, IconButton, Muted } from "./ui";
 
 export const ARTIFACTS_PANEL_ID = "artifacts";
+const ATTACHMENT_SOURCE_ID = "antigravity-artifacts";
+const MAX_ATTACHMENT_EXCERPT_CHARS = 16_000;
 
 export const artifactsAttachmentSource = defineAttachmentSource({
-  id: "antigravity-artifacts",
+  id: ATTACHMENT_SOURCE_ID,
   title: messages.message("artifacts.attachTitle"),
   icon: "FileStack",
   pickerTitle: messages.message("artifacts.attachPickerTitle"),
   searchPlaceholder: messages.message("artifacts.attachSearchPlaceholder"),
   search: searchArtifactsAttachmentRpc,
 });
+
+function buildArtifactAttachment(item: AgentArtifactInfo, content: string): PluginAttachmentItem {
+  const header = `[${item.name} · ${item.displayPath}]\n\n`;
+  const marker = "\n\n[…]";
+  const maxBody = Math.max(0, MAX_ATTACHMENT_EXCERPT_CHARS - header.length - marker.length);
+  const clipped = content.length > maxBody ? `${content.slice(0, maxBody)}${marker}` : content;
+  const encodedPath = item.path.split("/").map(encodeURIComponent).join("/");
+  return {
+    id: `artifact:${item.conversationId}:${item.path}`,
+    identifier: item.name,
+    title: item.name,
+    subtitle: item.displayPath,
+    url: `file:///antigravity/${encodeURIComponent(item.conversationId)}/${encodedPath}`,
+    text: `${header}${clipped}`,
+    resourceType: "artifact",
+  };
+}
 
 type OwnerFilter = "all" | "main" | "subagent";
 
@@ -115,12 +134,14 @@ function ArtifactViewer({
   agentId,
   item,
   compact,
+  onAttach,
   onInsert,
 }: {
   colors: Colors;
   agentId: string;
   item: AgentArtifactInfo;
   compact: boolean;
+  onAttach(attachment: PluginAttachmentItem): boolean;
   onInsert(text: string): boolean;
 }) {
   const { t, locale } = useTranslation(messages);
@@ -156,6 +177,23 @@ function ArtifactViewer({
           {[formatBytes(item.size), updated].filter(Boolean).join(" · ")}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs + 2, marginTop: space.xs }}>
+          {data?.content !== null && data?.content !== undefined ? (
+            <Button
+              colors={colors}
+              size="sm"
+              variant="primary"
+              icon="Paperclip"
+              disabled={!contentReady}
+              label={t("artifacts.attachComposer")}
+              onPress={() => {
+                if (!contentReady || data.content === null) return;
+                const ok = onAttach(buildArtifactAttachment(item, data.content));
+                toast.show(ok ? t("artifacts.attachedComposer") : t("subagents.composerUnavailable"), {
+                  durationMs: 2500,
+                });
+              }}
+            />
+          ) : null}
           <Button
             colors={colors}
             size="sm"
@@ -163,7 +201,9 @@ function ArtifactViewer({
             icon="Copy"
             label={t("artifacts.copyPath")}
             onPress={() => {
-              void copyText(item.displayPath).then(() => toast.show(t("artifacts.pathCopied"), { durationMs: 2500 }));
+              void copyText(item.displayPath)
+                .then(() => toast.show(t("artifacts.pathCopied"), { durationMs: 2500 }))
+                .catch((reason: unknown) => toast.error(errorMessage(reason)));
             }}
           />
           {data?.content !== null && data?.content !== undefined ? (
@@ -177,18 +217,18 @@ function ArtifactViewer({
                 label={t("artifacts.copyContent")}
                 onPress={() => {
                   if (!contentReady || data.content === null) return;
-                  void copyText(data.content).then(() =>
-                    toast.show(t("artifacts.contentCopied"), { durationMs: 2500 }),
-                  );
+                  void copyText(data.content)
+                    .then(() => toast.show(t("artifacts.contentCopied"), { durationMs: 2500 }))
+                    .catch((reason: unknown) => toast.error(errorMessage(reason)));
                 }}
               />
               <Button
                 colors={colors}
                 size="sm"
-                variant="secondary"
+                variant="ghost"
                 icon="CornerDownLeft"
                 disabled={!contentReady}
-                label={t("artifacts.insertComposer")}
+                label={t("artifacts.insertComposerSized", { size: formatBytes(data.content.length) })}
                 onPress={() => {
                   if (!contentReady || data.content === null) return;
                   const ok = onInsert(data.content);
@@ -281,6 +321,14 @@ function ArtifactViewer({
 }
 
 export function createArtifactsView(client: PluginClientContext) {
+  function attachToComposer(agentId: string, item: PluginAttachmentItem): boolean {
+    const composer = client.composers({ agentId })[0];
+    if (!composer) return false;
+    composer.addAttachment({ sourceId: ATTACHMENT_SOURCE_ID, item });
+    void composer.focus().catch(() => undefined);
+    return true;
+  }
+
   function insertIntoComposer(agentId: string, text: string): boolean {
     const composer = client.composers({ agentId })[0];
     if (!composer) return false;
@@ -293,17 +341,23 @@ export function createArtifactsView(client: PluginClientContext) {
     const { colors } = theme;
     const { t, locale } = useTranslation(messages);
     const agentId = params.agentId;
-    const agent = useAgent(agentId, (snapshot) => ({ provider: snapshot.provider }));
-    const antigravity = isAntigravityProvider(agent?.provider);
+    const agentInfo = useAgent(
+      agentId,
+      (snapshot) => `${snapshot.provider}|${snapshot.status === "running" || snapshot.status === "initializing" ? "1" : "0"}`,
+    );
+    const [agentProvider = "", agentBusy = "0"] = (agentInfo ?? "").split("|");
+    const antigravity = isAntigravityProvider(agentProvider);
+    const agentRunning = agentBusy === "1";
     const listRpc = useRpc(listAgentArtifactsRpc);
     const query = useQuery({
       queryKey: ["antigravity-accounts", "artifacts", agentId],
       queryFn: () => listRpc({ agentId }),
       enabled: antigravity,
       staleTime: 2000,
-      refetchInterval: 8000,
+      refetchInterval: agentRunning ? 8000 : false,
     });
     const items = query.data?.items ?? [];
+    const partial = Boolean(query.data?.partial);
     const [ownerFilter, setOwnerFilter] = useState<OwnerFilter>("all");
     const [search, setSearch] = useState("");
     const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -354,8 +408,22 @@ export function createArtifactsView(client: PluginClientContext) {
       <View style={{ gap: space.sm, paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.sm }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.xs }}>
           <Text style={{ ...font.heading, color: colors.foreground, flex: 1 }}>{t("artifacts.title")}</Text>
-          <Text style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>{items.length}</Text>
+          <Text style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
+            {partial ? `${items.length}+` : items.length}
+          </Text>
+          <IconButton
+            colors={colors}
+            icon="RefreshCw"
+            label={t("refreshAll")}
+            loading={query.isFetching && !query.isLoading}
+            onPress={() => void query.refetch()}
+          />
         </View>
+        {partial ? (
+          <Text style={{ ...font.caption, color: colors.foregroundMuted, paddingHorizontal: space.xs }}>
+            {t("artifacts.partialHint")}
+          </Text>
+        ) : null}
         {hasMain && hasSubagent ? (
           <View style={{ flexDirection: "row", gap: space.xs, flexWrap: "wrap" }}>
             <FilterChip colors={colors} label={t("subagents.filter.all")} active={ownerFilter === "all"} onPress={() => setOwnerFilter("all")} />
@@ -463,6 +531,7 @@ export function createArtifactsView(client: PluginClientContext) {
               agentId={agentId}
               item={current}
               compact
+              onAttach={(attachment) => attachToComposer(agentId, attachment)}
               onInsert={(text) => insertIntoComposer(agentId, text)}
             />
           </View>
@@ -498,6 +567,7 @@ export function createArtifactsView(client: PluginClientContext) {
               agentId={agentId}
               item={current}
               compact={false}
+              onAttach={(attachment) => attachToComposer(agentId, attachment)}
               onInsert={(text) => insertIntoComposer(agentId, text)}
             />
           ) : (

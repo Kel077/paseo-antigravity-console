@@ -92,7 +92,7 @@ export function createUsageSource(service: AccountService): UsageSourceRegistrat
   return {
     id: "antigravity-accounts",
     label: "Antigravity accounts",
-    icon: "icon.svg",
+    icon: "assets/antigravity-mark.svg",
     input,
     async discover(scope: UsageScope) {
       if (scope.kind !== "global") return [];
@@ -114,7 +114,7 @@ export function createUsageSource(service: AccountService): UsageSourceRegistrat
       if (account?.unsafeDetail) {
         return { status: "error", error: account.unsafeDetail };
       }
-      const status = await service.quotaFor(accountId, 60_000);
+      const status = await service.quotaFor(accountId, 60_000, { skipPlan: true, timeoutMs: 12_000 });
       if (status.status === "signed-in" && status.quota) {
         const windows = quotaWindows(status.quota);
         if (windows.length === 0) {

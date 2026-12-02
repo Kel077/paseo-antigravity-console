@@ -33,6 +33,8 @@ export const RUNTIME_ACCOUNT_METADATA_KEY = "antigravity-accounts.runtimeAccount
 export const CREATED_MODEL_METADATA_KEY = "antigravity-accounts.createdModel";
 export const CREATED_AUTO_METADATA_KEY = "antigravity-accounts.createdAuto";
 export const CREATED_REDIRECT_METADATA_KEY = "antigravity-accounts.createdRedirect";
+/** Set at `agent.create.before` when the account came from global fallback without workspaceId, so initial `agent.open.before` can apply a workspace default on Paseo 0.17.1-0.17.4. */
+export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.createdDefaultSource";
 
 export interface PendingSwitchRecord {
   accountId: string;
@@ -131,14 +133,47 @@ export function pendingAccountIdFromMetadata(metadata: Readonly<Record<string, u
 }
 
 /** Quota pool a model draws from. */
-export const quotaPoolSchema = z.enum(["gemini", "third-party", "unknown", "all"]);
+export const quotaPoolSchema = z.enum(["gemini", "argon", "third-party", "unknown", "all"]);
 export type QuotaPool = z.infer<typeof quotaPoolSchema>;
+export type ModelQuotaPool = "gemini" | "argon" | "third-party";
 
 /** Infers which agy quota pool a model id or label uses. */
-export function quotaPoolForModel(model: string | null | undefined): "gemini" | "third-party" {
+export function quotaPoolForModel(model: string | null | undefined): ModelQuotaPool {
   const name = (model ?? "").trim().toLowerCase().replace(/^antigravity\//, "");
   if (name.startsWith("claude") || name.startsWith("gpt")) return "third-party";
+  if (name.includes("argon")) return "argon";
   return "gemini";
+}
+
+/**
+ * Picks the primary QuotaGroup matching a model pool (`gemini`, `argon`, or `third-party`).
+ * Shared between server routing and client UI so previews and enforcement never diverge.
+ */
+export function groupForPool(
+  groups: readonly QuotaGroup[] | null | undefined,
+  pool: ModelQuotaPool,
+): QuotaGroup | null {
+  if (!groups?.length) return null;
+  if (pool === "third-party") {
+    return (
+      groups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
+      groups.find((group) => !/gemini|argon/i.test(group.name)) ??
+      null
+    );
+  }
+  if (pool === "argon") {
+    return (
+      groups.find((group) => /argon/i.test(group.name)) ??
+      groups.find((group) => /gemini/i.test(group.name)) ??
+      groups.find((group) => !/claude|gpt|3p|third/i.test(group.name)) ??
+      null
+    );
+  }
+  return (
+    groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ??
+    groups.find((group) => !/claude|gpt|3p|third|argon/i.test(group.name)) ??
+    null
+  );
 }
 
 /**
@@ -224,8 +259,9 @@ export const accountCooldownSchema = z.object({
 export type AccountCooldown = z.infer<typeof accountCooldownSchema>;
 
 export const orchestratorChoiceSchema = z.object({
-  planner: z.string().nullable(),
-  executor: z.string().nullable(),
+  /** String sets a specific model, null restores agy's default, undefined inherits global (for per-account overrides). */
+  planner: z.string().nullable().optional(),
+  executor: z.string().nullable().optional(),
 });
 export type OrchestratorChoice = z.infer<typeof orchestratorChoiceSchema>;
 
@@ -287,6 +323,14 @@ export const fallbackSettingsSchema = z.object({
 
 export type FallbackSettings = z.infer<typeof fallbackSettingsSchema>;
 
+export const quotaRecoveryEventSchema = z.object({
+  accountId: accountIdSchema,
+  label: z.string(),
+  pool: quotaPoolSchema,
+  recoveredAt: z.string(),
+});
+export type QuotaRecoveryEvent = z.infer<typeof quotaRecoveryEventSchema>;
+
 export const accountsStateSchema = z.object({
   /** Accounts in configured fallback priority order. */
   accounts: z.array(accountSummarySchema),
@@ -302,6 +346,12 @@ export const accountsStateSchema = z.object({
   fallback: fallbackSettingsSchema,
   /** Background quota/model refresh scope: all accounts, active default only, or manual/on-demand only. */
   backgroundRefresh: backgroundRefreshModeSchema,
+  /** Optional per-workspace default account overrides keyed by workspaceId. */
+  workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).optional(),
+  /** True while a background refreshAll run is currently in flight. */
+  refreshing: z.boolean().optional(),
+  /** Recently recovered accounts that transitioned from exhausted to available. */
+  recentRecoveries: z.array(quotaRecoveryEventSchema).optional(),
   /** Increases on every change; clients can compare it with the watch event. */
   revision: z.number().int().nonnegative(),
 });
@@ -320,7 +370,19 @@ export const listAccountsRpc = defineRpc({
 /** Re-checks one account (or all when accountId is omitted) and returns the new state. */
 export const refreshAccountsRpc = defineRpc({
   name: "accounts.refresh",
-  input: z.object({ accountId: accountIdSchema.optional() }).strict(),
+  input: z.object({ accountId: accountIdSchema.optional(), async: z.boolean().optional() }).strict(),
+  output: accountsStateSchema,
+});
+
+/** Sets or clears the default Antigravity account for a specific workspace/project. */
+export const setWorkspaceDefaultAccountRpc = defineRpc({
+  name: "accounts.set-workspace-default",
+  input: z
+    .object({
+      workspaceId: z.string().trim().min(1).max(200),
+      accountId: defaultAccountIdSchema.nullable(),
+    })
+    .strict(),
   output: accountsStateSchema,
 });
 
@@ -408,15 +470,41 @@ export const recoverSavedFilesRpc = defineRpc({
   output: z.object({ moved: savedFilesSchema.nullable() }),
 });
 
+export const accountRemovalPreviewSchema = z.object({
+  activeAgents: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string().nullable(),
+      running: z.boolean(),
+    }),
+  ),
+  pendingInboundAgents: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string().nullable(),
+    }),
+  ),
+  savedFiles: savedFilesSchema,
+});
+export type AccountRemovalPreview = z.infer<typeof accountRemovalPreviewSchema>;
+
+/** Previews agents bound to an account and files that will be preserved before removal. */
+export const accountRemovalPreviewRpc = defineRpc({
+  name: "accounts.removal-preview",
+  input: z.object({ accountId: accountIdSchema }).strict(),
+  output: accountRemovalPreviewSchema,
+});
+
 /**
  * Deletes a profile account, its sign-in and agy's data for it. Files agents saved in its home
- * folder are moved to a folder under ~/Antigravity Console first (`moved`, null when there were
- * none). Shared conversations are kept. Fails for the system account. Agents still pointing at it
- * fail to open until switched.
+ * folder (including any non-symlink real conversation/brain directories) are moved to a folder
+ * under ~/Antigravity Console first (`moved`, null when there were none). Shared symlinked
+ * conversations are kept. Refuses removal while unarchived agents still use the account unless
+ * `force: true` is passed. Fails for the system account.
  */
 export const removeAccountRpc = defineRpc({
   name: "accounts.remove",
-  input: z.object({ accountId: accountIdSchema }).strict(),
+  input: z.object({ accountId: accountIdSchema, force: z.boolean().optional() }).strict(),
   output: z.object({ state: accountsStateSchema, moved: savedFilesSchema.nullable() }),
 });
 
@@ -426,6 +514,29 @@ export const signOutAccountRpc = defineRpc({
   input: z.object({ accountId: accountIdSchema }).strict(),
   output: accountsStateSchema,
 });
+
+export const signInPhaseSchema = z.enum([
+  "starting",
+  "waiting",
+  "submitting",
+  "scanning",
+  "probing",
+  "done",
+  "failed",
+  "cancelled",
+]);
+export type SignInPhase = z.infer<typeof signInPhaseSchema>;
+
+export const signInStatusSchema = z.object({
+  loginId: z.string(),
+  accountId: accountIdSchema,
+  phase: signInPhaseSchema,
+  url: z.string().url().nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+  error: z.string().nullable(),
+  retryable: z.boolean(),
+});
+export type SignInStatus = z.infer<typeof signInStatusSchema>;
 
 /**
  * Starts Google sign-in for a profile account. Returns the Google URL to open in a browser.
@@ -442,6 +553,16 @@ export const startSignInRpc = defineRpc({
   }),
 });
 
+/**
+ * Starts Google sign-in asynchronously and returns the operation id before queueing behind
+ * per-account auth locks or CLI startup, preventing 30s daemon RPC timeouts on slow hosts.
+ */
+export const startSignInAsyncRpc = defineRpc({
+  name: "sign-in.start-async",
+  input: z.object({ accountId: accountIdSchema }).strict(),
+  output: signInStatusSchema,
+});
+
 /** Sends the pasted code or landing-page URL. Resolves with the refreshed state once agy confirms. */
 export const submitSignInRpc = defineRpc({
   name: "sign-in.submit",
@@ -454,6 +575,29 @@ export const submitSignInRpc = defineRpc({
   output: accountsStateSchema,
 });
 
+/**
+ * Starts asynchronous sign-in verification so slow OAuth/probe flows never trip Paseo's 30s RPC
+ * timeout. Validates pasted input synchronously (throwing retryable errors immediately), then
+ * progresses through submitting → scanning → probing → done/failed.
+ */
+export const submitSignInAsyncRpc = defineRpc({
+  name: "sign-in.submit-async",
+  input: z
+    .object({
+      loginId: z.string().min(1),
+      code: z.string().trim().min(1, "Paste the code").max(16384),
+    })
+    .strict(),
+  output: signInStatusSchema,
+});
+
+/** Polls the live stage of an asynchronous sign-in submission. */
+export const getSignInStatusRpc = defineRpc({
+  name: "sign-in.status",
+  input: z.object({ loginId: z.string().min(1) }).strict(),
+  output: signInStatusSchema.nullable(),
+});
+
 export const cancelSignInRpc = defineRpc({
   name: "sign-in.cancel",
   input: z.object({ loginId: z.string().min(1) }).strict(),
@@ -463,8 +607,7 @@ export const cancelSignInRpc = defineRpc({
 /**
  * Moves an Antigravity agent to another account and keeps its conversation.
  * "now" reloads the session immediately (interrupts a running turn).
- * "after-turn" stores the choice and reloads when the current turn ends; when the agent is idle it
- * behaves like "now".
+ * "after-turn" stores the pending choice so it takes effect on the next session open (or fallback).
  */
 export const switchAgentAccountRpc = defineRpc({
   name: "agents.switch-account",
@@ -479,6 +622,13 @@ export const switchAgentAccountRpc = defineRpc({
     result: z.enum(["switched", "scheduled", "unchanged", "busy"]),
     accountLabel: z.string(),
   }),
+});
+
+/** Clears a queued pending account switch on an Antigravity agent. */
+export const cancelPendingSwitchRpc = defineRpc({
+  name: "agents.cancel-pending-switch",
+  input: z.object({ agentId: z.string().min(1) }).strict(),
+  output: z.object({ cancelled: z.boolean() }),
 });
 
 /** Moves multiple Antigravity agents from one account to another. */
@@ -600,7 +750,9 @@ export const usageStatsSchema = z.object({
   range: statsRangeSchema,
   /** Nominal bin duration in ms (DST days may be 23h or 25h; each bin carries its exact start/end). */
   binMs: z.number().int().positive(),
-  bins: z.array(usageTotalsSchema.extend({ start: z.number(), end: z.number() })),
+  /** IANA timezone identifier of the daemon that generated the calendar bins (e.g. "America/New_York"). */
+  timeZone: z.string().optional(),
+  bins: z.array(usageTotalsSchema.extend({ start: z.number(), end: z.number(), dayKey: z.string().optional() })),
   totals: usageTotalsSchema,
   /** Split between main conversations and subagent conversations in the selected range/account. */
   breakdown: z.object({
@@ -620,6 +772,43 @@ export const usageStatsSchema = z.object({
 });
 
 export type UsageStats = z.infer<typeof usageStatsSchema>;
+
+export const conversationRequestRowSchema = z.object({
+  timestamp: z.number(),
+  model: z.string(),
+  pricingKey: z.string(),
+  accountId: z.string().nullable(),
+  accountLabel: z.string().nullable(),
+  input: z.number().nonnegative(),
+  cached: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cost: z.number().nonnegative().nullable(),
+  priced: z.boolean(),
+  longContext: z.boolean(),
+});
+export type ConversationRequestRow = z.infer<typeof conversationRequestRowSchema>;
+
+export const conversationUsageDetailSchema = z.object({
+  conversationId: z.string(),
+  title: z.string().nullable(),
+  workspaceName: z.string().nullable(),
+  timeZone: z.string(),
+  totals: usageTotalsSchema,
+  unpricedRequests: z.number().int().nonnegative(),
+  requests: z.array(conversationRequestRowSchema),
+});
+export type ConversationUsageDetail = z.infer<typeof conversationUsageDetailSchema>;
+
+/** Per-request usage & pricing audit breakdown for a single conversation or subagent. */
+export const conversationUsageDetailRpc = defineRpc({
+  name: "stats.conversation-detail",
+  input: z
+    .object({
+      conversationId: z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i),
+    })
+    .strict(),
+  output: conversationUsageDetailSchema,
+});
 
 /** Usage of Antigravity conversations on this host, filterable by scope, account, and model. */
 export const usageStatsRpc = defineRpc({
@@ -711,6 +900,15 @@ export const getPricingRpc = defineRpc({
   output: pricingStateSchema,
 });
 
+/** Lightweight pricing overrides lookup that never triggers a full SQLite conversation scan. */
+export const getPricingOverridesRpc = defineRpc({
+  name: "pricing.overrides",
+  input: empty,
+  output: z.object({
+    overrides: z.record(z.string(), modelRatesSchema),
+  }),
+});
+
 export const setPricingRpc = defineRpc({
   name: "pricing.set",
   input: z
@@ -741,6 +939,54 @@ export const setBackgroundRefreshRpc = defineRpc({
 /** Timeline row the plugin appends when it retries or moves an agent to another account. */
 export const FALLBACK_TIMELINE_KIND = "antigravity-fallback";
 
+export const routingExclusionReasonSchema = z.enum([
+  "eligible",
+  "current",
+  "tried",
+  "fallback-disabled",
+  "unusable",
+  "signed-out",
+  "cooldown",
+  "unsupported-model",
+  "exhausted",
+  "unknown-quota",
+  "low-score",
+  "probe-timeout",
+]);
+export type RoutingExclusionReason = z.infer<typeof routingExclusionReasonSchema>;
+
+export const routingCandidateSchema = z.object({
+  accountId: accountIdSchema,
+  label: z.string(),
+  score: z.number().nullable(),
+  checkedAt: z.string().nullable(),
+  reason: routingExclusionReasonSchema,
+});
+export type RoutingCandidate = z.infer<typeof routingCandidateSchema>;
+
+export const routingDecisionSchema = z.object({
+  model: z.string().nullable(),
+  pool: quotaPoolSchema,
+  strategy: fallbackStrategySchema,
+  chosenId: accountIdSchema.nullable(),
+  chosenLabel: z.string().nullable(),
+  timedOut: z.boolean(),
+  candidates: z.array(routingCandidateSchema),
+});
+export type RoutingDecision = z.infer<typeof routingDecisionSchema>;
+
+/** Explains why Auto / fallback routing picks or excludes each account for a given model. */
+export const routingPreviewRpc = defineRpc({
+  name: "routing.preview",
+  input: z
+    .object({
+      model: z.string().max(120).nullable().optional(),
+      workspaceId: z.string().max(200).nullable().optional(),
+    })
+    .strict(),
+  output: routingDecisionSchema,
+});
+
 export const fallbackEventSchema = z.object({
   event: z.enum(["retry", "switch", "exhausted"]),
   /** quota: limit reached; auth: sign-in rejected; transient: may pass; error: anything else. */
@@ -752,6 +998,10 @@ export const fallbackEventSchema = z.object({
   message: z.string().max(400),
   /** True when stopping early because a fallback probe also hit a non-account error. */
   sessionFailure: z.boolean().optional(),
+  /** True when candidate selection ran out of probe budget rather than exhausting all known accounts. */
+  probeTimedOut: z.boolean().optional(),
+  /** Structured explanation of candidate scores and exclusion reasons for this decision. */
+  decision: routingDecisionSchema.optional(),
 });
 
 export type FallbackEvent = z.infer<typeof fallbackEventSchema>;
@@ -792,6 +1042,8 @@ export const orchestratorStateSchema = z.object({
   overrides: z.record(z.string(), orchestratorChoiceSchema),
   planners: z.array(modelFamilySchema),
   executors: z.array(modelFamilySchema),
+  /** Exact variant labels supported by each cached account (keyed by accountId). */
+  accountVariants: z.record(z.string(), z.array(z.string())).optional(),
   /** Why the model lists could not be read, when they could not. */
   error: z.string().nullable(),
 });
@@ -821,6 +1073,8 @@ export const setOrchestratorRpc = defineRpc({
       accountId: accountIdSchema.optional(),
       /** When true with accountId, clears that account's override so it inherits the global choice. */
       inheritGlobal: z.boolean().optional(),
+      /** When true with accountId, replaces the full override object so omitted roles revert to inheriting global. */
+      replaceOverride: z.boolean().optional(),
       /** Agent to reopen with the new choice: now when idle, after its turn when running. */
       applyTo: z.string().min(1).max(200).optional(),
     })
@@ -861,6 +1115,10 @@ export const subagentSummarySchema = z.object({
   updatedAt: z.string().nullable(),
   /** Set when it reported back to its parent. */
   reportedAt: z.string().nullable(),
+  /** Server-calculated per-request API cost (honoring long-context tiers and scheduled rates). */
+  estimatedCostUsd: z.number().nonnegative().nullable().optional(),
+  pricedRequests: z.number().int().nonnegative().optional(),
+  unpricedRequests: z.number().int().nonnegative().optional(),
 });
 export type SubagentSummary = z.infer<typeof subagentSummarySchema>;
 
@@ -923,6 +1181,8 @@ export const subagentDetailSchema = z.object({
   artifacts: z.array(subagentArtifactInfoSchema),
   /** True when older entries were left out. */
   truncated: z.boolean(),
+  /** Total transcript entries before truncation. */
+  totalEntries: z.number().int().nonnegative().optional(),
 });
 export type SubagentDetail = z.infer<typeof subagentDetailSchema>;
 
@@ -932,6 +1192,8 @@ export const subagentDetailRpc = defineRpc({
     .object({
       agentId: z.string().min(1).max(200),
       subagentId: z.string().regex(/^[0-9a-f-]{36}$/i),
+      /** When true, returns the full transcript without the 300-entry preview cap for export. */
+      full: z.boolean().optional(),
     })
     .strict(),
   output: subagentDetailSchema,
@@ -953,6 +1215,10 @@ export const subagentArtifactRpc = defineRpc({
     content: z.string(),
     truncated: z.boolean(),
     isMarkdown: z.boolean(),
+    kind: z.enum(["markdown", "image", "code", "text", "binary"]).optional(),
+    size: z.number().int().nonnegative().optional(),
+    dataUri: z.string().nullable().optional(),
+    tooLarge: z.boolean().optional(),
   }),
 });
 
@@ -1017,6 +1283,8 @@ export const listAgentArtifactsRpc = defineRpc({
   output: z.object({
     conversationId: z.string().nullable(),
     items: z.array(agentArtifactInfoSchema),
+    /** True when the listing hit per-scan limits or capped subagents and omitted older entries. */
+    partial: z.boolean().optional(),
   }),
 });
 
@@ -1053,7 +1321,11 @@ export const attachmentItemSchema = z.object({
 
 export const searchArtifactsAttachmentRpc = defineRpc({
   name: "artifacts.search",
-  input: z.object({ query: z.string() }),
+  input: z.object({
+    query: z.string(),
+    /** Optional active conversation IDs to prioritize (e.g. current workspace agents). */
+    conversationIds: z.array(z.string()).max(200).optional(),
+  }),
   output: z.object({
     items: z.array(attachmentItemSchema),
   }),
@@ -1149,3 +1421,26 @@ export const agentTasksRpc = defineRpc({
     unavailable: z.array(z.string()).optional(),
   }),
 });
+
+export const pendingQuestionInfoSchema = z.object({
+  callId: z.string(),
+  question: z.string(),
+  count: z.number().int().positive(),
+});
+export type PendingQuestionInfo = z.infer<typeof pendingQuestionInfoSchema>;
+
+/** Checks which Antigravity agents currently have an unanswered `ask_question` waiting at the tail. */
+export const pendingQuestionsRpc = defineRpc({
+  name: "questions.pending",
+  input: z.object({ agentIds: z.array(z.string().min(1).max(200)).max(200) }).strict(),
+  output: z.object({
+    pending: z.record(z.string(), pendingQuestionInfoSchema.nullable()),
+  }),
+});
+
+/** True when an account's latest runtime probe ended in a timeout error. */
+export function isProbeTimedOut(
+  status: { status: AccountSummary["status"]; statusDetail: string | null } | null | undefined,
+): boolean {
+  return status?.status === "error" && /did not answer within|timed? ?out/i.test(status.statusDetail ?? "");
+}

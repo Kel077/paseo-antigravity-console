@@ -1,25 +1,27 @@
 import { useRpc, useTranslation, type PluginTranslations } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   UNATTRIBUTED_ACCOUNT_ID,
+  conversationUsageDetailRpc,
   usageStatsRpc,
   type AccountSummary,
+  type ConversationRequestRow,
   type StatsRange,
   type StatsScope,
   type TopConversation,
   type UsageStats,
   type UsageTotals,
 } from "../shared/contracts";
-import { clockTime, dayLabel, integer, percent, tokens, usd, usdFixed, usdShort } from "./format";
+import { clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
 import { displayLabel } from "./labels";
-import { messages } from "./messages";
+import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
-import { font, radius, space, tabular, tint, type Colors } from "./theme";
-import { Badge, Bar, Button, Card, Muted } from "./ui";
+import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
+import { Badge, Bar, Button, Callout, Card, Muted } from "./ui";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type ChartMetric = "tokens" | "cost" | "requests" | "tps" | "cache" | "firstToken";
@@ -313,30 +315,39 @@ const StatTile = memo(function StatTile({
   );
 });
 
-function binLabel(start: number, end: number, binMs: number, locale: string): string {
-  const day = dayLabel(new Date(start), locale);
+type StatsBin = UsageStats["bins"][number];
+
+function binLabel(bin: StatsBin, binMs: number, locale: string, timeZone?: string): string {
+  const day = bin.dayKey ? dayKeyLabel(bin.dayKey, locale) : dayLabel(new Date(bin.start), locale, timeZone);
   if (binMs >= 86_400_000) return day;
-  const time = clockTime(start, locale);
-  const endText = clockTime(end, locale);
+  const time = clockTime(bin.start, locale, false, timeZone);
+  const endText = clockTime(bin.end, locale, false, timeZone);
   return `${day} ${time}–${endText}`;
 }
 
-function tickLabel(start: number, binMs: number, locale: string): string {
+function tickLabel(bin: StatsBin, binMs: number, locale: string, timeZone?: string): string {
   if (binMs >= 86_400_000 || binMs >= 6 * 3_600_000) {
-    return dayLabel(new Date(start), locale);
+    return bin.dayKey ? dayKeyLabel(bin.dayKey, locale) : dayLabel(new Date(bin.start), locale, timeZone);
   }
-  return clockTime(start, locale);
+  return clockTime(bin.start, locale, false, timeZone);
 }
 
-function showsTick(start: number, binMs: number, index: number, total: number, narrow: boolean): boolean {
+function showsTick(
+  bin: StatsBin,
+  binMs: number,
+  index: number,
+  total: number,
+  narrow: boolean,
+  timeZone?: string,
+): boolean {
   if (index <= 1 || index >= total - 2) return false;
-  const date = new Date(start);
   if (binMs >= 86_400_000) return index % (narrow ? 8 : 5) === 0;
+  const hour = hourInTimeZone(bin.start, timeZone);
   if (binMs >= 6 * 3_600_000) {
-    if (date.getHours() !== 0) return false;
+    if (hour !== 0) return false;
     return !narrow || Math.floor(index / 4) % 2 === 1;
   }
-  return date.getHours() % (narrow ? 8 : 6) === 0;
+  return hour % (narrow ? 8 : 6) === 0;
 }
 
 /** "Nov 23 00:00 – now" for hourly ranges, "Oct 25 – Nov 23" for days: the window the range covers. */
@@ -344,10 +355,14 @@ function windowText(stats: UsageStats, locale: string, t: Translate): string {
   const first = stats.bins[0];
   const last = stats.bins[stats.bins.length - 1];
   if (!first || !last) return "";
+  const tz = stats.timeZone;
   if (stats.binMs >= 86_400_000) {
-    return `${dayLabel(new Date(first.start), locale)} – ${dayLabel(new Date(last.end - 1), locale)}`;
+    const startDay = first.dayKey ? dayKeyLabel(first.dayKey, locale) : dayLabel(new Date(first.start), locale, tz);
+    const endDay = last.dayKey ? dayKeyLabel(last.dayKey, locale) : dayLabel(new Date(last.end - 1), locale, tz);
+    return `${startDay} – ${endDay}`;
   }
-  return t("stats.windowSince", { start: `${dayLabel(new Date(first.start), locale)} ${clockTime(first.start, locale)}` });
+  const startDay = first.dayKey ? dayKeyLabel(first.dayKey, locale) : dayLabel(new Date(first.start), locale, tz);
+  return t("stats.windowSince", { start: `${startDay} ${clockTime(first.start, locale, false, tz)}` });
 }
 
 const MetricChart = memo(function MetricChart({
@@ -394,11 +409,11 @@ const MetricChart = memo(function MetricChart({
     () =>
       bins.map(
         (entry) =>
-          `${binLabel(entry.start, entry.end, stats.binMs, locale)}: ${
+          `${binLabel(entry, stats.binMs, locale, stats.timeZone)}: ${
             entry.requests === 0 ? t("stats.noRequests") : metricText(entry, metric, locale, t)
           }`,
       ),
-    [bins, stats.binMs, metric, locale, t],
+    [bins, stats.binMs, stats.timeZone, metric, locale, t],
   );
   const chartHeight = 140;
   const plotTop = 8;
@@ -460,7 +475,7 @@ const MetricChart = memo(function MetricChart({
         </View>
         {bin ? (
           <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
-            {`${binLabel(bin.start, bin.end, stats.binMs, locale)}   `}
+            {`${binLabel(bin, stats.binMs, locale, stats.timeZone)}   `}
             <Text style={{ color: colors.foreground, fontWeight: "600", ...tabular }}>
               {bin.requests === 0 ? t("stats.noRequests") : metricText(bin, metric, locale, t)}
             </Text>
@@ -551,10 +566,17 @@ const MetricChart = memo(function MetricChart({
           <View style={{ flexDirection: "row", marginTop: space.xs, height: 16 }}>
             {bins.map((entry, index) => (
               <View key={entry.start} style={{ flex: 1, alignItems: "center" }}>
-                {showsTick(entry.start, stats.binMs, index, bins.length, compact || (plotWidth > 0 && plotWidth < 420)) ? (
+                {showsTick(
+                  entry,
+                  stats.binMs,
+                  index,
+                  bins.length,
+                  compact || (plotWidth > 0 && plotWidth < 420),
+                  stats.timeZone,
+                ) ? (
                   <View pointerEvents="none" style={{ position: "absolute", width: 76, alignItems: "center" }}>
                     <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-                      {tickLabel(entry.start, stats.binMs, locale)}
+                      {tickLabel(entry, stats.binMs, locale, stats.timeZone)}
                     </Text>
                   </View>
                 ) : null}
@@ -584,7 +606,7 @@ const MetricChart = memo(function MetricChart({
                 }}
               >
                 <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, marginBottom: 2 }}>
-                  {binLabel(tooltipBin.start, tooltipBin.end, stats.binMs, locale)}
+                  {binLabel(tooltipBin, stats.binMs, locale, stats.timeZone)}
                 </Text>
                 {tooltipBin.requests === 0 ? (
                   <Text style={{ ...font.small, color: colors.foreground }}>{t("stats.noRequests")}</Text>
@@ -1257,6 +1279,200 @@ const AccountTable = memo(function AccountTable({
 
 type TopConvSort = "cost" | "tokens" | "requests";
 
+function csvEscape(value: string | number | boolean | null | undefined): string {
+  const raw = value === null || value === undefined ? "" : String(value);
+  // Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR) on text fields before CSV quoting.
+  const safe = typeof value === "string" && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function buildConversationCsv(rows: readonly ConversationRequestRow[]): string {
+  const header = [
+    "timestamp",
+    "model",
+    "pricing_key",
+    "account",
+    "input_tokens",
+    "cached_tokens",
+    "output_tokens",
+    "long_context",
+    "priced",
+    "cost_usd",
+  ].join(",");
+  const lines = rows.map((row) =>
+    [
+      new Date(row.timestamp).toISOString(),
+      row.model,
+      row.pricingKey,
+      row.accountLabel ?? row.accountId ?? "",
+      row.input,
+      row.cached,
+      row.output,
+      row.longContext,
+      row.priced,
+      row.cost !== null ? row.cost.toFixed(6) : "",
+    ]
+      .map(csvEscape)
+      .join(","),
+  );
+  return [header, ...lines].join("\n");
+}
+
+function ConversationAuditDialog({
+  colors,
+  conversationId,
+  fallbackTitle,
+  locale,
+  onClose,
+}: {
+  colors: Colors;
+  conversationId: string;
+  fallbackTitle: string;
+  locale: string;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const readDetail = useRpc(conversationUsageDetailRpc);
+  const [showAll, setShowAll] = useState(false);
+  const query = useQuery({
+    queryKey: ["antigravity-accounts", "stats", "conversation-detail", conversationId],
+    queryFn: () => readDetail({ conversationId }),
+    staleTime: 15_000,
+  });
+  const detail = query.data;
+  const title = detail?.title ?? detail?.workspaceName ?? fallbackTitle;
+  const AUDIT_PREVIEW_LIMIT = 100;
+  const visibleRequests =
+    detail && !showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT
+      ? detail.requests.slice(0, AUDIT_PREVIEW_LIMIT)
+      : (detail?.requests ?? []);
+
+  return (
+    <Modal open title={t("stats.auditTitle", { title })} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <Modal.Content>
+        {query.isLoading ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.md }}>
+            <ActivityIndicator size="small" color={colors.accent} />
+            <Muted colors={colors}>{t("loading")}</Muted>
+          </View>
+        ) : query.error ? (
+          <Callout colors={colors} tone="danger" icon="CircleAlert" title={errorMessage(query.error)} />
+        ) : detail ? (
+          <View style={{ gap: space.md }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+              <Badge
+                colors={colors}
+                label={t("stats.readoutRequests", {
+                  count: detail.totals.requests,
+                  value: integer(detail.totals.requests, locale),
+                })}
+              />
+              <Badge
+                colors={colors}
+                label={t("stats.readoutTokens", {
+                  value: tokens(detail.totals.input + detail.totals.cached + detail.totals.output),
+                })}
+              />
+              <Badge
+                colors={colors}
+                tone={detail.totals.pricedRequests > 0 ? "accent" : "warning"}
+                label={detail.totals.pricedRequests > 0 ? usd(detail.totals.cost, locale) : t("pricing.unpriced")}
+              />
+              {detail.unpricedRequests > 0 ? (
+                <Badge
+                  colors={colors}
+                  tone="warning"
+                  label={t("stats.auditUnpricedCount", { count: detail.unpricedRequests })}
+                />
+              ) : null}
+            </View>
+
+            {detail.requests.length === 0 ? (
+              <Muted colors={colors}>{t("stats.empty")}</Muted>
+            ) : (
+              <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: space.xs }}>
+                {visibleRequests.map((row, idx) => (
+                  <View
+                    key={`${row.timestamp}-${idx}`}
+                    style={{
+                      paddingVertical: space.xs + 2,
+                      paddingHorizontal: space.sm,
+                      borderRadius: radius.md,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surface1,
+                      gap: 3,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                        {`${dayLabel(new Date(row.timestamp), locale, detail.timeZone)} ${clockTime(row.timestamp, locale, true, detail.timeZone)}`}
+                      </Text>
+                      <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.foreground, flex: 1 }}>
+                        {row.model}
+                      </Text>
+                      {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          ...font.caption,
+                          ...tabular,
+                          fontWeight: "600",
+                          color: row.priced ? colors.foreground : colors.statusWarning,
+                        }}
+                      >
+                        {row.priced && row.cost !== null ? usd(row.cost, locale) : t("pricing.unpriced")}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ ...font.caption, fontFamily: mono, color: colors.foregroundMuted }}>
+                      {[
+                        `${t("subagents.tokens.input")} ${tokens(row.input)}`,
+                        `${t("subagents.tokens.cached")} ${tokens(row.cached)}`,
+                        `${t("subagents.tokens.output")} ${tokens(row.output)}`,
+                        row.accountLabel ? displayLabel(row.accountLabel, t) : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  </View>
+                ))}
+                {!showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT ? (
+                  <Button
+                    colors={colors}
+                    size="sm"
+                    variant="secondary"
+                    label={t("stats.auditShowAll", { count: detail.requests.length })}
+                    onPress={() => setShowAll(true)}
+                  />
+                ) : null}
+              </ScrollView>
+            )}
+          </View>
+        ) : null}
+
+        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
+          {detail && detail.requests.length > 0 ? (
+            <Button
+              colors={colors}
+              size="sm"
+              variant="secondary"
+              icon="Copy"
+              label={t("stats.auditCopyCsv")}
+              onPress={() => {
+                void copyText(buildConversationCsv(detail.requests))
+                  .then(() => toast.show(t("stats.auditCsvCopied"), { variant: "success", durationMs: 2500 }))
+                  .catch((reason: unknown) => toast.error(errorMessage(reason)));
+              }}
+            />
+          ) : null}
+          <Button colors={colors} size="sm" variant="ghost" label={t("dialog.close")} onPress={onClose} />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
 const TopConversationsCard = memo(function TopConversationsCard({
   colors,
   conversations,
@@ -1264,6 +1480,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
   locale,
   compact,
   onOpenAgent,
+  onInspectConversation,
 }: {
   colors: Colors;
   conversations: readonly TopConversation[];
@@ -1271,6 +1488,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
   locale: string;
   compact: boolean;
   onOpenAgent?: (agentId: string) => void;
+  onInspectConversation(conv: TopConversation): void;
 }) {
   const { t } = useTranslation(messages);
   const [sortBy, setSortBy] = useState<TopConvSort>("cost");
@@ -1329,16 +1547,22 @@ const TopConversationsCard = memo(function TopConversationsCard({
             .join(" · ");
           const openable = Boolean(conv.agentId && onOpenAgent);
           return (
-            <View
+            <Pressable
               key={conv.conversationId}
-              style={{
+              accessibilityRole="button"
+              onPress={() => onInspectConversation(conv)}
+              style={(state) => ({
                 flexDirection: compact ? "column" : "row",
                 alignItems: compact ? "stretch" : "center",
                 gap: compact ? space.xs : space.md,
                 paddingVertical: space.sm + 2,
+                paddingHorizontal: space.xs,
+                marginHorizontal: -space.xs,
+                borderRadius: radius.md,
                 borderTopWidth: index === 0 ? 0 : 1,
                 borderTopColor: tint(colors.foreground, 0.06),
-              }}
+                backgroundColor: (state as PressState).hovered ? tint(colors.foreground, 0.04) : "transparent",
+              })}
             >
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
@@ -1367,7 +1591,10 @@ const TopConversationsCard = memo(function TopConversationsCard({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={t("dialog.agentsOpen")}
-                    onPress={() => onOpenAgent?.(conv.agentId!)}
+                    onPress={(event) => {
+                      event.stopPropagation?.();
+                      onOpenAgent?.(conv.agentId!);
+                    }}
                     style={(state) => ({
                       paddingHorizontal: space.sm,
                       height: 26,
@@ -1382,7 +1609,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
                   </Pressable>
                 ) : null}
               </View>
-            </View>
+            </Pressable>
           );
         })}
       </View>
@@ -1422,6 +1649,7 @@ export const UsageSection = memo(function UsageSection({
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>("tokens");
   const [pricingOpen, setPricingOpen] = useState<{ open: boolean; focusKey?: string | null }>({ open: false });
+  const [auditConv, setAuditConv] = useState<TopConversation | null>(null);
   const read = useRpc(usageStatsRpc);
   const query = useQuery({
     queryKey: ["antigravity-accounts", "stats", range, scope, accountId ?? "", selectedModel ?? ""],
@@ -1688,7 +1916,9 @@ export const UsageSection = memo(function UsageSection({
                   : stats?.hasCustomPricing
                     ? t("stats.costAvgCustom", { avg: usd(totals.costPerRequest, locale) })
                     : t("stats.costAvg", { avg: usd(totals.costPerRequest, locale) })
-                : " "
+                : totals && totals.requests > 0
+                  ? t("stats.costAllUnpriced")
+                  : " "
             }
           >
             <MiniColumns colors={colors} values={sparklines.cost} />
@@ -1775,6 +2005,7 @@ export const UsageSection = memo(function UsageSection({
                 locale={locale}
                 compact={compact || width < 640}
                 onOpenAgent={onOpenAgent}
+                onInspectConversation={setAuditConv}
               />
             ) : null}
           </>
@@ -1783,6 +2014,15 @@ export const UsageSection = memo(function UsageSection({
 
       {pricingOpen.open ? (
         <PricingDialog colors={colors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
+      ) : null}
+      {auditConv ? (
+        <ConversationAuditDialog
+          colors={colors}
+          conversationId={auditConv.conversationId}
+          fallbackTitle={auditConv.title ?? auditConv.workspaceName ?? auditConv.conversationId.slice(0, 8)}
+          locale={locale}
+          onClose={() => setAuditConv(null)}
+        />
       ) : null}
     </View>
   );

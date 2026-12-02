@@ -77,6 +77,19 @@ export default function contribute(client: PluginClientContext) {
     if (!running) return null;
     return <WorkspaceRowBadge icon="Bot" tone="info" label={t("subagents.workspaceBadge", { count: running })} />;
   }
+  function PendingQuestionsWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+    const { t } = useTranslation(messages);
+    const pendingByWs = useSyncExternalStore(observation.subscribe, observation.workspacePendingQuestions);
+    const entry = pendingByWs.get(workspaceId);
+    if (!entry) return null;
+    return (
+      <WorkspaceRowBadge
+        icon="CircleHelp"
+        tone="warning"
+        label={t("questions.workspaceBadge", { count: entry.count })}
+      />
+    );
+  }
 
   const cleanup = [
     client.addScreen({ id: "accounts", title, Component: Screen }),
@@ -87,6 +100,12 @@ export default function contribute(client: PluginClientContext) {
       title: messages.message("subagents.title"),
       icon: "Bot",
       Component: SubagentsWorkspaceBadge,
+    }),
+    client.addWorkspaceRowBadgeItem({
+      id: "pending-questions",
+      title: messages.message("questions.badgeTitle"),
+      icon: "CircleHelp",
+      Component: PendingQuestionsWorkspaceBadge,
     }),
     client.addCommandCenterItem({
       id: "accounts",
@@ -102,11 +121,40 @@ export default function contribute(client: PluginClientContext) {
       context: "global",
       onSelect: async ({ rpc }) => {
         try {
-          await rpc(refreshAccountsRpc, {});
+          await rpc(refreshAccountsRpc, { async: true });
           observation.notify(client.i18n.t(messages, "commandRefreshed"));
         } catch (error) {
           observation.notify(errorMessage(error));
         }
+      },
+    }),
+    client.addCommandCenterItem({
+      id: "jump-pending-question",
+      title: messages.message("questions.commandJump"),
+      icon: "CircleHelp",
+      context: "global",
+      onSelect: async ({ composers }) => {
+        const pending = observation.pendingQuestionAgents();
+        const first = pending[0];
+        if (!first) {
+          observation.notify(client.i18n.t(messages, "questions.commandNone"));
+          return;
+        }
+        const composer = composers({ agentId: first.agentId })[0];
+        if (composer) {
+          try {
+            await composer.focus();
+            return;
+          } catch {
+            // Fall through to toast notice.
+          }
+        }
+        observation.notify(
+          client.i18n.t(messages, "questions.commandFound", {
+            title: first.title?.trim() || first.agentId.slice(0, 12),
+            question: first.info.question,
+          }),
+        );
       },
     }),
     client.addCommandCenterItem({

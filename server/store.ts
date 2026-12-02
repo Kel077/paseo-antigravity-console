@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   SYSTEM_ACCOUNT_ID,
   backgroundRefreshModeSchema,
+  defaultAccountIdSchema,
   fallbackStrategySchema,
   orchestratorChoiceSchema,
 } from "../shared/contracts";
@@ -46,6 +47,8 @@ const storeSchema = z.object({
     })
     .default({ enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 }),
   backgroundRefresh: backgroundRefreshModeSchema.default("all"),
+  /** Optional per-workspace default account overrides keyed by workspaceId. */
+  workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
 });
 
 export type StoredAccount = z.infer<typeof storedAccountSchema>;
@@ -170,6 +173,18 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     warnings.push("backgroundRefresh was invalid and reset");
   }
 
+  const workspaceDefaults: Record<string, z.infer<typeof defaultAccountIdSchema>> = {};
+  if (src.workspaceDefaults && typeof src.workspaceDefaults === "object" && !Array.isArray(src.workspaceDefaults)) {
+    for (const [wsId, val] of Object.entries(src.workspaceDefaults as Record<string, unknown>)) {
+      if (!wsId.trim()) continue;
+      const parsed = defaultAccountIdSchema.safeParse(val);
+      if (parsed.success) workspaceDefaults[wsId] = parsed.data;
+      else warnings.push(`workspaceDefaults[${wsId}] was invalid and skipped`);
+    }
+  } else if (src.workspaceDefaults !== undefined) {
+    warnings.push("workspaceDefaults was invalid and reset");
+  }
+
   const normalized = storeSchema.parse({
     defaultAccountId: typeof src.defaultAccountId === "string" && src.defaultAccountId ? src.defaultAccountId : SYSTEM_ACCOUNT_ID,
     systemLabel: typeof src.systemLabel === "string" && src.systemLabel.trim() ? src.systemLabel : "System sign-in",
@@ -185,6 +200,7 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       preemptiveThreshold,
     },
     backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
+    workspaceDefaults,
   });
 
   if (warnings.length > 0) {
@@ -198,26 +214,112 @@ export class AccountStore {
   private data: StoreData = storeSchema.parse({});
   private loaded: Promise<void> | null = null;
   private loadComplete = false;
-  private unknownVersionError: Error | null = null;
+  private readOnlyError: Error | null = null;
   private writing: Promise<void> = Promise.resolve();
   private writeSeq = 0;
+  private readonly filePath: () => string;
+
+  constructor(filePath: () => string = storeFile) {
+    this.filePath = filePath;
+  }
+
+  private async writePrimaryAtomic(file: string, next: StoreData): Promise<void> {
+    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const temp = `${file}.${process.pid}.${Date.now()}.${++this.writeSeq}.tmp`;
+    await fs.writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    await fs.rename(temp, file);
+  }
+
+  private async tryRestoreBackup(file: string): Promise<"restored" | "missing" | "corrupt" | "io-error"> {
+    let bakRaw: string;
+    try {
+      bakRaw = await fs.readFile(`${file}.bak`, "utf8");
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === "ENOENT") return "missing";
+      // Backup exists (or cannot be inspected due to EACCES/EIO): never reset to writable empty state and overwrite it.
+      this.data = storeSchema.parse({});
+      this.readOnlyError = new Error(
+        `Could not read accounts.json.bak (${code ?? "I/O error"}). Accounts are read-only until file access is restored.`,
+      );
+      console.error("antigravity-accounts: could not read accounts.json.bak; entering read-only mode", error);
+      return "io-error";
+    }
+    try {
+      const restored = migrateLoadedStore(JSON.parse(bakRaw));
+      this.data = restored.data;
+      this.readOnlyError = restored.unknownVersionError;
+      if (!restored.unknownVersionError) {
+        // Persist restored backup back to the primary file so a subsequent restart without writes never sees ENOENT.
+        await this.writePrimaryAtomic(file, restored.data).catch((err) => {
+          console.error("antigravity-accounts: restored accounts.json.bak in memory but failed to rewrite accounts.json", err);
+        });
+      }
+      console.warn("antigravity-accounts: restored accounts.json from accounts.json.bak");
+      return "restored";
+    } catch (parseError) {
+      console.error("antigravity-accounts: accounts.json.bak could not be parsed", parseError);
+      return "corrupt";
+    }
+  }
 
   async load(): Promise<StoreData> {
     this.loaded ??= (async () => {
+      const file = this.filePath();
+      let raw: string;
       try {
-        const raw = await fs.readFile(storeFile(), "utf8");
-        const migrated = migrateLoadedStore(JSON.parse(raw));
-        this.data = migrated.data;
-        this.unknownVersionError = migrated.unknownVersionError;
+        raw = await fs.readFile(file, "utf8");
       } catch (error) {
         const code = (error as { code?: string }).code;
-        if (code !== "ENOENT") {
-          // Keep the unreadable file for inspection and start from defaults.
-          const backup = `${storeFile()}.unreadable-${Date.now()}`;
-          await fs.rename(storeFile(), backup).catch(() => undefined);
-          console.error(`antigravity-accounts: could not read accounts.json, moved it to ${backup}`, error);
+        if (code === "ENOENT") {
+          const restored = await this.tryRestoreBackup(file);
+          if (restored === "restored" || restored === "io-error") {
+            this.loadComplete = true;
+            return;
+          }
+          this.data = storeSchema.parse({});
+          this.readOnlyError = null;
+          this.loadComplete = true;
+          return;
         }
+        // Transient/permission I/O failure: NEVER rename or allow overwriting the existing index.
         this.data = storeSchema.parse({});
+        this.readOnlyError = new Error(
+          `Could not read accounts.json (${code ?? "I/O error"}). Accounts are read-only until file access is restored.`,
+        );
+        console.error("antigravity-accounts: could not read accounts.json; entering read-only mode", error);
+        this.loadComplete = true;
+        return;
+      }
+
+      try {
+        const migrated = migrateLoadedStore(JSON.parse(raw));
+        this.data = migrated.data;
+        this.readOnlyError = migrated.unknownVersionError;
+      } catch (parseError) {
+        const backup = `${file}.corrupt-${Date.now()}`;
+        let backedUp = false;
+        try {
+          await fs.rename(file, backup);
+          backedUp = true;
+          console.error(`antigravity-accounts: accounts.json was corrupted, moved to ${backup}`, parseError);
+        } catch (renameError) {
+          console.error("antigravity-accounts: accounts.json was corrupted and backup rename failed; entering read-only mode", renameError);
+        }
+        if (!backedUp) {
+          this.data = storeSchema.parse({});
+          this.readOnlyError = new Error(
+            "accounts.json is corrupted and could not be backed up. Accounts are read-only until fixed manually.",
+          );
+          this.loadComplete = true;
+          return;
+        }
+        // Try restoring from the last known-good rotating backup and persisting it before resetting to empty.
+        const restored = await this.tryRestoreBackup(file);
+        if (restored !== "restored" && restored !== "io-error") {
+          this.data = storeSchema.parse({});
+          this.readOnlyError = null;
+        }
       }
       this.loadComplete = true;
     })();
@@ -226,15 +328,15 @@ export class AccountStore {
   }
 
   assertWritable(): void {
-    if (this.unknownVersionError) throw this.unknownVersionError;
+    if (this.readOnlyError) throw this.readOnlyError;
   }
 
   readOnlyReason(): string | null {
-    return this.unknownVersionError?.message ?? null;
+    return this.readOnlyError?.message ?? null;
   }
 
   isWritable(): boolean {
-    return this.loadComplete && this.unknownVersionError === null;
+    return this.loadComplete && this.readOnlyError === null;
   }
 
   readonlyData(): Readonly<StoreData> {
@@ -254,11 +356,19 @@ export class AccountStore {
     await this.load();
     this.assertWritable();
     const run = this.writing.then(async () => {
+      this.assertWritable();
       const draft = structuredClone(this.data);
       const result = change(draft);
       const next = storeSchema.parse(draft);
-      const file = storeFile();
+      const file = this.filePath();
       await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+      // Keep a rotating backup of the previous valid index before replacing it.
+      const bakTemp = `${file}.bak.${process.pid}.${++this.writeSeq}.tmp`;
+      await fs
+        .copyFile(file, bakTemp)
+        .then(() => fs.chmod(bakTemp, 0o600).catch(() => undefined))
+        .then(() => fs.rename(bakTemp, `${file}.bak`))
+        .catch(() => fs.rm(bakTemp, { force: true }).catch(() => undefined));
       const temp = `${file}.${process.pid}.${Date.now()}.${++this.writeSeq}.tmp`;
       await fs.writeFile(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
       await fs.rename(temp, file);

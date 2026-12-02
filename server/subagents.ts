@@ -6,6 +6,8 @@ import { deflateRaw, inflateRaw } from "node:zlib";
 import { StringDecoder } from "node:string_decoder";
 import {
   parseUpdateStepsInput,
+  type ArtifactKind,
+  type PendingQuestionInfo,
   type SubagentArtifactInfo,
   type SubagentDetail,
   type SubagentList,
@@ -14,7 +16,18 @@ import {
   type TaskSnapshot,
   type TranscriptEntry,
 } from "../shared/contracts";
-import { decodeTextPrefix, readSafeRelativeFile, scanBrainFiles, spend, splitArtifactPath, withSafeRelativeFile, type ScanBudget } from "./artifacts";
+import {
+  IMAGE_MIME,
+  MAX_IMAGE_BYTES,
+  classifyArtifactKind,
+  decodeTextPrefix,
+  readSafeRelativeFile,
+  scanBrainFiles,
+  spend,
+  splitArtifactPath,
+  withSafeRelativeFile,
+  type ScanBudget,
+} from "./artifacts";
 import { readTranscriptHeadFromHandle } from "./transcriptHead";
 import type { ContextReader } from "./context";
 import { REAL_CLI_DIR } from "./paths";
@@ -78,6 +91,8 @@ interface Child {
   swarmState?: string | null;
   /** True when `agy`'s own `.system_generated/swarm/members.json` or `.system_generated/subagents/<id>.json` lists it. */
   verifiedByDisk?: boolean;
+  /** File modification time of the on-disk descriptor so workers that never write a transcript still time out cleanly. */
+  descriptorMtimeMs?: number;
 }
 
 export interface SwarmAddedWorker {
@@ -93,6 +108,7 @@ export interface SwarmMemberInfo {
   model: string | null;
   killed: boolean;
   state: string | null;
+  mtimeMs?: number;
 }
 
 export interface DiskSubagentDescriptor {
@@ -100,6 +116,7 @@ export interface DiskSubagentDescriptor {
   role: string | null;
   type: string | null;
   killed: boolean;
+  mtimeMs?: number;
 }
 
 interface CachedLog {
@@ -313,7 +330,11 @@ async function readSwarmMembers(conversationId: string, budget?: ScanBudget): Pr
       { allowDotSegments: true, rejectIfTooLarge: true },
     );
     if (raw.tooLarge) return new Map();
-    return parseSwarmMembersJson(raw.buffer.toString("utf8"), conversationId);
+    const parsed = parseSwarmMembersJson(raw.buffer.toString("utf8"), conversationId);
+    if (raw.mtimeMs) {
+      for (const entry of parsed.values()) entry.mtimeMs = raw.mtimeMs;
+    }
+    return parsed;
   } catch {
     return new Map();
   }
@@ -345,17 +366,24 @@ async function readSwarmPlanTasks(conversationId: string, budget?: ScanBudget): 
 async function readSubagentDescriptors(conversationId: string, budget?: ScanBudget): Promise<Map<string, DiskSubagentDescriptor>> {
   const result = new Map<string, DiskSubagentDescriptor>();
   if (budget && !spend(budget, "dirsLeft")) return result;
-  const entries = await fs.opendir(subagentsDir(conversationId)).catch(() => null);
+  const dir = subagentsDir(conversationId);
+  const entries = await fs.opendir(dir).catch(() => null);
   if (!entries) return result;
-  let reads = 0;
+  const candidates: Array<{ name: string; mtimeMs: number }> = [];
   for await (const { name } of entries) {
-    if (reads >= 64) break;
     if (budget && (!spend(budget, "entriesLeft") || budget.lstatsLeft < 80)) break;
     if (!name.endsWith(".json")) continue;
     const stem = name.slice(0, -5);
     if (!UUID.test(stem)) continue;
+    const stat = await fs.lstat(path.join(dir, name)).catch(() => null);
+    if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+    candidates.push({ name, mtimeMs: stat.mtimeMs });
+    if (candidates.length >= 2000) break;
+  }
+  // Keep newest descriptors first when a long-lived session accumulates many subagents.
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const { name } of candidates.slice(0, 64)) {
     if (budget && !spend(budget, "lstatsLeft", 12)) break;
-    reads += 1;
     try {
       const raw = await readSafeRelativeFile(
         brainDir(conversationId),
@@ -365,7 +393,10 @@ async function readSubagentDescriptors(conversationId: string, budget?: ScanBudg
       );
       if (raw.tooLarge) continue;
       const descriptor = parseSubagentDescriptorJson(raw.buffer.toString("utf8"), conversationId);
-      if (descriptor) result.set(descriptor.id.toLowerCase(), descriptor);
+      if (descriptor) {
+        if (raw.mtimeMs) descriptor.mtimeMs = raw.mtimeMs;
+        result.set(descriptor.id.toLowerCase(), descriptor);
+      }
     } catch {
       // Skip unreadable descriptor.
     }
@@ -514,15 +545,34 @@ function parseTime(iso: string | null | undefined): number {
 
 /** Lists user-facing artifact files saved directly under a subagent's brain directory. */
 async function listArtifacts(conversationId: string): Promise<SubagentArtifactInfo[]> {
-  const files = await scanBrainFiles(conversationId, "subagent", null, 40);
+  const { files } = await scanBrainFiles(conversationId, "subagent", null, 40);
   return files.map(({ path, name, size, updatedAt, kind }) => ({
     path, name, size, updatedAt, isMarkdown: kind === "markdown",
   }));
 }
 
+export type ConversationCostLookup = (
+  conversationId: string,
+) => Promise<{ cost: number | null; pricedRequests: number; unpricedRequests: number } | null>;
+
+interface CachedInboxFile {
+  mtimeMs: number;
+  size: number;
+  sender: string | null;
+  at: string | null;
+  content: string;
+}
+
 export class SubagentReader {
   private readonly logs = new Map<string, PackedLog>();
-  private readonly listCache = new Map<string, { at: number; value: SubagentList }>();
+  private readonly listCache = new Map<string, { at: number; hasCost: boolean; value: SubagentList }>();
+  private readonly inboxCache = new Map<string, { dirMtimeMs: number; files: Map<string, CachedInboxFile> }>();
+  private readonly verifiedChildCache = new Map<string, { at: number; dev: number; ino: number; verified: boolean }>();
+  private readonly pendingQuestionCache = new Map<
+    string,
+    { file: string; dev: number; ino: number; mtimeMs: number; size: number; value: PendingQuestionInfo | null }
+  >();
+  private readonly firstSeenDescriptor = new Map<string, number>();
   private disposed = false;
   private readonly agentGen = new Map<string, number>();
   private readonly inFlightCount = new Map<string, number>();
@@ -531,9 +581,12 @@ export class SubagentReader {
   private readonly appliedTaskSeq = new Map<string, number>();
   private readonly latestRoot = new Map<string, { seq: number; file: string }>();
 
-  constructor(private readonly agents: ContextReader) {}
+  constructor(
+    private readonly agents: ContextReader,
+    private readonly costLookup?: ConversationCostLookup,
+  ) {}
 
-  private rememberList(agentId: string, entry: { at: number; value: SubagentList }): void {
+  private rememberList(agentId: string, entry: { at: number; hasCost: boolean; value: SubagentList }): void {
     this.listCache.delete(agentId);
     this.listCache.set(agentId, entry);
     if (this.listCache.size > MAX_LIST_CACHE) {
@@ -676,7 +729,14 @@ export class SubagentReader {
               const action = argText(call, "action");
               if (action === "kill") {
                 const name = argText(call, "name");
-                if (name) killedNames.set(name.toLowerCase(), at);
+                if (name) {
+                  const keyName = name.toLowerCase();
+                  // Bind kill to the currently active worker ID for this roster name so a later re-spawned
+                  // worker sharing the same name is never falsely marked killed.
+                  const existingId = idByRosterName.get(keyName);
+                  if (existingId) killed.set(existingId, at);
+                  else killedNames.set(keyName, at);
+                }
               }
             }
           }
@@ -758,6 +818,7 @@ export class SubagentReader {
       const existing = byId.get(key);
       if (existing) {
         existing.verifiedByDisk = true;
+        if (member.mtimeMs) existing.descriptorMtimeMs = member.mtimeMs;
         existing.role ??= member.role;
         existing.type ??= "swarm";
         existing.model ??= member.model;
@@ -774,6 +835,7 @@ export class SubagentReader {
           killedAt: member.killed ? "" : null,
           swarmState: member.state,
           verifiedByDisk: true,
+          descriptorMtimeMs: member.mtimeMs,
         };
         byId.set(key, child);
         found.push(child);
@@ -785,6 +847,7 @@ export class SubagentReader {
       const existing = byId.get(key);
       if (existing) {
         existing.verifiedByDisk = true;
+        if (desc.mtimeMs) existing.descriptorMtimeMs = desc.mtimeMs;
         existing.role ??= desc.role;
         existing.type ??= desc.type;
         if (desc.killed && existing.killedAt === null) existing.killedAt = "";
@@ -796,6 +859,7 @@ export class SubagentReader {
           task: "",
           killedAt: desc.killed ? "" : null,
           verifiedByDisk: true,
+          descriptorMtimeMs: desc.mtimeMs,
         };
         byId.set(key, child);
         found.push(child);
@@ -810,9 +874,6 @@ export class SubagentReader {
     for (const child of found) {
       const key = child.id.toLowerCase();
       if (killed.has(key)) child.killedAt = killed.get(key) ?? "";
-      else if (child.role && killedNames.has(child.role.toLowerCase())) {
-        child.killedAt = killedNames.get(child.role.toLowerCase()) ?? "";
-      }
       const entry = listed.get(key);
       child.role ??= entry?.role ?? null;
       child.type ??= entry?.type ?? null;
@@ -820,17 +881,47 @@ export class SubagentReader {
     return found;
   }
 
-  /** Messages a conversation received, by sender. */
+  /** Messages a conversation received, by sender (incrementally cached by file mtime & size). */
   private async reports(conversationId: string, budget?: ScanBudget): Promise<Map<string, { at: string | null; content: string }>> {
     const result = new Map<string, { at: string | null; content: string }>();
     const dir = inboxDir(conversationId);
+    const dirStat = await fs.stat(dir).catch(() => null);
+    if (!dirStat?.isDirectory()) {
+      this.inboxCache.delete(conversationId);
+      return result;
+    }
+    const cachedInbox = this.inboxCache.get(conversationId);
+    if (cachedInbox && cachedInbox.dirMtimeMs === dirStat.mtimeMs) {
+      for (const file of cachedInbox.files.values()) {
+        if (!file.sender) continue;
+        const prev = result.get(file.sender);
+        if (!prev || (file.at && (!prev.at || file.at > prev.at))) {
+          result.set(file.sender, { at: file.at, content: file.content });
+        }
+      }
+      return result;
+    }
     if (budget && !spend(budget, "dirsLeft")) return result;
     const entries = await fs.opendir(dir).catch(() => null);
     if (!entries) return result;
+    const nextFiles = new Map<string, CachedInboxFile>();
     let reads = 0;
     for await (const { name } of entries) {
-      if (budget && (!spend(budget, "entriesLeft") || reads >= 2 || budget.lstatsLeft < 80)) break;
+      if (budget && (!spend(budget, "entriesLeft") || reads >= 8 || budget.lstatsLeft < 80)) break;
       if (!name.endsWith(".json") || name === "read.json") continue;
+      const stat = await fs.lstat(path.join(dir, name)).catch(() => null);
+      if (!stat?.isFile() || stat.isSymbolicLink()) continue;
+      const prevCached = cachedInbox?.files.get(name);
+      if (prevCached && prevCached.mtimeMs === stat.mtimeMs && prevCached.size === stat.size) {
+        nextFiles.set(name, prevCached);
+        if (prevCached.sender) {
+          const prev = result.get(prevCached.sender);
+          if (!prev || (prevCached.at && (!prev.at || prevCached.at > prev.at))) {
+            result.set(prevCached.sender, { at: prevCached.at, content: prevCached.content });
+          }
+        }
+        continue;
+      }
       if (budget && !spend(budget, "lstatsLeft", 12)) break;
       reads++;
       try {
@@ -842,14 +933,27 @@ export class SubagentReader {
           timestamp?: unknown;
           content?: unknown;
         };
-        if (typeof message.sender !== "string" || typeof message.content !== "string") continue;
+        const sender = typeof message.sender === "string" && typeof message.content === "string" ? message.sender : null;
         const at = typeof message.timestamp === "string" ? message.timestamp : null;
-        const previous = result.get(message.sender);
-        if (!previous || (at && (!previous.at || at > previous.at))) {
-          result.set(message.sender, { at, content: message.content });
+        const content = typeof message.content === "string" ? message.content : "";
+        nextFiles.set(name, { mtimeMs: stat.mtimeMs, size: stat.size, sender, at, content });
+        if (sender) {
+          const previous = result.get(sender);
+          if (!previous || (at && (!previous.at || at > previous.at))) {
+            result.set(sender, { at, content });
+          }
         }
       } catch {
         // Not a message file.
+      }
+    }
+    if (!budget) {
+      this.inboxCache.delete(conversationId);
+      this.inboxCache.set(conversationId, { dirMtimeMs: dirStat.mtimeMs, files: nextFiles });
+      while (this.inboxCache.size > 100) {
+        const oldest = this.inboxCache.keys().next().value;
+        if (oldest) this.inboxCache.delete(oldest);
+        else break;
       }
     }
     return result;
@@ -862,6 +966,7 @@ export class SubagentReader {
     reported: { at: string | null; content: string } | undefined,
     parentClosed: boolean,
     log: { rows: Row[]; mtimeMs: number },
+    skipCost = false,
   ): Promise<SubagentSummary> {
     const rows = log?.rows ?? [];
     let tools = 0;
@@ -930,6 +1035,8 @@ export class SubagentReader {
     const firstSysMsg = messageBody(rows.find((row) => row.type === "SYSTEM_MESSAGE")?.content ?? "");
     const isSwarmNudge = /^\[swarm\]\s+new board message/i.test(firstSysMsg);
     const task = oneLine(isSwarmNudge ? child.task || firstSysMsg : firstSysMsg || child.task, 600);
+    // Compute authoritative per-request API cost when requested (skipped on lightweight count/artifact scans).
+    const costInfo = !skipCost && this.costLookup ? await this.costLookup(child.id).catch(() => null) : null;
     return {
       id: child.id,
       parentId,
@@ -950,6 +1057,13 @@ export class SubagentReader {
       startedAt: rows[0]?.created_at ?? null,
       updatedAt,
       reportedAt: reportedCurrentTurn ? (reported?.at ?? null) : null,
+      ...(costInfo
+        ? {
+            estimatedCostUsd: costInfo.cost,
+            pricedRequests: costInfo.pricedRequests,
+            unpricedRequests: costInfo.unpricedRequests,
+          }
+        : {}),
     };
   }
 
@@ -964,6 +1078,7 @@ export class SubagentReader {
     knownLog?: { rows: Row[]; mtimeMs: number },
     visited: Set<string> = new Set([conversationId.toLowerCase()]),
     diskVerifiedParent = false,
+    skipCost = false,
   ): Promise<void> {
     if (depth > MAX_DEPTH || !isCurrent()) return;
     if (!knownLog && budget && !spend(budget, "lstatsLeft", 12)) return;
@@ -984,9 +1099,22 @@ export class SubagentReader {
         // while still rejecting any existing transcript that failed ownership verification.
         const exists = await fs.lstat(logPath(child.id)).then(() => true, () => false);
         if (exists) continue;
-        own = { rows: [], mtimeMs: Date.now() };
+        // Use the descriptor mtime (or first-observed timestamp) instead of Date.now() so failed workers expire after STALE_MS.
+        let mtimeMs = child.descriptorMtimeMs;
+        if (!mtimeMs) {
+          mtimeMs = this.firstSeenDescriptor.get(key);
+          if (!mtimeMs) {
+            mtimeMs = Date.now();
+            this.firstSeenDescriptor.set(key, mtimeMs);
+            if (this.firstSeenDescriptor.size > 500) {
+              const oldest = this.firstSeenDescriptor.keys().next().value;
+              if (oldest) this.firstSeenDescriptor.delete(oldest);
+            }
+          }
+        }
+        own = { rows: [], mtimeMs };
       }
-      const summary = await this.summarize(child, conversationId, depth, inbox.get(child.id), parentClosed, own);
+      const summary = await this.summarize(child, conversationId, depth, inbox.get(child.id), parentClosed, own, skipCost);
       out.push(summary);
       await this.collect(
         child.id,
@@ -999,37 +1127,44 @@ export class SubagentReader {
         own,
         visited,
         Boolean(child.verifiedByDisk),
+        skipCost,
       );
     }
   }
 
   async list(paseo: PaseoApi, agentId: string,
-    options?: ScanBudget | { budget?: ScanBudget; expectedConversationId?: string }): Promise<SubagentList> {
+    options?: ScanBudget | { budget?: ScanBudget; expectedConversationId?: string; skipCost?: boolean }): Promise<SubagentList> {
     if (this.disposed) return { conversationId: null, subagents: [] };
-    const { budget, expectedConversationId } = options && "dirsLeft" in options ? { budget: options } : options ?? {};
+    const { budget, expectedConversationId, skipCost = false } =
+      options && "dirsLeft" in options ? { budget: options } : options ?? {};
     const gen = this.begin(agentId);
     try {
-      const info = await this.agents.conversationOf(paseo, agentId, { fresh: true });
+      const info = await this.agents.conversationOf(paseo, agentId);
       const conversationId = info?.conversationId ?? null;
       if (this.disposed || this.agentGen.get(agentId) !== gen ||
           (expectedConversationId && expectedConversationId !== conversationId)) {
         return { conversationId, subagents: [] };
       }
       const cached = this.listCache.get(agentId);
-      if (cached && cached.value.conversationId === conversationId && Date.now() - cached.at < 1500) {
+      if (cached && cached.value.conversationId === conversationId && Date.now() - cached.at < 2500 && (skipCost || cached.hasCost)) {
         this.rememberList(agentId, cached);
         return cached.value;
       }
-      if (cached) this.listCache.delete(agentId);
+      if (cached && (!skipCost || Date.now() - cached.at >= 2500)) this.listCache.delete(agentId);
       const value: SubagentList = { conversationId, subagents: [] };
       if (conversationId && info) {
         await this.collect(conversationId, 1, info.closed, value.subagents, undefined,
-          () => !this.disposed && this.agentGen.get(agentId) === gen, budget);
-        const latest = await this.agents.conversationOf(paseo, agentId, { fresh: true });
+          () => !this.disposed && this.agentGen.get(agentId) === gen, budget, undefined, new Set([conversationId.toLowerCase()]), false, skipCost);
+        const latest = await this.agents.conversationOf(paseo, agentId);
         if (latest?.conversationId !== conversationId) return { conversationId: latest?.conversationId ?? null, subagents: [] };
       }
       if (this.disposed || this.agentGen.get(agentId) !== gen) return { conversationId: null, subagents: [] };
-      if (!budget) this.rememberList(agentId, { at: Date.now(), value });
+      if (!budget) {
+        const currentCached = this.listCache.get(agentId);
+        if (!skipCost || !currentCached?.hasCost || Date.now() - currentCached.at >= 2500) {
+          this.rememberList(agentId, { at: Date.now(), hasCost: !skipCost, value });
+        }
+      }
       return value;
     } finally {
       this.end(agentId);
@@ -1056,7 +1191,7 @@ export class SubagentReader {
     const result: Record<string, { total: number; running: number }> = {};
     await Promise.all(
       [...new Set(agentIds)].map(async (agentId) => {
-        const list = await this.list(paseo, agentId).catch(() => null);
+        const list = await this.list(paseo, agentId, { skipCost: true }).catch(() => null);
         if (!list) return;
         result[agentId] = {
           total: list.subagents.length,
@@ -1074,21 +1209,35 @@ export class SubagentReader {
    */
   async isVerifiedChild(paseo: PaseoApi, agentId: string, childId: string, budget?: ScanBudget,
     expectedRootId?: string, knownList?: SubagentList): Promise<boolean> {
-    const rootId = (await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId;
-    if (!rootId || childId === rootId || (expectedRootId && expectedRootId !== rootId)) return false;
+    const rootId = (await this.agents.conversationOf(paseo, agentId))?.conversationId;
+    if (!rootId || childId.toLowerCase() === rootId.toLowerCase() || (expectedRootId && expectedRootId.toLowerCase() !== rootId.toLowerCase())) return false;
     const list = knownList ?? await this.list(paseo, agentId, { budget, expectedConversationId: rootId });
-    if (list.conversationId !== rootId) return false;
-    const byId = new Map(list.subagents.map((sub) => [sub.id, sub]));
-    let cursor = childId;
+    if (!list.conversationId || list.conversationId.toLowerCase() !== rootId.toLowerCase()) return false;
+    const byId = new Map(list.subagents.map((sub) => [sub.id.toLowerCase(), sub]));
+    let cursor = childId.toLowerCase();
+    const rootLower = rootId.toLowerCase();
     const chain: SubagentSummary[] = [];
-    while (cursor !== rootId) {
+    while (cursor !== rootLower) {
       if (chain.length >= MAX_DEPTH) return false;
       const entry = byId.get(cursor);
       if (!entry) return false;
       chain.push(entry);
-      cursor = entry.parentId;
+      cursor = entry.parentId.toLowerCase();
     }
     for (const entry of chain.reverse()) {
+      const cacheKey = `${entry.parentId.toLowerCase()}:${entry.id.toLowerCase()}`;
+      const stat = await fs.lstat(logPath(entry.id)).catch(() => null);
+      const cached = this.verifiedChildCache.get(cacheKey);
+      if (
+        cached &&
+        stat?.isFile() &&
+        Date.now() - cached.at < 5000 &&
+        cached.dev === stat.dev &&
+        cached.ino === stat.ino
+      ) {
+        if (!cached.verified) return false;
+        continue;
+      }
       if (budget && !spend(budget, "lstatsLeft", 12)) return false;
       const diskVerified = await hasDiskChildRecord(entry.parentId, entry.id, budget);
       let verified = false;
@@ -1104,9 +1253,16 @@ export class SubagentReader {
           verified = true;
         }
       }
+      if (stat?.isFile()) {
+        this.verifiedChildCache.set(cacheKey, { at: Date.now(), dev: stat.dev, ino: stat.ino, verified });
+        if (this.verifiedChildCache.size > 400) {
+          const oldest = this.verifiedChildCache.keys().next().value;
+          if (oldest) this.verifiedChildCache.delete(oldest);
+        }
+      }
       if (!verified) return false;
     }
-    return (await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId === rootId;
+    return (await this.agents.conversationOf(paseo, agentId))?.conversationId?.toLowerCase() === rootLower;
   }
 
   private async latestTask(paseo: PaseoApi, agentId: string): Promise<TaskSnapshot | null | undefined> {
@@ -1122,7 +1278,7 @@ export class SubagentReader {
       return !root || root.seq <= seq || root.file === targetFile;
     };
     try {
-      const info = await this.agents.conversationOf(paseo, agentId, { fresh: true });
+      const info = await this.agents.conversationOf(paseo, agentId);
       if (!current() || !info) return undefined;
       if (!info.conversationId) {
         const previous = canApply() ? this.taskLogs.get(agentId) : atStart;
@@ -1163,8 +1319,18 @@ export class SubagentReader {
             const finishTail = await scanRows(handle, scanFrom, before.size, (row, lineStart) => {
               const updateStepsCalls = row.tool_calls?.map(call =>
                 call.name === "update_steps" ? parseUpdateStepsInput(call.args) : undefined);
+              // Cap previousVersion depth so long-running sessions never retain unbounded step history.
+              const prev = steps.get(row.step_index);
+              let depth = 0;
+              for (let cur = prev; cur; cur = cur.previousVersion) {
+                depth += 1;
+                if (depth >= 8) {
+                  cur.previousVersion = undefined;
+                  break;
+                }
+              }
               steps.set(row.step_index, { step_index: row.step_index, type: row.type, status: row.status,
-                lineStart, updateStepsCalls, previousVersion: steps.get(row.step_index) });
+                lineStart, updateStepsCalls, previousVersion: prev });
             }, cursor);
             const after = await handle.stat();
             if (before.ino !== after.ino || before.dev !== after.dev || after.size < cursor.offset) return undefined;
@@ -1182,8 +1348,13 @@ export class SubagentReader {
             const unavailable = result.kind === "none" && latest !== null;
             if (canApply(file)) {
               this.appliedTaskSeq.set(agentId, seq);
+              this.taskLogs.delete(agentId);
               this.taskLogs.set(agentId, { ...cursor, file, ino: before.ino, dev: before.dev,
                 mtimeMs: before.mtimeMs, steps, earliestMutableOffset, latest, cleared, unavailable });
+              if (this.taskLogs.size > 250) {
+                const oldest = this.taskLogs.keys().next().value;
+                if (oldest) this.taskLogs.delete(oldest);
+              }
             }
             return unavailable ? undefined : latest;
           });
@@ -1215,12 +1386,113 @@ export class SubagentReader {
     return { tasks, unavailable };
   }
 
-  async detail(paseo: PaseoApi, agentId: string, subagentId: string): Promise<SubagentDetail> {
+  /** Detects unanswered `ask_question` tool calls sitting at the tail of active Antigravity transcripts. */
+  async pendingQuestions(
+    paseo: PaseoApi,
+    agentIds: readonly string[],
+  ): Promise<Record<string, PendingQuestionInfo | null>> {
+    const pending: Record<string, PendingQuestionInfo | null> = Object.create(null);
+    await Promise.all(
+      [...new Set(agentIds)].map(async (agentId) => {
+        const info = await this.agents.conversationOf(paseo, agentId).catch(() => null);
+        if (!info?.conversationId || info.closed) {
+          this.pendingQuestionCache.delete(agentId);
+          pending[agentId] = null;
+          return;
+        }
+        const file = logPath(info.conversationId);
+        const stat = await fs.stat(file).catch(() => null);
+        if (!stat?.isFile()) {
+          this.pendingQuestionCache.delete(agentId);
+          pending[agentId] = null;
+          return;
+        }
+        const cached = this.pendingQuestionCache.get(agentId);
+        if (
+          cached &&
+          cached.file === file &&
+          cached.dev === stat.dev &&
+          cached.ino === stat.ino &&
+          cached.mtimeMs === stat.mtimeMs &&
+          cached.size === stat.size
+        ) {
+          pending[agentId] = cached.value;
+          return;
+        }
+        const log = await this.rows(info.conversationId).catch(() => null);
+        // Never cache transient transcript read failures as "no pending question"; allow the next poll to retry.
+        if (!log) {
+          pending[agentId] = null;
+          return;
+        }
+        const rows = log.rows;
+        if (!rows.length) {
+          this.pendingQuestionCache.set(agentId, {
+            file,
+            dev: stat.dev,
+            ino: stat.ino,
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            value: null,
+          });
+          pending[agentId] = null;
+          return;
+        }
+        let found: PendingQuestionInfo | null = null;
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          const row = rows[i]!;
+          if (row.type === "USER_INPUT") break;
+          if (row.type === "GENERIC" && row.status === "DONE") {
+            // A non-empty completed ask_question tool output settles the question.
+            const content = (row.content ?? "").trim();
+            if (content) break;
+          }
+          if (row.type === "PLANNER_RESPONSE") {
+            const call = (row.tool_calls ?? []).find((entry) => entry.name === "ask_question");
+            if (call) {
+              const rawQuestions = argValue(call.args?.questions);
+              const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
+              const first = questions[0] && typeof questions[0] === "object" ? (questions[0] as { question?: unknown }).question : null;
+              const questionText = typeof first === "string" && first.trim() ? oneLine(first.trim(), 120) : "Waiting for answer";
+              found = {
+                callId: `step-${row.step_index}`,
+                question: questionText,
+                count: Math.max(1, questions.length),
+              };
+            }
+            break;
+          }
+        }
+        this.pendingQuestionCache.set(agentId, {
+          file,
+          dev: stat.dev,
+          ino: stat.ino,
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          value: found,
+        });
+        while (this.pendingQuestionCache.size > 250) {
+          const oldest = this.pendingQuestionCache.keys().next().value;
+          if (oldest) this.pendingQuestionCache.delete(oldest);
+          else break;
+        }
+        pending[agentId] = found;
+      }),
+    );
+    return pending;
+  }
+
+  async detail(
+    paseo: PaseoApi,
+    agentId: string,
+    subagentId: string,
+    options?: { full?: boolean },
+  ): Promise<SubagentDetail> {
     const list = await this.list(paseo, agentId);
     const summary = list.subagents.find((subagent) => subagent.id === subagentId) ?? null;
     // Only conversations this agent created can be read through it.
     if (!summary || !list.conversationId || !await this.isVerifiedChild(paseo, agentId, subagentId, undefined, list.conversationId, list)) {
-      return { summary: null, entries: [], report: null, artifacts: [], truncated: false };
+      return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
     }
     const diskVerified = await hasDiskChildRecord(summary.parentId, subagentId);
     const [log, inbox, artifacts] = await Promise.all([
@@ -1228,8 +1500,8 @@ export class SubagentReader {
       this.reports(summary.parentId),
       listArtifacts(subagentId),
     ]);
-    if ((await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId !== list.conversationId) {
-      return { summary: null, entries: [], report: null, artifacts: [], truncated: false };
+    if ((await this.agents.conversationOf(paseo, agentId))?.conversationId !== list.conversationId) {
+      return { summary: null, entries: [], report: null, artifacts: [], truncated: false, totalEntries: 0 };
     }
     const rows = log?.rows ?? [];
     const entries: TranscriptEntry[] = [];
@@ -1299,41 +1571,97 @@ export class SubagentReader {
       }
     }
     const full = inbox.get(subagentId)?.content ?? null;
-    const truncated = entries.length > MAX_ENTRIES;
+    const limit = options?.full ? 5000 : MAX_ENTRIES;
+    const truncated = entries.length > limit;
     const task = entries[0]?.kind === "task" ? entries[0] : null;
     return {
       summary,
       // Keep the task when only the latest steps fit.
-      entries: truncated ? [...(task ? [task] : []), ...entries.slice(-(MAX_ENTRIES - 1))] : entries,
+      entries: truncated ? [...(task ? [task] : []), ...entries.slice(-(limit - 1))] : entries,
       report: full ?? report ?? swarmReport,
       artifacts,
       truncated,
+      totalEntries: entries.length,
     };
   }
 
-  /** Reads a text artifact written by a subagent inside its own brain folder (never follows symlinks). */
+  /** Reads an artifact written by a subagent inside its own brain folder (never follows symlinks). */
   async artifact(
     paseo: PaseoApi,
     agentId: string,
     subagentId: string,
     relativePath: string,
-  ): Promise<{ path: string; content: string; truncated: boolean; isMarkdown: boolean }> {
+  ): Promise<{
+    path: string;
+    content: string;
+    truncated: boolean;
+    isMarkdown: boolean;
+    kind: ArtifactKind;
+    size: number;
+    dataUri: string | null;
+    tooLarge: boolean;
+  }> {
     if (!UUID.test(subagentId)) throw new Error("Invalid subagent id.");
-    const root = (await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId;
+    const root = (await this.agents.conversationOf(paseo, agentId))?.conversationId;
     const verified = root && await this.isVerifiedChild(paseo, agentId, subagentId, undefined, root);
     if (!verified) {
       throw new Error("That subagent does not belong to this agent.");
     }
     const { cleaned, segments } = splitArtifactPath(relativePath);
-    const result = await readSafeRelativeFile(brainDir(subagentId), segments, MAX_ARTIFACT_BYTES);
-    if ((await this.agents.conversationOf(paseo, agentId, { fresh: true }))?.conversationId !== root) {
+    const kind = classifyArtifactKind(cleaned);
+    const limit = kind === "image" ? MAX_IMAGE_BYTES : kind === "binary" ? 0 : MAX_ARTIFACT_BYTES;
+    const result = await readSafeRelativeFile(brainDir(subagentId), segments, limit, {
+      rejectIfTooLarge: kind === "image",
+    });
+    if ((await this.agents.conversationOf(paseo, agentId))?.conversationId !== root) {
       throw new Error("That subagent does not belong to this agent.");
+    }
+    if (kind === "image") {
+      if (result.tooLarge) {
+        return {
+          path: cleaned,
+          content: "",
+          truncated: false,
+          isMarkdown: false,
+          kind,
+          size: result.size,
+          dataUri: null,
+          tooLarge: true,
+        };
+      }
+      const mime = IMAGE_MIME[path.extname(cleaned).toLowerCase()] ?? "image/png";
+      return {
+        path: cleaned,
+        content: "",
+        truncated: false,
+        isMarkdown: false,
+        kind,
+        size: result.size,
+        dataUri: `data:${mime};base64,${result.buffer.toString("base64")}`,
+        tooLarge: false,
+      };
+    }
+    if (kind === "binary") {
+      return {
+        path: cleaned,
+        content: "",
+        truncated: false,
+        isMarkdown: false,
+        kind,
+        size: result.size,
+        dataUri: null,
+        tooLarge: false,
+      };
     }
     return {
       path: cleaned,
       content: decodeTextPrefix(result),
       truncated: result.truncated,
-      isMarkdown: /\.(md|markdown)$/i.test(cleaned),
+      isMarkdown: kind === "markdown",
+      kind,
+      size: result.size,
+      dataUri: null,
+      tooLarge: false,
     };
   }
 
@@ -1351,6 +1679,7 @@ export class SubagentReader {
       for (const subagent of cached.value.subagents) this.logs.delete(logPath(subagent.id));
     }
     this.listCache.delete(agentId);
+    this.pendingQuestionCache.delete(agentId);
   }
 
   dispose(): void {
@@ -1358,6 +1687,10 @@ export class SubagentReader {
     this.agentGen.clear();
     this.inFlightCount.clear();
     this.taskLogs.clear();
+    this.inboxCache.clear();
+    this.verifiedChildCache.clear();
+    this.pendingQuestionCache.clear();
+    this.firstSeenDescriptor.clear();
     this.taskSeq.clear();
     this.appliedTaskSeq.clear();
     this.latestRoot.clear();
@@ -1548,7 +1881,8 @@ async function scanRows(handle: fs.FileHandle, from: number, to: number,
       feed(decoder.write(view.subarray(pos, end)), offset + end - start);
       if (nl < 0) break;
       feed(decoder.end(), offset + end - start);
-      finish(!!cursor);
+      // A newline-terminated line is complete on disk: skip corrupted middle lines instead of freezing Tasks forever.
+      finish(false);
       pos = nl + 1;
       start = offset + pos;
     }

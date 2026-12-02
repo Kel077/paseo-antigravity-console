@@ -30,98 +30,164 @@ interface SharedWatch {
   observed: number;
   state: PluginSubscriptionState;
   listeners: Set<() => void>;
-  handle: PluginSubscriptionHandle;
+  revisionListeners: Set<(revision: number) => void>;
+  dispose: () => void;
 }
 
-const sharedByClient = new WeakMap<PluginClientContext, WeakMap<QueryClient, SharedWatch>>();
+const sharedByClient = new WeakMap<PluginClientContext, SharedWatch>();
+const sharedCachesByClient = new WeakMap<PluginClientContext, Set<QueryClient>>();
 
-function acquireSharedWatch(client: PluginClientContext, cache: QueryClient): SharedWatch {
-  let byCache = sharedByClient.get(client);
-  if (!byCache) {
-    byCache = new WeakMap();
-    sharedByClient.set(client, byCache);
+function acquireSharedWatch(client: PluginClientContext, cache?: QueryClient): SharedWatch {
+  if (cache) {
+    let caches = sharedCachesByClient.get(client);
+    if (!caches) {
+      caches = new Set();
+      sharedCachesByClient.set(client, caches);
+    }
+    caches.add(cache);
   }
-  const existing = byCache.get(cache);
+  const existing = sharedByClient.get(client);
   if (existing) {
     existing.refs += 1;
     return existing;
   }
   const listeners = new Set<() => void>();
+  const revisionListeners = new Set<(revision: number) => void>();
   const notify = () => {
     for (const listener of listeners) listener();
   };
   let active = true;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = 2000;
+  let rawHandle: PluginSubscriptionHandle | null = null;
+
+  const invalidateAll = (revision?: number) => {
+    const caches = sharedCachesByClient.get(client);
+    if (!caches) return;
+    for (const queryClient of caches) {
+      if (revision === undefined || revision > (queryClient.getQueryData<AccountsState>(key)?.revision ?? -1)) {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+    }
+  };
+
   const entry: SharedWatch = {
     refs: 1,
     observed: -1,
     state: CONNECTING,
     listeners,
-    handle: null as unknown as PluginSubscriptionHandle,
+    revisionListeners,
+    dispose: () => {
+      active = false;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      rawHandle?.();
+      rawHandle = null;
+    },
   };
-  try {
-    const rawHandle = client.subscribe(
-      watchAccountsSubscription,
-      {},
-      ({ revision }) => {
-        entry.observed = Math.max(entry.observed, revision);
-        if (revision > (cache.getQueryData<AccountsState>(key)?.revision ?? -1)) {
-          void cache.invalidateQueries({ queryKey: key });
-        }
-      },
-      {
-        onClosed: ({ error }) => {
-          if (!active) return;
-          entry.state = error ? { status: "error", error } : CLOSED;
-          notify();
+
+  const scheduleReconnect = () => {
+    if (!active || reconnectTimer) return;
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(15_000, Math.round(retryDelayMs * 1.8));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!active) return;
+      connect(true);
+    }, delay);
+  };
+
+  const connect = (isReconnect: boolean) => {
+    if (!active) return;
+    rawHandle?.();
+    rawHandle = null;
+    entry.state = CONNECTING;
+    notify();
+    try {
+      const handle = client.subscribe(
+        watchAccountsSubscription,
+        {},
+        ({ revision }) => {
+          retryDelayMs = 2000;
+          entry.observed = Math.max(entry.observed, revision);
+          if (entry.state.status !== "live") {
+            entry.state = LIVE;
+            notify();
+          }
+          invalidateAll(revision);
+          for (const listener of revisionListeners) listener(revision);
         },
-      },
-    );
-    entry.handle = Object.assign(
-      () => {
-        active = false;
-        rawHandle();
-      },
-      { ready: rawHandle.ready, release: rawHandle.release },
-    );
-    void rawHandle.ready.then(
-      () => {
-        if (!active) return;
-        if (entry.state.status === "connecting") {
+        {
+          onClosed: ({ error }) => {
+            if (!active || rawHandle !== handle) return;
+            rawHandle = null;
+            entry.state = error ? { status: "error", error } : CLOSED;
+            notify();
+            scheduleReconnect();
+          },
+        },
+      );
+      rawHandle = handle;
+      void handle.ready.then(
+        () => {
+          if (!active || rawHandle !== handle) return;
+          retryDelayMs = 2000;
           entry.state = LIVE;
           notify();
-        }
-      },
-      (error: unknown) => {
-        if (!active) return;
-        entry.state = {
-          status: "error",
-          error: error instanceof Error ? error : new Error(String(error)),
-        };
-        notify();
-      },
-    );
-  } catch (error) {
-    entry.state = {
-      status: "error",
-      error: error instanceof Error ? error : new Error(String(error)),
-    };
-    entry.handle = Object.assign(() => undefined, {
-      ready: Promise.resolve(),
-      release: async () => undefined,
-    });
-  }
-  byCache.set(cache, entry);
+          if (isReconnect) {
+            invalidateAll();
+            for (const listener of revisionListeners) listener(entry.observed + 1);
+          }
+        },
+        (error: unknown) => {
+          if (!active || rawHandle !== handle) return;
+          rawHandle = null;
+          entry.state = {
+            status: "error",
+            error: error instanceof Error ? error : new Error(String(error)),
+          };
+          notify();
+          scheduleReconnect();
+        },
+      );
+    } catch (error) {
+      entry.state = {
+        status: "error",
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+      notify();
+      scheduleReconnect();
+    }
+  };
+
+  sharedByClient.set(client, entry);
+  connect(false);
   return entry;
 }
 
-function releaseSharedWatch(client: PluginClientContext, cache: QueryClient, entry: SharedWatch): void {
+function releaseSharedWatch(client: PluginClientContext, entry: SharedWatch): void {
   entry.refs -= 1;
   if (entry.refs <= 0) {
-    const byCache = sharedByClient.get(client);
-    if (byCache?.get(cache) === entry) byCache.delete(cache);
+    if (sharedByClient.get(client) === entry) sharedByClient.delete(client);
     entry.listeners.clear();
-    entry.handle();
+    entry.revisionListeners.clear();
+    entry.dispose();
   }
+}
+
+/** Shares the single auto-reconnecting accounts watch subscription with non-React modules (e.g. agents.ts). */
+export function subscribeAccountRevisions(
+  client: PluginClientContext,
+  onRevision: (revision: number) => void,
+): () => void {
+  const shared = acquireSharedWatch(client);
+  shared.revisionListeners.add(onRevision);
+  return () => {
+    shared.revisionListeners.delete(onRevision);
+    releaseSharedWatch(client, shared);
+  };
 }
 
 export function useAccounts() {
@@ -158,14 +224,14 @@ export function useAccounts() {
     }
     return () => {
       shared.listeners.delete(onState);
-      releaseSharedWatch(client, cache, shared);
+      releaseSharedWatch(client, shared);
     };
   }, [client, cache]);
 
   // An event can arrive before the very first list request resolves.
   useEffect(() => {
     if (!client || !query.data) return;
-    const shared = sharedByClient.get(client)?.get(cache);
+    const shared = sharedByClient.get(client);
     const seen = Math.max(observed.current, shared?.observed ?? -1);
     if (query.data.revision < seen) void cache.invalidateQueries({ queryKey: key });
   }, [client, cache, query.data, query.dataUpdatedAt]);

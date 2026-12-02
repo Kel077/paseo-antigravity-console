@@ -755,12 +755,14 @@ function LiveQuestionResolver({
   ]);
 
   // Cache terminal timeline resolutions so historical cards stop subscribing & polling on later streaming turns.
+  // Never permanently cache a transient `agentStatus === "closed"` state: reopened/rehydrated sessions should re-check.
   useEffect(() => {
+    if (agentStatus === "closed") return;
     if (resolved.state === "answered" || resolved.state === "skipped" || resolved.state === "settled") {
       rememberSubmitted(cacheKey, resolved);
       onSettled(resolved);
     }
-  }, [cacheKey, resolved, onSettled]);
+  }, [agentStatus, cacheKey, resolved, onSettled]);
 
   if (resolved.state === "loading") {
     return (
@@ -819,8 +821,8 @@ const AskQuestionRowInner = memo(function AskQuestionRowInner({
 
   const immediate =
     effectiveResolution ??
-    outputResolution ??
-    (callStatus === "failed" || callStatus === "canceled" ? SETTLED_RESOLUTION : null);
+    (callStatus === "failed" || callStatus === "canceled" ? SETTLED_RESOLUTION : null) ??
+    outputResolution;
 
   if (immediate && immediate.state !== "pending" && immediate.state !== "loading") {
     return <SettledQuestionCard colors={colors} questions={questions} resolution={immediate} />;

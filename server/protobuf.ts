@@ -34,9 +34,11 @@ export function decode(buffer: Uint8Array | null | undefined): Fields | null {
       if (!varint) return null;
       [value, position] = varint;
     } else if (wireType === 1) {
+      if (position + 8 > buffer.length) return null;
       position += 8;
       continue;
     } else if (wireType === 5) {
+      if (position + 4 > buffer.length) return null;
       position += 4;
       continue;
     } else if (wireType === 2) {

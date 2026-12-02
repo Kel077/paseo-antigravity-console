@@ -128,7 +128,7 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
   const home = profileHome(accountId);
   const cli = profileCliDir(accountId);
   const orchestratorKey = orchestratorOverride
-    ? `${orchestratorOverride.planner ?? ""}\0${orchestratorOverride.executor ?? ""}`
+    ? `${orchestratorOverride.planner === undefined ? "<inherit>" : (orchestratorOverride.planner ?? "")}\0${orchestratorOverride.executor === undefined ? "<inherit>" : (orchestratorOverride.executor ?? "")}`
     : "";
   const [homeStat, geminiStat, settingsStat, cliStat] = await Promise.all([
     fs.stat(REAL_HOME).catch(() => null),
@@ -191,10 +191,14 @@ function applyOrchestratorOverride(
     base.orchestrator && typeof base.orchestrator === "object" && !Array.isArray(base.orchestrator)
       ? { ...(base.orchestrator as Record<string, unknown>) }
       : {};
-  if (override.planner) existing.planner = override.planner;
-  else delete existing.planner;
-  if (override.executor) existing.executor = override.executor;
-  else delete existing.executor;
+  if (override.planner !== undefined) {
+    if (override.planner) existing.planner = override.planner;
+    else delete existing.planner;
+  }
+  if (override.executor !== undefined) {
+    if (override.executor) existing.executor = override.executor;
+    else delete existing.executor;
+  }
   if (Object.keys(existing).length > 0) base.orchestrator = existing;
   else delete base.orchestrator;
   return `${JSON.stringify(base, null, 2)}\n`;
@@ -278,17 +282,57 @@ async function profileEntry(accountId: string, target: string): Promise<Stats | 
 
 const OAUTH_TOKEN_FILE = "antigravity-oauth-token";
 const MAX_TOKEN_FILE_BYTES = 1024 * 1024;
+const fingerprintCache = new Map<string, { ino: number; mtimeMs: number; size: number; digest: string }>();
+
+/** SHA-256 fingerprint of an arbitrary regular token file (never returning raw contents). */
+export async function tokenFileFingerprint(filePath: string): Promise<string | null> {
+  const stat = await fs.lstat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size === 0 || stat.size > MAX_TOKEN_FILE_BYTES) {
+    fingerprintCache.delete(filePath);
+    return null;
+  }
+  const cached = fingerprintCache.get(filePath);
+  if (cached && cached.ino === stat.ino && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.digest;
+  }
+  try {
+    const raw = await fs.readFile(filePath);
+    if (raw.length === 0) return null;
+    const digest = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
+    fingerprintCache.set(filePath, { ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, digest });
+    if (fingerprintCache.size > 128) {
+      const oldest = fingerprintCache.keys().next().value;
+      if (oldest) fingerprintCache.delete(oldest);
+    }
+    return digest;
+  } catch {
+    return null;
+  }
+}
+
+/** Fingerprint of the system account's file-backed token if present. */
+export async function systemSignInFingerprint(): Promise<string | null> {
+  return tokenFileFingerprint(path.join(REAL_CLI_DIR, OAUTH_TOKEN_FILE));
+}
 
 /** A fingerprint of agy's actual file-backed login, never exposing its contents or matching cache sidecars. */
 export async function profileSignInFingerprint(accountId: string): Promise<string | null> {
   const tokenPath = path.join(profileCliDir(accountId), OAUTH_TOKEN_FILE);
   const token = await profileEntry(accountId, tokenPath);
-  if (!token?.isFile() || token.size === 0 || token.size > MAX_TOKEN_FILE_BYTES) return null;
+  if (!token?.isFile() || token.size === 0 || token.size > MAX_TOKEN_FILE_BYTES) {
+    fingerprintCache.delete(tokenPath);
+    return null;
+  }
+  const cached = fingerprintCache.get(tokenPath);
+  if (cached && cached.ino === token.ino && cached.mtimeMs === token.mtimeMs && cached.size === token.size) {
+    return cached.digest;
+  }
   try {
     const raw = await fs.readFile(tokenPath);
     if (raw.length === 0) return null;
-    const digest = createHash("sha256").update(raw).digest("hex");
-    return `sha256:${digest}`;
+    const digest = `sha256:${createHash("sha256").update(raw).digest("hex")}`;
+    fingerprintCache.set(tokenPath, { ino: token.ino, mtimeMs: token.mtimeMs, size: token.size, digest });
+    return digest;
   } catch {
     return null;
   }
@@ -308,22 +352,122 @@ async function holdsData(full: string, entry: Dirent): Promise<boolean> {
   return false;
 }
 
+export interface SavedFilesOptions {
+  /** Include non-symlink real `brain`/`conversations`/`implicit` dirs under `antigravity-cli` (only for removal, never live recovery). */
+  includeRealSharedCliDirs?: boolean;
+  /** Recorded credential relative paths (from profile HOME) to exclude from recovery/export. */
+  credentialFiles?: readonly string[];
+}
+
+/** Known non-credential cache sidecars that match CREDENTIAL_NAME by substring but never carry login secrets. */
+const IGNORED_CREDENTIAL_FILENAMES = new Set(["acp-auth-state.json", "account-timeline.json"]);
+const SHARED_CLI_DIR_SET = new Set<string>(SHARED_CLI_DIRS);
+
+/** Known credential extensions inside agy's own CLI directory (never user docs like .md/.txt). */
+const CLI_CREDENTIAL_EXTENSIONS = new Set(["", ".json", ".db", ".sqlite", ".bin", ".dat", ".key", ".token", ".enc", ".pb"]);
+
+/** Exact known credential filenames that Google/Gemini CLIs may store directly under `.gemini/`. */
+const KNOWN_GEMINI_CREDENTIAL_FILES = new Set([
+  "oauth_creds.json",
+  "google_accounts.json",
+  "credentials.json",
+  "application_default_credentials.json",
+  "auth.json",
+  "token.json",
+  "tokens.json",
+  "keyring.json",
+  "oauth_tokens.json",
+]);
+
+/**
+ * Returns true only for verifiable credential file paths inside a profile's `.gemini` tree:
+ * - Never inside real shared conversation/artifact folders (`brain`, `conversations`, `implicit`)
+ * - Inside `antigravity-cli`: known token file or credential-named non-document file
+ * - Outside `antigravity-cli` (directly under `.gemini`): only exact known Google/Gemini credential filenames
+ * Protects user files such as `.gemini/author-notes.md` and legacy index entries pointing into `brain/`.
+ */
+export function isSafeDeletableCredentialPath(home: string, cli: string, absPath: string): boolean {
+  const resolved = path.resolve(absPath);
+  const resolvedGemini = path.resolve(home, ".gemini");
+  const resolvedCli = path.resolve(cli);
+  if (!resolved.startsWith(resolvedGemini + path.sep)) return false;
+  const base = path.basename(resolved);
+  if (IGNORED_CREDENTIAL_FILENAMES.has(base)) return false;
+  if (resolved.startsWith(resolvedCli + path.sep)) {
+    const relCli = path.relative(resolvedCli, resolved);
+    const top = relCli.split(path.sep)[0] ?? "";
+    if (SHARED_CLI_DIR_SET.has(top) || top === "node_modules" || top === "plugin_data") return false;
+    if (base === OAUTH_TOKEN_FILE) return true;
+    const ext = path.extname(base).toLowerCase();
+    return CREDENTIAL_NAME.test(base) && CLI_CREDENTIAL_EXTENSIONS.has(ext);
+  }
+  // Outside antigravity-cli, only match exact known credential files directly under `.gemini/`
+  // (never nested ordinary user files like `.gemini/demo/fixtures/credentials.json`).
+  return path.dirname(resolved) === resolvedGemini && KNOWN_GEMINI_CREDENTIAL_FILES.has(base.toLowerCase());
+}
+
+function normalizeRecordedCredentials(home: string, cli: string, credentialFiles?: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  const resolvedHome = path.resolve(home);
+  for (const raw of credentialFiles ?? []) {
+    const abs = path.resolve(resolvedHome, raw);
+    if (!abs.startsWith(resolvedHome + path.sep)) continue;
+    if (!isSafeDeletableCredentialPath(resolvedHome, cli, abs)) continue;
+    const rel = path.relative(resolvedHome, abs);
+    if (rel && !rel.startsWith("..")) out.add(rel);
+  }
+  return out;
+}
+
+function hasRecordedCredentialInside(relDir: string, recorded: ReadonlySet<string>): boolean {
+  const prefix = `${relDir}${path.sep}`;
+  for (const cred of recorded) {
+    if (cred === relDir || cred.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 /**
  * What agents saved in a profile's HOME, relative to it: entries that are not links to the real
- * home, outside agy's own data folder for the account. Empty folders are left out.
+ * home, excluding recorded credential files. Preserves ordinary user files even if their names
+ * happen to contain words like "auth" or "account". When `includeRealSharedCliDirs` is set (during
+ * account removal), also preserves any non-symlink real `brain`/`conversations`/`implicit`
+ * directories under `antigravity-cli` without touching live agy runtime files (`mcp/`, `plugin_data/`, etc.).
  */
-export async function savedFiles(accountId: string): Promise<string[]> {
+export async function savedFiles(accountId: string, options?: SavedFilesOptions): Promise<string[]> {
   const home = profileHome(accountId);
+  const gemini = path.join(home, ".gemini");
+  const cli = profileCliDir(accountId);
+  const recorded = normalizeRecordedCredentials(home, cli, options?.credentialFiles);
   const found: string[] = [];
-  const collect = async (dir: string, skip: string) => {
+
+  const collectSafe = async (dir: string, skip?: string) => {
     for (const entry of await realEntries(accountId, dir)) {
-      if (entry.isSymbolicLink() || entry.name === skip) continue;
+      if (entry.isSymbolicLink() || (skip && entry.name === skip)) continue;
       const full = path.join(dir, entry.name);
-      if (await holdsData(full, entry)) found.push(path.relative(home, full));
+      const rel = path.relative(home, full);
+      if (recorded.has(rel) || (!entry.isDirectory() && isSafeDeletableCredentialPath(home, cli, full))) continue;
+      if (entry.isDirectory() && hasRecordedCredentialInside(rel, recorded)) {
+        // Directory contains a recorded credential file: split by child so user files stay preserved while credentials never leak.
+        await collectSafe(full);
+        continue;
+      }
+      if (await holdsData(full, entry)) found.push(rel);
     }
   };
-  await collect(home, ".gemini");
-  await collect(path.join(home, ".gemini"), "antigravity-cli");
+
+  await collectSafe(home, ".gemini");
+  await collectSafe(gemini, "antigravity-cli");
+
+  if (options?.includeRealSharedCliDirs) {
+    const sharedSet = new Set<string>(SHARED_CLI_DIRS);
+    for (const entry of await realEntries(accountId, cli)) {
+      if (entry.isSymbolicLink() || !entry.isDirectory() || !sharedSet.has(entry.name)) continue;
+      const full = path.join(cli, entry.name);
+      if (await holdsData(full, entry)) found.push(path.relative(home, full));
+    }
+  }
+
   return found.sort((a, b) => a.localeCompare(b));
 }
 
@@ -354,12 +498,12 @@ export async function recoveryFolder(label: string): Promise<string> {
 
 /** Creates and returns a new, empty recovery folder for an account. */
 async function claimRecoveryFolder(label: string): Promise<string> {
-  await fs.mkdir(RECOVERY_DIR, { recursive: true });
+  await fs.mkdir(RECOVERY_DIR, { recursive: true, mode: 0o700 });
   const name = folderName(label);
   for (let attempt = 1; ; attempt++) {
     const folder = candidate(name, attempt);
     try {
-      await fs.mkdir(folder);
+      await fs.mkdir(folder, { mode: 0o700 });
       return folder;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") throw error;
@@ -493,10 +637,15 @@ export interface PreservedFiles {
  * the originals untouched so a running agent cannot lose concurrent writes. Returns null when there
  * were no saved files.
  */
-export function recoverSavedFiles(accountId: string, label: string): Promise<PreservedFiles | null> {
+export function recoverSavedFiles(
+  accountId: string,
+  label: string,
+  credentialFiles?: readonly string[],
+): Promise<PreservedFiles | null> {
   return withLock(accountId, async () => {
     const home = profileHome(accountId);
-    const items = await savedFiles(accountId);
+    // Live recovery never touches `antigravity-cli` runtime files.
+    const items = await savedFiles(accountId, { includeRealSharedCliDirs: false, credentialFiles });
     if (!items.length) return null;
     let folder: string | null = null;
     const recovered: string[] = [];
@@ -525,24 +674,31 @@ export function recoverSavedFiles(accountId: string, label: string): Promise<Pre
 }
 
 /**
- * Deletes a profile. Files agents saved in its HOME are first moved to a new folder under
- * RECOVERY_DIR, then agy's data for the account, its sign-in included, is deleted. A failed move
- * stops the removal, and agy's data is deleted only after every file found was moved. Only agy's
- * data is deleted recursively, and only when every folder from the profile folder down to it is a
- * real folder. Links anywhere in the profile are removed without touching what they point at.
+ * Deletes a profile. Files agents saved in its HOME (and any non-symlink real shared session
+ * directories inside `antigravity-cli`) are first moved to a new folder under RECOVERY_DIR, then
+ * confirmed credential files and agy's internal data for the account are deleted. A failed move
+ * stops the removal. Only agy's data is deleted recursively, and only when every folder from the
+ * profile folder down to it is a real folder. Links anywhere in the profile are removed without
+ * touching what they point at.
  */
-export function removeProfile(accountId: string, label: string): Promise<PreservedFiles | null> {
+export function removeProfile(
+  accountId: string,
+  label: string,
+  credentialFiles?: readonly string[],
+): Promise<PreservedFiles | null> {
   return withLock(accountId, async () => {
     const home = profileHome(accountId);
+    const gemini = path.join(home, ".gemini");
     const cli = profileCliDir(accountId);
+    const recorded = normalizeRecordedCredentials(home, cli, credentialFiles);
     syncedProfiles.delete(accountId);
     lastSettingsBody.delete(path.join(cli, "settings.json"));
     let folder: string | null = null;
     const moved: string[] = [];
     const movedSoFar = () => (folder ? ` Files moved so far are in ${displayPath(folder)}.` : "");
-    // A running agent can still write while this runs: whatever appears is moved on the next pass.
+    // Pass 1..3: preserve user/session files first; only delete cli & recorded tokens once quiet.
     for (let pass = 1; pass <= 3; pass++) {
-      for (const item of await savedFiles(accountId)) {
+      for (const item of await savedFiles(accountId, { includeRealSharedCliDirs: true, credentialFiles })) {
         const source = path.join(home, item);
         // Listed behind real folders a moment ago; skip it if a folder above it became a link since.
         if (!(await profileEntry(accountId, source))) continue;
@@ -555,8 +711,37 @@ export function removeProfile(accountId: string, label: string): Promise<Preserv
         }
         if (!moved.includes(item)) moved.push(item);
       }
+      // Verify no more saved files appeared before removing cli and sign-in credentials.
+      const remaining = await savedFiles(accountId, { includeRealSharedCliDirs: true, credentialFiles });
+      if (remaining.length > 0) continue;
+
+      // Remove confirmed recorded credentials AND exact known credential files directly under `.gemini`
+      // (never fuzzy-deleting ordinary user files like author-notes.md).
+      for (const rel of recorded) {
+        const full = path.resolve(home, rel);
+        if (!full.startsWith(gemini + path.sep)) continue;
+        if ((await profileEntry(accountId, full))?.isFile()) {
+          await fs.unlink(full).catch(() => undefined);
+          fingerprintCache.delete(full);
+        }
+      }
+      for (const entry of await realEntries(accountId, gemini)) {
+        if (entry.isSymbolicLink() || entry.isDirectory()) continue;
+        const full = path.join(gemini, entry.name);
+        if (isSafeDeletableCredentialPath(home, cli, full)) {
+          await fs.unlink(full).catch(() => undefined);
+          fingerprintCache.delete(full);
+        }
+      }
+
       // Behind a linked folder this would be another account's agy data, such as the system one's.
-      if (pass === 1 && (await profileEntry(accountId, cli))?.isDirectory()) {
+      if ((await profileEntry(accountId, cli))?.isDirectory()) {
+        // Double-check no real shared directory appeared right before rm.
+        const cliSaved = (await savedFiles(accountId, { includeRealSharedCliDirs: true, credentialFiles })).filter(
+          (item) => item.startsWith(`.gemini${path.sep}antigravity-cli${path.sep}`),
+        );
+        if (cliSaved.length > 0) continue;
+        fingerprintCache.delete(path.join(cli, OAUTH_TOKEN_FILE));
         await fs.rm(cli, { recursive: true, force: true });
       }
       if (await clearProfile(profileRoot(accountId))) return folder ? { folder, items: moved, copied: [] } : null;
@@ -568,20 +753,30 @@ export function removeProfile(accountId: string, label: string): Promise<Preserv
 interface ScanOptions {
   since: number;
   maxDepth: number;
+  /** Skip real `brain`/`conversations`/`implicit` dirs under this CLI path so user artifacts are never scanned or deleted. */
+  skipSharedDirsUnder?: string;
+  /** When set, only match verifiable profile credential paths (prevents ordinary files like author-notes.md from being registered). */
+  profileScope?: { home: string; cli: string };
 }
 
 /** Files (not followed through symlinks) changed since `since` whose names look like credentials. */
 async function scanCredentialFiles(root: string, options: ScanOptions): Promise<string[]> {
   const found: string[] = [];
+  const skipCliRoot = options.skipSharedDirsUnder ? path.resolve(options.skipSharedDirsUnder) : null;
   async function walk(dir: string, depth: number): Promise<void> {
+    const resolvedDir = skipCliRoot ? path.resolve(dir) : "";
     for (const entry of await readDirSafe(dir)) {
-      if (entry.isSymbolicLink() || entry.name === "node_modules") continue;
+      if (entry.isSymbolicLink() || entry.name === "node_modules" || entry.name === "plugin_data") continue;
+      if (skipCliRoot && resolvedDir === skipCliRoot && SHARED_CLI_DIR_SET.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < options.maxDepth) await walk(full, depth + 1);
         continue;
       }
-      if (!entry.isFile() || !CREDENTIAL_NAME.test(entry.name)) continue;
+      if (!entry.isFile() || !CREDENTIAL_NAME.test(entry.name) || IGNORED_CREDENTIAL_FILENAMES.has(entry.name)) continue;
+      if (options.profileScope && !isSafeDeletableCredentialPath(options.profileScope.home, options.profileScope.cli, full)) {
+        continue;
+      }
       const stat = await fs.stat(full).catch(() => null);
       if (stat && stat.mtimeMs >= options.since) found.push(full);
     }
@@ -601,12 +796,23 @@ export interface CredentialScan {
  * After a sign-in, finds where agy stored it. `leaked` is non-empty when something landed in a
  * folder the profile shares with the system sign-in, which would let accounts overwrite each other.
  */
-export async function scanAfterSignIn(accountId: string, since: number): Promise<CredentialScan> {
+export async function scanAfterSignIn(
+  accountId: string,
+  since: number,
+  options?: { systemTokenBefore?: string | null },
+): Promise<CredentialScan> {
   const home = profileHome(accountId);
-  const own = (await scanCredentialFiles(path.join(home, ".gemini"), { since, maxDepth: 4 })).map(
-    (file) => path.relative(home, file),
-  );
+  const cli = profileCliDir(accountId);
+  const own = (
+    await scanCredentialFiles(path.join(home, ".gemini"), {
+      since,
+      maxDepth: 4,
+      skipSharedDirsUnder: cli,
+      profileScope: { home, cli },
+    })
+  ).map((file) => path.relative(home, file));
   const leaked: string[] = [];
+  const systemTokenPath = path.join(REAL_CLI_DIR, OAUTH_TOKEN_FILE);
   for (const entry of await readDirSafe(REAL_GEMINI)) {
     const full = path.join(REAL_GEMINI, entry.name);
     if (entry.name === "antigravity-cli") {
@@ -614,19 +820,26 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
       // in brain/conversations/implicit (where running agents legitimately write files named e.g. auth.md).
       for (const file of await readDirSafe(full)) {
         const filePath = path.join(full, file.name);
-        if (file.isFile() && CREDENTIAL_NAME.test(file.name)) {
+        if (file.isFile() && CREDENTIAL_NAME.test(file.name) && !IGNORED_CREDENTIAL_FILENAMES.has(file.name)) {
           const stat = await fs.stat(filePath).catch(() => null);
-          if (stat && stat.mtimeMs >= since) leaked.push(filePath);
+          if (stat && stat.mtimeMs >= since) {
+            // Ignore mtime-only touches on the system token if its content fingerprint did not change.
+            if (filePath === systemTokenPath && options?.systemTokenBefore) {
+              const after = await systemSignInFingerprint();
+              if (after && after === options.systemTokenBefore) continue;
+            }
+            leaked.push(filePath);
+          }
         }
       }
       leaked.push(...(await scanCredentialFiles(path.join(full, "cache"), { since, maxDepth: 2 })));
       continue;
     }
-    // Skip user skill/plugin configs and sandbox scratch dirs so unrelated edits never trip leak detection.
-    if (entry.name === "config" || entry.name === "sandbox") continue;
+    // Skip user skill/plugin configs, plugin data, and sandbox scratch dirs so unrelated edits never trip leak detection.
+    if (entry.name === "config" || entry.name === "sandbox" || entry.name === "plugin_data") continue;
     if (entry.isDirectory()) {
       leaked.push(...(await scanCredentialFiles(full, { since, maxDepth: 3 })));
-    } else if (entry.isFile() && CREDENTIAL_NAME.test(entry.name)) {
+    } else if (entry.isFile() && CREDENTIAL_NAME.test(entry.name) && !IGNORED_CREDENTIAL_FILENAMES.has(entry.name)) {
       const stat = await fs.stat(full).catch(() => null);
       if (stat && stat.mtimeMs >= since) leaked.push(full);
     }
@@ -635,29 +848,51 @@ export async function scanAfterSignIn(accountId: string, since: number): Promise
 }
 
 /**
- * Deletes the sign-in files recorded for a profile (or found by name when none were recorded).
- * Only files behind real folders: through a linked `.gemini` they would be the system sign-in.
+ * Deletes the sign-in files recorded for a profile (or found by name inside agy's own CLI folder
+ * when none were recorded, never touching real brain/conversations/implicit artifacts).
  */
 export function deleteSignIn(accountId: string, recorded: readonly string[]): Promise<string[]> {
   return withLock(accountId, async () => {
     const home = profileHome(accountId);
+    const gemini = path.join(home, ".gemini");
     const cli = profileCliDir(accountId);
-    if (!(await profileEntry(accountId, cli))?.isDirectory()) return [];
+    const cliExists = Boolean((await profileEntry(accountId, cli))?.isDirectory());
+    const geminiExists = Boolean((await profileEntry(accountId, gemini))?.isDirectory());
+    if (!cliExists && !geminiExists) return [];
     const targets = new Set<string>();
+    let hasRecordedTarget = false;
     for (const relative of recorded) {
       const full = path.resolve(home, relative);
-      if (full.startsWith(cli + path.sep)) targets.add(full);
+      if (isSafeDeletableCredentialPath(home, cli, full)) {
+        targets.add(full);
+        hasRecordedTarget = true;
+      }
     }
-    if (targets.size === 0) {
-      for (const file of await scanCredentialFiles(cli, { since: 0, maxDepth: 2 })) targets.add(file);
+    if (geminiExists) {
+      for (const entry of await realEntries(accountId, gemini)) {
+        if (entry.isSymbolicLink() || entry.isDirectory()) continue;
+        const full = path.join(gemini, entry.name);
+        if (isSafeDeletableCredentialPath(home, cli, full)) targets.add(full);
+      }
+    }
+    if (!hasRecordedTarget && cliExists) {
+      for (const file of await scanCredentialFiles(cli, {
+        since: 0,
+        maxDepth: 3,
+        skipSharedDirsUnder: cli,
+        profileScope: { home, cli },
+      })) {
+        targets.add(file);
+      }
     }
     // The old index can contain only a cache entry, or omit a token agy wrote later.
-    targets.add(path.join(cli, OAUTH_TOKEN_FILE));
+    if (cliExists) targets.add(path.join(cli, OAUTH_TOKEN_FILE));
     const removed: string[] = [];
     for (const file of targets) {
-      // lstat: a link is not a file here.
+      // lstat through every segment from profileRoot: a link is never followed or unlinked as a file.
       if (!(await profileEntry(accountId, file))?.isFile()) continue;
       await fs.unlink(file);
+      fingerprintCache.delete(file);
       removed.push(path.relative(home, file));
     }
     return removed;

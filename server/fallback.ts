@@ -2,6 +2,9 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   FALLBACK_TIMELINE_KIND,
   SYSTEM_ACCOUNT_ID,
+  groupForPool,
+  isOrchestratorModel,
+  isProbeTimedOut,
   pendingSwitchFromMetadata,
   runtimeAccountFromMetadata,
   isAntigravityProvider,
@@ -10,8 +13,12 @@ import {
   type AccountSummary,
   type FallbackEvent,
   type FallbackStrategy,
+  type ModelQuotaPool,
   type QuotaGroup,
   type QuotaPool,
+  type RoutingCandidate,
+  type RoutingDecision,
+  type RoutingExclusionReason,
 } from "../shared/contracts";
 import type { AccountService } from "./accounts";
 import { switchAgentAccount, type PendingSwitches } from "./hooks";
@@ -35,13 +42,16 @@ async function awaitWithin<T>(promise: Promise<T>, ms: number): Promise<T | unde
 /** The prompt that resumes an agent after a retry or an account switch; the conversation carries the task. */
 const RESUME_PROMPT = "Continue.";
 
-const QUOTA = /resource.?exhausted|\b429\b|quota|usage limit|rate.?limit|limit (reached|exceeded)|exhausted|too many requests/i;
-const AUTH = /authenticat|sign.?in|log.?in|unauthori[sz]ed|\b401\b|\b403\b|permission.?denied|invalid.?grant|credentials/i;
+const CAPACITY = /\bno capacity\b|\bcapacity\b|overloaded|model.?overloaded|resource.?temporarily.?unavailable|service.?unavailable/i;
+const QUOTA = /resource.?exhausted|\b429\b|quota|usage limit|rate.?limit|limit (reached|exceeded)|too many requests/i;
+const AUTH = /unauthenticat|unauthori[sz]ed|\b401\b|authentication (?:required|failed)|invalid.?grant|not signed in|please sign in|sign.?in required|login required|token.*(?:expired|revoked|invalid)/i;
 const TRANSIENT =
   /\b5\d\d\b|unavailable|deadline|timed? ?out|timeout|econn|etimedout|socket|network|overloaded|capacity|internal|temporar|did not initialize|exited/i;
 
 export function classify(message: string, code?: string): FailureKind {
   const text = `${code ?? ""} ${message}`;
+  // Explicit capacity/overload signals take precedence over generic 429/RESOURCE_EXHAUSTED codes.
+  if (CAPACITY.test(text)) return "transient";
   if (QUOTA.test(text)) return "quota";
   if (AUTH.test(text)) return "auth";
   if (TRANSIENT.test(text)) return "transient";
@@ -100,29 +110,26 @@ type AccountCooldownState = Partial<Record<QuotaPool, CooldownEntry>>;
 export interface ModelSupport {
   supportsModel(accountId: string, model: string | null | undefined): boolean | null;
   ensureModelSupport?(accountId: string, model: string | null | undefined): Promise<boolean | null>;
+  isCatalogFresh?(accountId: string): boolean;
+  effectiveModelsForAccount?(accountId: string): Promise<{ planner: string | null; executor: string | null }>;
+  cachedEffectiveModelsForAccount?(accountId: string): { planner: string | null; executor: string | null };
 }
 
-/** Picks the QuotaGroup matching a model pool (`gemini` vs `third-party`). */
-export function groupForPool(
-  groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
-): QuotaGroup | null {
-  if (!groups?.length) return null;
-  if (pool === "third-party") {
-    return (
-      groups.find((group) => /claude|gpt|3p|third/i.test(group.name)) ??
-      groups.find((group) => !/gemini/i.test(group.name)) ??
-      null
-    );
-  }
-  return groups.find((group) => /gemini/i.test(group.name) && !/argon/i.test(group.name)) ??
-    groups.find((group) => !/claude|gpt|3p|third/i.test(group.name)) ?? null;
+interface ResolvedPoolSpec {
+  /** Union of all candidate pools (used conservatively during failure verification). */
+  pools: ModelQuotaPool[];
+  /** Pools explicitly configured by the model or Orchestrator planner/executor settings. */
+  explicitPools: ModelQuotaPool[];
+  isOrchestrator: boolean;
+  unknownOrchestratorRole: boolean;
 }
+
+export { groupForPool };
 
 /** Earliest future reset among exhausted buckets in the target pool, else null. */
 export function resetOfExhausted(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
+  pool: ModelQuotaPool,
   now = Date.now(),
 ): number | null {
   const group = groupForPool(groups, pool);
@@ -138,7 +145,7 @@ export function resetOfExhausted(
 /** True when a known quota says the account cannot serve the next request for `pool`. */
 export function exhausted(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party",
+  pool: ModelQuotaPool,
   now = Date.now(),
 ): boolean {
   const group = groupForPool(groups, pool);
@@ -166,7 +173,7 @@ function hasExpiredReset(groups: readonly QuotaGroup[] | null, now = Date.now())
 /** Minimum remaining fraction (0..1) across active buckets of `pool`, or -1 when unknown. */
 function poolRemainingScore(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.max(poolRemainingScore(groups, "gemini", now), poolRemainingScore(groups, "third-party", now));
@@ -184,7 +191,7 @@ function poolRemainingScore(
 /** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null,
-  pool: "gemini" | "third-party" | null,
+  pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
@@ -208,9 +215,14 @@ export class FallbackController {
   private readonly activeTurns = new Set<string>();
   private readonly latestTurn = new Map<string, string>();
   private readonly turnGen = new Map<string, number>();
+  /** Serialized background failure-processing queues per agent so turn.after returns immediately. */
+  private readonly backgroundWork = new Map<string, Promise<void>>();
+  /** Last resolved Orchestrator roles per account so sync routing matches async health gating. */
+  private readonly resolvedOrchestratorRoles = new Map<string, { planner: string | null; executor: string | null }>();
   // The matching open belongs to this chain and must not cancel its next candidate.
   private readonly onReloadOpen = new Map<string, string>();
   private sequence = 0;
+  private fallbackEpoch = 0;
   private disposed = false;
   private noteSeq = 0;
 
@@ -223,13 +235,37 @@ export class FallbackController {
     this.service.setDefaultResolver((accounts, strategy) => this.pickBestSync(accounts, null, strategy));
   }
 
+  /** Runs async per-agent post-turn work in the same FIFO queue as failure handling so turn.after returns immediately. */
+  enqueueAgentWork(agentId: string, task: () => Promise<void>, onError?: (error: unknown) => void): void {
+    this.enqueueBackground(
+      agentId,
+      task,
+      onError ?? ((error) => console.error(`antigravity-accounts: background work for ${agentId} failed`, error)),
+    );
+  }
+
+  private enqueueBackground(agentId: string, task: () => Promise<void>, onError: (error: unknown) => void): void {
+    const previous = this.backgroundWork.get(agentId) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => {
+        if (this.disposed) return;
+        return task();
+      })
+      .catch(onError);
+    this.backgroundWork.set(agentId, next);
+    void next.finally(() => {
+      if (this.backgroundWork.get(agentId) === next) this.backgroundWork.delete(agentId);
+    });
+  }
+
   /** Active (non-expired) cooldown entries for an account. */
   cooldownsOf(accountId: string): AccountCooldown[] {
     const entry = this.cooldowns.get(accountId);
     if (!entry) return [];
     const now = Date.now();
     const active: AccountCooldown[] = [];
-    for (const pool of ["all", "unknown", "gemini", "third-party"] as const) {
+    for (const pool of ["all", "unknown", "gemini", "argon", "third-party"] as const) {
       const item = entry[pool];
       if (!item) continue;
       if (item.until <= now) {
@@ -360,7 +396,7 @@ export class FallbackController {
       delete entry.all;
       changed = true;
     }
-    for (const pool of ["gemini", "third-party"] as const) {
+    for (const pool of ["gemini", "argon", "third-party"] as const) {
       if (status === "signed-in" && entry[pool]?.reason === "quota" && !exhausted(quota, pool) && poolRemainingScore(quota, pool) > 0.01) {
         delete entry[pool];
         changed = true;
@@ -390,8 +426,9 @@ export class FallbackController {
     this.dropChain(agentId);
   }
 
-  /** Cancels all pending automatic retries and clears active failure chains (e.g. fallback turned off). */
+  /** Cancels all pending automatic retries, active failure chains, and in-flight handlers (e.g. fallback turned off). */
   cancelAllRetries(): void {
+    this.fallbackEpoch += 1;
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
     for (const chain of this.chains.values()) this.clearTentativeCooldown(chain.tentative);
@@ -402,11 +439,16 @@ export class FallbackController {
     // Reserve an identity even for an agent first observed at turn.after.
     if (!this.turnGen.has(agentId)) this.turnGen.set(agentId, ++this.sequence);
     const gen = this.turnGen.get(agentId);
-    return () => this.disposed || this.turnGen.get(agentId) !== gen;
+    const epoch = this.fallbackEpoch;
+    return () =>
+      this.disposed ||
+      this.turnGen.get(agentId) !== gen ||
+      this.fallbackEpoch !== epoch ||
+      !this.service.fallbackSettings().enabled;
   }
 
-  register(server: PluginServerContext, registerSessionHooks?: () => Array<() => void>): () => void {
-    const removers = [
+  register(server: PluginServerContext, registerSessionHooks?: () => Array<() => void | Promise<void>>): () => Promise<void> {
+    const removers: Array<() => void | Promise<void>> = [
       this.service.onStatusUpdated(({ accountId, status, quota, identityChanged }) => {
         this.reconcileStatus(accountId, status, quota, identityChanged);
       }),
@@ -456,31 +498,31 @@ export class FallbackController {
         // Out-of-turn failures (no turnId and no active turn) must never invalidate an in-flight
         // failure handler, cancel an armed retry timer, or send `Continue.` to resume an old task.
         if (outcome.kind === "failed" && !turnId && !hadActiveTurn) {
+          const errorText = `${outcome.error.code ?? ""} ${outcome.error.message}`;
           const outOfTurnReason = classify(outcome.error.message, outcome.error.code);
-          if (!isAccountScoped(outOfTurnReason)) return;
-          const current = this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
-          const snapshotAtFailure = paseo.agents.ref(agent.id).refresh().catch(() => null);
-          const recordOutOfTurnCooldown = async (accountId: string) => {
+          if (!isAccountScoped(outOfTurnReason) && !(outOfTurnReason === "transient" && (QUOTA.test(errorText) || CAPACITY.test(errorText)))) {
+            return;
+          }
+          const epochAtFailure = this.fallbackEpoch;
+          const recordOutOfTurnCooldown = async (forcedAccountId?: string) => {
             await this.service.init();
-            if (!this.service.fallbackSettings().enabled || this.disposed) return;
-            const snapshot = await snapshotAtFailure;
-            if (this.disposed) return;
+            if (!this.service.fallbackSettings().enabled || this.disposed || this.fallbackEpoch !== epochAtFailure) return;
+            const accountId = forcedAccountId ?? this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
+            const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
             const model = snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
-            await this.service.refreshOne(accountId).catch(() => undefined);
-            if (this.disposed) return;
-            const pool = quotaPoolForModel(model);
-            const cooldownPool: QuotaPool = outOfTurnReason === "auth" ? "all" : model?.trim() ? pool : "unknown";
-            const until =
-              outOfTurnReason === "quota"
-                ? ((model?.trim() ? resetOfExhausted(this.service.knownQuota(accountId), pool) : null) ?? Date.now() + 30 * 60_000)
-                : Date.now() + 6 * 3_600_000;
-            this.setCooldown(accountId, cooldownPool, until, outOfTurnReason);
+            await this.service.refreshOne(accountId, { skipPlan: true, timeoutMs: 10_000 }).catch(() => undefined);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
+            const verified = await this.verifyFailureReason(accountId, model, outOfTurnReason, errorText);
+            if (this.disposed || !this.service.fallbackSettings().enabled || this.fallbackEpoch !== epochAtFailure) return;
+            if (!isAccountScoped(verified.reason)) return;
+            this.applyAccountCooldown(accountId, model, verified);
           };
           const report = (error: unknown) => {
             console.error(`antigravity-accounts: out-of-turn cooldown for ${agent.id} failed`, error);
           };
-          if (this.pending.deferFailure(agent.id, (id) => { void recordOutOfTurnCooldown(id).catch(report); })) return;
-          await recordOutOfTurnCooldown(current).catch(report);
+          if (this.pending.deferFailure(agent.id, (id) => { this.enqueueBackground(agent.id, () => recordOutOfTurnCooldown(id), report); })) return;
+          this.enqueueBackground(agent.id, () => recordOutOfTurnCooldown(), report);
           return;
         }
         this.invalidatePreemptive(agent.id);
@@ -493,14 +535,13 @@ export class FallbackController {
         const failedTurnStale = this.cancellation(agent.id);
         const ownerGen = this.turnGen.get(agent.id)!;
         const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
-        const current = this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
-        const snapshotAtFailure = paseo.agents.ref(agent.id).refresh().catch(() => null);
-        const processFailure = async (accountId: string, deferred: boolean, historical = false) => {
+        const processFailure = async (forcedAccountId: string | undefined, deferred: boolean, historical = false) => {
           await this.service.init();
           const settings = this.service.fallbackSettings();
           if (!settings.enabled || this.disposed || (!deferred && failedTurnStale())) return;
-          const snapshot = await snapshotAtFailure;
-          if (this.disposed || (!deferred && failedTurnStale())) return;
+          const accountId = forcedAccountId ?? this.pending.effectiveAccountId(agent.id, agent.metadata, paseo);
+          const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
+          if (this.disposed || !this.service.fallbackSettings().enabled || (!deferred && failedTurnStale())) return;
           const model = snapshot?.agent.model ?? ("model" in agent && typeof agent.model === "string" ? agent.model : null);
           const metadata = snapshot?.agent.metadata ?? agent.metadata;
           const queued = pendingSwitchFromMetadata(metadata);
@@ -520,20 +561,263 @@ export class FallbackController {
         const report = (error: unknown) => {
           console.error(`antigravity-accounts: fallback for ${agent.id} failed`, error);
         };
-        if (this.pending.deferFailure(agent.id, (id, historical) => { void processFailure(id, true, historical).catch(report); })) return;
-        await processFailure(current, false).catch(report);
+        // Dispatch asynchronously on the shared per-agent queue (after hooks' recordTurn) so this
+        // notification hook returns immediately and never hits Paseo's 30s hook timeout.
+        if (this.pending.deferFailure(agent.id, (id, historical) => { this.enqueueBackground(agent.id, () => processFailure(id, true, historical), report); })) return;
+        this.enqueueBackground(agent.id, () => processFailure(undefined, false), report);
       }),
     ];
-    return () => {
-      for (const remove of removers) remove();
+    return async () => {
+      await Promise.allSettled(removers.map((remove) => Promise.resolve().then(() => remove())));
     };
+  }
+
+  private buildPoolSpec(
+    model: string | null | undefined,
+    resolved: { planner: string | null; executor: string | null } | null | undefined,
+  ): ResolvedPoolSpec {
+    if (!model?.trim()) {
+      return { pools: [], explicitPools: [], isOrchestrator: false, unknownOrchestratorRole: false };
+    }
+    if (!isOrchestratorModel(model)) {
+      const pool = quotaPoolForModel(model);
+      return { pools: [pool], explicitPools: [pool], isOrchestrator: false, unknownOrchestratorRole: false };
+    }
+    const explicitSet = new Set<ModelQuotaPool>();
+    let unknownOrchestratorRole = !resolved;
+    if (resolved) {
+      if (resolved.planner) explicitSet.add(quotaPoolForModel(resolved.planner));
+      else unknownOrchestratorRole = true;
+      if (resolved.executor) explicitSet.add(quotaPoolForModel(resolved.executor));
+      else unknownOrchestratorRole = true;
+    }
+    const poolSet = new Set<ModelQuotaPool>(explicitSet);
+    if (unknownOrchestratorRole) {
+      // agy's default Orchestrator roles may draw from either Gemini or third-party (Claude) pools.
+      poolSet.add("gemini");
+      poolSet.add("third-party");
+    }
+    return {
+      pools: [...poolSet],
+      explicitPools: [...explicitSet],
+      isOrchestrator: true,
+      unknownOrchestratorRole,
+    };
+  }
+
+  private resolvePoolsSync(accountId: string, model: string | null | undefined): ResolvedPoolSpec {
+    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
+    const resolved =
+      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
+      this.resolvedOrchestratorRoles.get(accountId) ??
+      null;
+    return this.buildPoolSpec(model, resolved);
+  }
+
+  /** Resolves all quota pools drawn by `model` (expanding Orchestrator planner + executor roles). */
+  private async poolsForModel(
+    accountId: string,
+    model: string | null | undefined,
+  ): Promise<ResolvedPoolSpec> {
+    if (!model?.trim() || !isOrchestratorModel(model)) return this.buildPoolSpec(model, null);
+    const resolved =
+      (await this.models?.effectiveModelsForAccount?.(accountId).catch(() => null)) ??
+      this.models?.cachedEffectiveModelsForAccount?.(accountId) ??
+      this.resolvedOrchestratorRoles.get(accountId) ??
+      null;
+    if (resolved) this.resolvedOrchestratorRoles.set(accountId, resolved);
+    return this.buildPoolSpec(model, resolved);
+  }
+
+  /**
+   * Combined quota + cooldown gating for launching/switching onto `accountId` under `spec`.
+   * - Explicit role pools block if ANY explicit pool is cooling down or exhausted.
+   * - Unknown agy default roles inspect every candidate pool (preferring pools present in the account's
+   *   quota groups or currently cooling down) and combine exhaustion + cooldown per pool: the account is
+   *   blocked iff NO candidate pool remains both non-exhausted and non-cooling.
+   */
+  private gatingProblem(
+    accountId: string,
+    quota: readonly QuotaGroup[] | null,
+    spec: ResolvedPoolSpec,
+  ): { kind: "cooldown" | "exhausted"; reason: FailureKind } | null {
+    if (!spec.pools.length) {
+      const cooling = this.activeCooldown(accountId, null);
+      return cooling ? { kind: "cooldown", reason: cooling.reason } : null;
+    }
+    if (!spec.isOrchestrator) {
+      const pool = spec.pools[0]!;
+      const cooling = this.activeCooldown(accountId, pool);
+      if (cooling) return { kind: "cooldown", reason: cooling.reason };
+      if (exhausted(quota, pool)) return { kind: "exhausted", reason: "quota" };
+      return null;
+    }
+    const unknownCooling = this.activeCooldown(accountId, "unknown");
+    if (unknownCooling) return { kind: "cooldown", reason: unknownCooling.reason };
+    for (const pool of spec.explicitPools) {
+      const cooling = this.activeCooldown(accountId, pool);
+      if (cooling) return { kind: "cooldown", reason: cooling.reason };
+      if (exhausted(quota, pool)) return { kind: "exhausted", reason: "quota" };
+    }
+    if (spec.unknownOrchestratorRole) {
+      const observedPools = quota
+        ? spec.pools.filter((pool) => groupForPool(quota, pool) !== null || this.activeCooldown(accountId, pool) !== null)
+        : spec.pools;
+      const checkPools = observedPools.length > 0 ? observedPools : spec.pools;
+      let firstCooldown: CooldownEntry | null = null;
+      let anyExhausted = false;
+      let anyAvailable = false;
+      for (const pool of checkPools) {
+        const cooling = this.activeCooldown(accountId, pool);
+        const drained = exhausted(quota, pool);
+        if (cooling) firstCooldown ??= cooling;
+        if (drained) anyExhausted = true;
+        if (!cooling && !drained) anyAvailable = true;
+      }
+      if (!anyAvailable) {
+        if (anyExhausted) return { kind: "exhausted", reason: "quota" };
+        if (firstCooldown) return { kind: "cooldown", reason: firstCooldown.reason };
+      }
+    }
+    return null;
+  }
+
+  /** Effective remaining fraction (0..1, or -1 if unknown) for scoring and proactive switches. */
+  private scoreForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
+    if (!spec.pools.length) return poolRemainingScore(quota, null);
+    if (!spec.isOrchestrator) return poolRemainingScore(quota, spec.pools[0]!);
+    if (spec.explicitPools.length > 0) {
+      const scores = spec.explicitPools.map((pool) => poolRemainingScore(quota, pool));
+      if (scores.every((s) => s < 0)) return -1;
+      const known = scores.filter((s) => s >= 0);
+      return Math.min(...known);
+    }
+    // Both roles use agy's unknown default: score only by currently non-cooling candidate pools
+    // so a cooling pool with high remaining quota cannot inflate an account's rank.
+    const usablePools = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
+    const targetPools = usablePools.length > 0 ? usablePools : spec.pools;
+    return Math.max(...targetPools.map((pool) => poolRemainingScore(quota, pool)));
+  }
+
+  private soonestResetForSpec(accountId: string, quota: readonly QuotaGroup[] | null, spec: ResolvedPoolSpec): number {
+    if (!spec.pools.length) return poolSoonestReset(quota, null);
+    if (!spec.isOrchestrator) return poolSoonestReset(quota, spec.pools[0]!);
+    const targetPools =
+      spec.explicitPools.length > 0
+        ? spec.explicitPools
+        : (() => {
+            const usable = spec.pools.filter((pool) => this.activeCooldown(accountId, pool) === null);
+            return usable.length > 0 ? usable : spec.pools;
+          })();
+    return Math.min(...targetPools.map((pool) => poolSoonestReset(quota, pool)));
+  }
+
+  private displayPoolForSpec(spec: ResolvedPoolSpec): QuotaPool {
+    if (!spec.pools.length) return "gemini";
+    if (!spec.isOrchestrator) return spec.pools[0]!;
+    if (spec.explicitPools.length === 1 && !spec.unknownOrchestratorRole) return spec.explicitPools[0]!;
+    return "unknown";
+  }
+
+  /** Cross-checks text classification against authoritative fresh account status and quota. */
+  private async verifyFailureReason(
+    accountId: string,
+    model: string | null | undefined,
+    initial: FailureKind,
+    errorText = "",
+  ): Promise<{ reason: FailureKind; exhaustedPools: ModelQuotaPool[]; isOrchestrator: boolean }> {
+    const status = this.service.knownStatus(accountId);
+    const quota = this.service.knownQuota(accountId);
+    const { pools, explicitPools, isOrchestrator, unknownOrchestratorRole } = await this.poolsForModel(accountId, model);
+
+    const checkQuota =
+      initial === "quota" || (initial === "transient" && (QUOTA.test(errorText) || CAPACITY.test(errorText)));
+    if (checkQuota && status === "signed-in" && quota && pools.length > 0) {
+      const exhaustedPools = pools.filter((pool) => exhausted(quota, pool));
+      if (initial === "transient") {
+        // Only upgrade an explicit capacity/transient 429 to quota when it can be attributed to a known
+        // active role pool, or when ALL candidate pools for an unknown-role Orchestrator are exhausted.
+        if (!unknownOrchestratorRole) {
+          if (exhaustedPools.length > 0) return { reason: "quota", exhaustedPools, isOrchestrator };
+        } else {
+          const explicitExhausted = explicitPools.filter((pool) => exhausted(quota, pool));
+          if (explicitExhausted.length > 0) {
+            return { reason: "quota", exhaustedPools: explicitExhausted, isOrchestrator };
+          }
+          const presentPools = pools.filter((pool) => groupForPool(quota, pool) !== null);
+          const checkPools = presentPools.length > 0 ? presentPools : pools;
+          if (checkPools.every((pool) => exhausted(quota, pool))) {
+            return { reason: "quota", exhaustedPools, isOrchestrator };
+          }
+        }
+      } else {
+        if (exhaustedPools.length > 0) {
+          return { reason: "quota", exhaustedPools, isOrchestrator };
+        }
+        // Never downgrade Orchestrator 429s to transient when an underlying default role pool is unknown.
+        if (isOrchestrator && unknownOrchestratorRole) {
+          return { reason: "quota", exhaustedPools: [], isOrchestrator };
+        }
+        const allHealthy = pools.every((pool) => !exhausted(quota, pool) && poolRemainingScore(quota, pool) > 0.05);
+        if (allHealthy) {
+          return { reason: "transient", exhaustedPools: [], isOrchestrator };
+        }
+      }
+    }
+
+    if (initial === "auth") {
+      if (status === "signed-out") {
+        return { reason: "auth", exhaustedPools: [], isOrchestrator };
+      }
+      const hasToken = accountId === SYSTEM_ACCOUNT_ID || (await this.service.hasSignInFile(accountId));
+      if (!hasToken) {
+        return { reason: "auth", exhaustedPools: [], isOrchestrator };
+      }
+      if (status === "signed-in") {
+        return { reason: "error", exhaustedPools: [], isOrchestrator };
+      }
+      // Probe returned an error/timeout while a token still exists: avoid locking the whole account for 6h.
+      return { reason: "transient", exhaustedPools: [], isOrchestrator };
+    }
+
+    return { reason: initial, exhaustedPools: [], isOrchestrator };
+  }
+
+  private applyAccountCooldown(
+    accountId: string,
+    model: string | null,
+    verified: { reason: FailureKind; exhaustedPools: ModelQuotaPool[]; isOrchestrator: boolean },
+  ): void {
+    if (verified.reason === "auth") {
+      this.setCooldown(accountId, "all", Date.now() + 6 * 3_600_000, "auth");
+      return;
+    }
+    const knownQuota = this.service.knownQuota(accountId);
+    if (verified.reason === "quota" && verified.exhaustedPools.length > 0) {
+      for (const pool of verified.exhaustedPools) {
+        const until = resetOfExhausted(knownQuota, pool) ?? Date.now() + (knownQuota ? 30 * 60_000 : 10 * 60_000);
+        this.setCooldown(accountId, pool, until, "quota");
+      }
+      return;
+    }
+    const pool: QuotaPool =
+      verified.isOrchestrator || !model?.trim() ? "unknown" : quotaPoolForModel(model);
+    const until =
+      verified.reason === "quota"
+        ? ((pool !== "unknown" ? resetOfExhausted(knownQuota, pool) : null) ??
+            Date.now() + (knownQuota ? 30 * 60_000 : 10 * 60_000))
+        : Date.now() + 10 * 60_000;
+    this.setCooldown(accountId, pool, until, verified.reason);
   }
 
   /** Chooses a higher-quota account while creating or opening a session. */
   async lowQuotaTarget(accountId: string, model?: string | null, excluded: ReadonlySet<string> = new Set()): Promise<string | null> {
     if (!model?.trim()) return null;
+    if (isOrchestratorModel(model)) {
+      await this.poolsForModel(accountId, model).catch(() => undefined);
+    }
     const deadline = Date.now() + 1500;
-    const order = () => JSON.stringify(orderedAccountIds(this.service.store.snapshot()));
+    const order = () => JSON.stringify(orderedAccountIds(this.service.store.readonlyData()));
     const remaining = (id: string) => this.remainingQuota(id, model);
     for (let attempt = 0; attempt < 2; attempt++) {
       const settings = this.service.fallbackSettings();
@@ -554,7 +838,8 @@ export class FallbackController {
   }
 
   remainingQuota(accountId: string, model?: string | null) {
-    return poolRemainingScore(this.service.knownQuota(accountId), quotaPoolForModel(model));
+    const spec = this.resolvePoolsSync(accountId, model);
+    return this.scoreForSpec(accountId, this.service.knownQuota(accountId), spec);
   }
 
   supportsModel(accountId: string, model?: string | null): boolean {
@@ -562,14 +847,16 @@ export class FallbackController {
   }
 
   isEligible(accountId: string, model?: string | null): boolean {
+    if (this.service.isRemoving?.(accountId) || this.service.lastProbeTimedOut?.(accountId)) return false;
     const account = this.service.store.get(accountId);
-    const enabled = accountId === SYSTEM_ACCOUNT_ID ? this.service.store.snapshot().systemFallbackEnabled :
-      account?.unsafeDetail === null && account.fallbackEnabled;
-    const pool = quotaPoolForModel(model);
+    const enabled = accountId === SYSTEM_ACCOUNT_ID ? this.service.store.readonlyData().systemFallbackEnabled :
+      account?.unsafeDetail === null && account.fallbackEnabled && !this.service.isUnsafe?.(accountId);
     const hasModel = Boolean(model && model.trim());
+    const spec = this.resolvePoolsSync(accountId, model);
+    const quota = this.service.knownQuota(accountId);
     return enabled === true && this.service.knownStatus(accountId) !== "signed-out" &&
-      !this.activeCooldown(accountId, hasModel ? pool : null) &&
-      (!hasModel || (!exhausted(this.service.knownQuota(accountId), pool) && this.models?.supportsModel(accountId, model) !== false));
+      this.gatingProblem(accountId, hasModel ? quota : null, spec) === null &&
+      (!hasModel || this.models?.supportsModel(accountId, model) !== false);
   }
 
   private async handleFailure(
@@ -588,15 +875,22 @@ export class FallbackController {
     historical: boolean,
     ownerGen: number,
   ): Promise<void> {
-    const stale = () => historical || failedTurnStale() || (failedTurnId !== null && this.latestTurn.get(agentId) !== failedTurnId);
-    const reason = classify(error.message, error.code);
-    const accountScoped = isAccountScoped(reason);
+    const stale = () =>
+      historical ||
+      failedTurnStale() ||
+      !this.service.fallbackSettings().enabled ||
+      (failedTurnId !== null && this.latestTurn.get(agentId) !== failedTurnId);
+    const errorText = `${error.code ?? ""} ${error.message}`;
+    const initialReason = classify(error.message, error.code);
     const pool = quotaPoolForModel(model);
     const fromLabel = this.service.labelOf(current);
     const message = error.message.slice(0, 400);
-    // The failure may have changed the quota; the sidebar and the next choice should see it.
-    await this.service.refreshOne(current).catch(() => undefined);
-    if (this.disposed || (stale() && (!deferred || !accountScoped))) return;
+    // The failure may have changed the quota; refresh first and verify classification against live state.
+    await this.service.refreshOne(current, { skipPlan: true, timeoutMs: 10_000 }).catch(() => undefined);
+    const verified = await this.verifyFailureReason(current, model, initialReason, errorText);
+    const reason = verified.reason;
+    const accountScoped = isAccountScoped(reason);
+    if (this.disposed || !this.service.fallbackSettings().enabled || (stale() && (!deferred || !accountScoped))) return;
     const existing = this.chains.get(agentId);
     let chain: Chain;
     if (!stale() && existing) {
@@ -652,16 +946,14 @@ export class FallbackController {
     const abortTentative = () => {
       if (chain.tentative || chain.probedFallback) this.releaseChain(agentId, chain, ownerGen);
     };
-    const cooldownPool: QuotaPool = reason === "auth" ? "all" : model?.trim() ? pool : "unknown";
-    const until =
-      reason === "quota"
-        ? ((model?.trim() ? resetOfExhausted(this.service.knownQuota(current), pool) : null) ?? Date.now() + 30 * 60_000)
-        : reason === "auth"
-          ? Date.now() + 6 * 3_600_000
-          : Date.now() + 10 * 60_000;
     if (accountScoped) {
-      this.setCooldown(current, cooldownPool, until, reason);
+      this.applyAccountCooldown(current, model, verified);
     } else {
+      const cooldownPool: QuotaPool = verified.isOrchestrator || !model?.trim() ? "unknown" : pool;
+      const until =
+        reason === "transient" && initialReason === "quota"
+          ? Date.now() + 3 * 60_000
+          : Date.now() + 10 * 60_000;
       chain.probedFallback = true;
       chain.tentative = this.setTentativeCooldown(current, cooldownPool, until, reason);
     }
@@ -681,8 +973,16 @@ export class FallbackController {
         console.warn(`antigravity-accounts: queued account ${id} is unavailable for ${agentId}; trying fallback candidates`);
       }
     }
+    let lastDecision: RoutingDecision | undefined;
     for (;;) {
-      const next: string | null = preferred ?? await this.pickHealthyNext(current, chain.tried, model, strategy);
+      let next: string | null = preferred;
+      let probeTimedOut = false;
+      if (!next) {
+        const picked = await this.pickHealthyNextDetailed(current, chain.tried, model, strategy);
+        next = picked.id;
+        probeTimedOut = picked.timedOut;
+        lastDecision = picked.decision;
+      }
       preferred = null;
       if (stale()) {
         abortTentative();
@@ -698,6 +998,8 @@ export class FallbackController {
           attempt: chain.attempts,
           retries,
           message,
+          ...(probeTimedOut ? { probeTimedOut: true } : {}),
+          ...(lastDecision ? { decision: lastDecision } : {}),
         });
         return;
       }
@@ -711,6 +1013,7 @@ export class FallbackController {
         await this.note(paseo, agentId, {
           event: "switch", reason, from: fromLabel, to: this.service.labelOf(next),
           attempt: 0, retries, message,
+          ...(lastDecision ? { decision: lastDecision } : {}),
         });
         if (!obsolete()) await this.resume(paseo, agentId, obsolete, chain, ownerGen);
         else abortTentative();
@@ -756,18 +1059,27 @@ export class FallbackController {
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
   ): string | null {
     const hasModel = Boolean(model && model.trim());
-    const pool = hasModel ? quotaPoolForModel(model) : null;
     const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
     for (let index = 0; index < accounts.length; index += 1) {
       const account = accounts[index]!;
-      if (!account.usable || !account.fallbackEnabled || account.status === "signed-out") continue;
-      if (this.activeCooldown(account.id, pool)) continue;
-      if (pool && (this.models?.supportsModel(account.id, model) === false || exhausted(account.quota, pool))) continue;
+      if (
+        !account.usable ||
+        !account.fallbackEnabled ||
+        account.status === "signed-out" ||
+        this.service.isRemoving?.(account.id) ||
+        this.service.lastProbeTimedOut?.(account.id) ||
+        isProbeTimedOut(account)
+      ) {
+        continue;
+      }
+      const spec = this.resolvePoolsSync(account.id, model);
+      if (this.gatingProblem(account.id, hasModel ? account.quota : null, spec) !== null) continue;
+      if (hasModel && this.models?.supportsModel(account.id, model) === false) continue;
       candidates.push({
         id: account.id,
         orderIndex: index,
-        score: poolRemainingScore(account.quota, pool),
-        soonestReset: poolSoonestReset(account.quota, pool),
+        score: this.scoreForSpec(account.id, account.quota, spec),
+        soonestReset: this.soonestResetForSpec(account.id, account.quota, spec),
       });
     }
     if (!candidates.length) return null;
@@ -779,28 +1091,134 @@ export class FallbackController {
     return candidates[0]!.id;
   }
 
+  /** Explains why each account was selected or excluded for a model using current snapshots. */
+  async previewRouting(
+    model?: string | null,
+    workspaceId?: string | null,
+  ): Promise<RoutingDecision> {
+    await this.service.init();
+    const state = await this.service.state();
+    const strategy = state.fallback.strategy;
+    const hasModel = Boolean(model && model.trim());
+    const wsDefault = this.service.workspaceDefaultFor(workspaceId);
+    const effectiveDefault = wsDefault ?? state.defaultAccountId;
+    const ordered = state.accounts;
+    const specsByAccount = new Map<string, ResolvedPoolSpec>();
+    for (const account of ordered) {
+      specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
+    }
+    const candidates: RoutingCandidate[] = [];
+    const eligible: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
+
+    for (let index = 0; index < ordered.length; index += 1) {
+      const account = ordered[index]!;
+      const spec = specsByAccount.get(account.id) ?? this.resolvePoolsSync(account.id, model);
+      const known = this.service.knownQuota(account.id);
+      const rawScore = this.scoreForSpec(account.id, known, spec);
+      const score = rawScore >= 0 ? rawScore : null;
+      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      let reason: RoutingExclusionReason = "eligible";
+      if (!account.usable || this.service.isRemoving?.(account.id)) reason = "unusable";
+      else if (account.status === "signed-out") reason = "signed-out";
+      else if (this.service.lastProbeTimedOut?.(account.id) || isProbeTimedOut(account)) reason = "probe-timeout";
+      else if (!account.fallbackEnabled && effectiveDefault === "auto") reason = "fallback-disabled";
+      else if (gate?.kind === "cooldown") reason = "cooldown";
+      else if (hasModel && this.models?.supportsModel(account.id, model) === false) reason = "unsupported-model";
+      else if (gate?.kind === "exhausted") reason = "exhausted";
+
+      candidates.push({
+        accountId: account.id,
+        label: account.label,
+        score,
+        checkedAt: account.checkedAt,
+        reason,
+      });
+      if (reason === "eligible") {
+        eligible.push({
+          id: account.id,
+          orderIndex: index,
+          score: rawScore,
+          soonestReset: this.soonestResetForSpec(account.id, known, spec),
+        });
+      }
+    }
+
+    let chosenId: string | null = null;
+    if (effectiveDefault !== "auto") {
+      const direct = candidates.find((c) => c.accountId === effectiveDefault && c.reason === "eligible");
+      if (direct) chosenId = direct.accountId;
+    }
+    if (!chosenId && eligible.length > 0) {
+      if (strategy === "quota") {
+        eligible.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+      } else if (strategy === "reset") {
+        eligible.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+      }
+      chosenId = eligible[0]!.id;
+    }
+    const chosenLabel = chosenId ? this.service.labelOf(chosenId) : null;
+    const displaySpec =
+      (chosenId ? specsByAccount.get(chosenId) : undefined) ??
+      (ordered[0] ? specsByAccount.get(ordered[0].id) : undefined) ??
+      this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
+    return {
+      model: hasModel ? model!.trim() : null,
+      pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+      strategy,
+      chosenId,
+      chosenLabel,
+      timedOut: false,
+      candidates,
+    };
+  }
+
   /**
    * Picks the best eligible account from an ordered list using shared eligibility rules,
    * short bounded probes for unknown profiles (never risking hook timeouts), and optional score bounds.
+   * When the probe budget expires, falls back to the in-memory account snapshot so already-known
+   * healthy candidates are still evaluated instead of being discarded en masse.
    */
-  private async selectFromOrdered(
+  private async selectFromOrderedDetailed(
     ordered: readonly AccountSummary[],
     tried: ReadonlySet<string>,
     model: string | null | undefined,
     strategy: FallbackStrategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number },
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number; currentId?: string },
     initialRevision?: number,
-  ): Promise<string | null> {
+  ): Promise<{ id: string | null; timedOut: boolean; decision: RoutingDecision }> {
     const hasModel = Boolean(model && model.trim());
-    const pool = hasModel ? quotaPoolForModel(model) : null;
     const minScore = options?.minScore;
     const requireKnownQuota = options?.requireKnownQuota === true;
-    const deadline = Date.now() + (options?.budgetMs ?? 8000);
+    const totalBudget = options?.budgetMs ?? 8000;
+    const deadline = Date.now() + totalBudget;
+    // Reserve a small tail window so already-known candidates still get verified when probes run slow.
+    const probeDeadline = Date.now() + Math.max(0, totalBudget - Math.min(1200, Math.floor(totalBudget * 0.2)));
+    let timedOut = false;
     let lastAccounts = ordered;
     let lastRevision = initialRevision;
-    const freshAccounts = async () => {
+    const reasons = new Map<string, RoutingExclusionReason>();
+    // Resolve per-account Orchestrator role pools up front (within budget) so pre-filtering, scoring,
+    // and healthOf evaluate the exact same quota pools for every candidate.
+    const specsByAccount = new Map<string, ResolvedPoolSpec>();
+    if (hasModel && isOrchestratorModel(model)) {
+      const rem = Math.max(0, deadline - Date.now());
+      if (rem > 20) {
+        await awaitWithin(
+          Promise.all(
+            ordered.map(async (account) => {
+              specsByAccount.set(account.id, await this.poolsForModel(account.id, model));
+            }),
+          ),
+          Math.min(500, rem),
+        );
+      }
+    }
+    const specOf = (accountId: string): ResolvedPoolSpec =>
+      specsByAccount.get(accountId) ?? this.resolvePoolsSync(accountId, model);
+
+    const freshAccounts = async (): Promise<readonly AccountSummary[]> => {
       const remaining = deadline - Date.now();
-      if (remaining > 0) {
+      if (remaining > 150) {
         const fresh = await awaitWithin(this.service.state(), remaining);
         if (fresh) {
           lastAccounts = fresh.accounts;
@@ -808,54 +1226,193 @@ export class FallbackController {
           return lastAccounts;
         }
       }
-      // At the deadline, reuse a still-current snapshot without starting more I/O.
+      // At or near the deadline, read the latest synchronous in-memory snapshot instead of discarding all candidates.
+      const live = this.service.cachedAccountsSnapshot();
+      if (live.length > 0) {
+        lastAccounts = live;
+        lastRevision = this.service.currentRevision();
+        return lastAccounts;
+      }
       if (lastRevision !== undefined && this.service.currentRevision() === lastRevision) return lastAccounts;
-      return null;
+      return lastAccounts;
     };
-    const probe = async (accountId: string, remaining: number) => {
-      const timeoutMs = Math.min(5000, remaining);
+    const probe = async (accountId: string, remaining: number): Promise<boolean> => {
+      const timeoutMs = Math.min(4500, remaining);
       const request = this.service.refreshOne(accountId, { skipPlan: true, timeoutMs });
-      await awaitWithin(request, timeoutMs).catch(() => undefined);
+      const res = await awaitWithin(request.then(() => true), timeoutMs).catch(() => undefined);
+      // Treat both outer awaitWithin expiry and inner CLI timeout (which resolves refreshOne with error status) as probe timeout.
+      if (res === undefined || this.service.lastProbeTimedOut?.(accountId)) {
+        timedOut = true;
+        return false;
+      }
+      return true;
     };
 
-    const eligibleBeforeProbe = ordered.filter((account) => {
-      if (tried.has(account.id)) return false;
-      if (!account.fallbackEnabled || !account.usable || account.status === "signed-out") return false;
-      if (this.activeCooldown(account.id, pool)) return false;
-      if (hasModel && this.models?.supportsModel(account.id, model) === false) return false;
-      return true;
-    });
-    if (!eligibleBeforeProbe.length) return null;
+    const isFreshUnsupported = (accountId: string): boolean => {
+      if (!hasModel || !this.models) return false;
+      if (this.models.supportsModel(accountId, model) !== false) return false;
+      // Only pre-filter negative catalog results while the catalog is still within TTL so upgraded accounts can re-probe.
+      return this.models.isCatalogFresh ? this.models.isCatalogFresh(accountId) : true;
+    };
+
+    const eligibleBeforeProbe: AccountSummary[] = [];
+    for (const account of ordered) {
+      if (options?.currentId && account.id === options.currentId) {
+        reasons.set(account.id, "current");
+        continue;
+      }
+      if (tried.has(account.id)) {
+        reasons.set(account.id, "tried");
+        continue;
+      }
+      if (!account.usable || this.service.isRemoving?.(account.id)) {
+        reasons.set(account.id, "unusable");
+        continue;
+      }
+      if (account.status === "signed-out") {
+        reasons.set(account.id, "signed-out");
+        continue;
+      }
+      if (!account.fallbackEnabled) {
+        reasons.set(account.id, "fallback-disabled");
+        continue;
+      }
+      const spec = specOf(account.id);
+      if (this.gatingProblem(account.id, null, spec)?.kind === "cooldown") {
+        reasons.set(account.id, "cooldown");
+        continue;
+      }
+      if (isFreshUnsupported(account.id)) {
+        reasons.set(account.id, "unsupported-model");
+        continue;
+      }
+      eligibleBeforeProbe.push(account);
+    }
+
+    const buildDecision = (chosenId: string | null, snapshotAccounts: readonly AccountSummary[]): RoutingDecision => {
+      const byId = new Map(snapshotAccounts.map((a) => [a.id, a]));
+      const candidates: RoutingCandidate[] = ordered.map((orig) => {
+        const fresh = byId.get(orig.id) ?? orig;
+        const spec = specOf(fresh.id);
+        const known = this.service.knownQuota(fresh.id);
+        const rawScore = this.scoreForSpec(fresh.id, known, spec);
+        return {
+          accountId: fresh.id,
+          label: fresh.label,
+          score: rawScore >= 0 ? rawScore : null,
+          checkedAt: fresh.checkedAt,
+          reason: reasons.get(fresh.id) ?? "eligible",
+        };
+      });
+      const displaySpec =
+        (chosenId ? specOf(chosenId) : undefined) ??
+        (ordered[0] ? specOf(ordered[0].id) : undefined) ??
+        this.resolvePoolsSync(SYSTEM_ACCOUNT_ID, model);
+      return {
+        model: hasModel ? model!.trim() : null,
+        pool: hasModel ? this.displayPoolForSpec(displaySpec) : "gemini",
+        strategy,
+        chosenId,
+        chosenLabel: chosenId ? this.service.labelOf(chosenId) : null,
+        timedOut,
+        candidates,
+      };
+    };
+
+    if (!eligibleBeforeProbe.length) {
+      return { id: null, timedOut: false, decision: buildDecision(null, ordered) };
+    }
 
     const evaluate = (account: AccountSummary, orderIndex: number) => {
-      if (!account.fallbackEnabled || !account.usable || account.status === "signed-out") return null;
-      if (this.activeCooldown(account.id, pool)) return null;
-      if (hasModel && this.models?.supportsModel(account.id, model) === false) return null;
+      if (!account.usable || this.service.isRemoving?.(account.id)) {
+        reasons.set(account.id, "unusable");
+        return null;
+      }
+      if (account.status === "signed-out") {
+        reasons.set(account.id, "signed-out");
+        return null;
+      }
+      if (!account.fallbackEnabled) {
+        reasons.set(account.id, "fallback-disabled");
+        return null;
+      }
+      const spec = specOf(account.id);
       const known = this.service.knownQuota(account.id);
-      if (pool && exhausted(known, pool)) return null;
-      const score = poolRemainingScore(known, pool);
-      if (requireKnownQuota && score < 0) return null;
-      if (minScore !== undefined && (score < 0 || score <= minScore)) return null;
+      const gate = this.gatingProblem(account.id, hasModel ? known : null, spec);
+      if (gate?.kind === "cooldown") {
+        reasons.set(account.id, "cooldown");
+        return null;
+      }
+      if (isFreshUnsupported(account.id)) {
+        reasons.set(account.id, "unsupported-model");
+        return null;
+      }
+      if (gate?.kind === "exhausted") {
+        reasons.set(account.id, "exhausted");
+        return null;
+      }
+      if (this.service.lastProbeTimedOut?.(account.id)) {
+        timedOut = true;
+        reasons.set(account.id, "probe-timeout");
+        return null;
+      }
+      const score = this.scoreForSpec(account.id, known, spec);
+      if (requireKnownQuota && score < 0) {
+        reasons.set(account.id, "unknown-quota");
+        return null;
+      }
+      if (minScore !== undefined && (score < 0 || score <= minScore)) {
+        reasons.set(account.id, score < 0 ? "unknown-quota" : "low-score");
+        return null;
+      }
+      reasons.set(account.id, "eligible");
       return {
         id: account.id,
         orderIndex,
         score,
-        soonestReset: poolSoonestReset(known, pool),
+        soonestReset: this.soonestResetForSpec(account.id, known, spec),
       };
     };
 
     const verifyCandidate = async (id: string): Promise<boolean> => {
-      if (id !== SYSTEM_ACCOUNT_ID && !(await this.service.hasSignInFile(id))) return false;
+      if (id !== SYSTEM_ACCOUNT_ID) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          timedOut = true;
+          reasons.set(id, "probe-timeout");
+          return false;
+        }
+        const hasToken = await awaitWithin(this.service.hasSignInFile(id), remaining);
+        if (hasToken === undefined) {
+          timedOut = true;
+          reasons.set(id, "probe-timeout");
+          return false;
+        }
+        if (!hasToken) {
+          reasons.set(id, "signed-out");
+          return false;
+        }
+      }
       if (!hasModel || !this.models) return true;
+      const fresh = this.models.isCatalogFresh ? this.models.isCatalogFresh(id) : true;
       const known = this.models.supportsModel(id, model);
-      if (known !== null) return known;
+      if (known !== null && fresh) {
+        if (!known) reasons.set(id, "unsupported-model");
+        return known;
+      }
       const remaining = deadline - Date.now();
-      if (!this.models.ensureModelSupport || remaining <= 0) return true;
+      if (!this.models.ensureModelSupport || remaining <= 0) {
+        return known !== false;
+      }
       const supported = await awaitWithin(
         this.models.ensureModelSupport(id, model).catch(() => null),
         Math.min(4000, remaining),
       );
-      return supported !== false;
+      if (supported === false) {
+        reasons.set(id, "unsupported-model");
+        return false;
+      }
+      return true;
     };
 
     // Priority order can short-circuit as soon as the first eligible candidate checks out.
@@ -864,35 +1421,58 @@ export class FallbackController {
         const account = eligibleBeforeProbe[index]!;
         const needsProbe =
           (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+          Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
           hasExpiredReset(this.service.knownQuota(account.id));
+        let candidateTimedOut = false;
         if (needsProbe) {
-          const remaining = deadline - Date.now();
-          if (remaining > 0) await probe(account.id, remaining);
+          const remaining = probeDeadline - Date.now();
+          if (remaining > 50) {
+            candidateTimedOut = !(await probe(account.id, remaining));
+          } else {
+            timedOut = true;
+            candidateTimedOut = true;
+          }
         }
         const accounts = await freshAccounts();
-        if (!accounts) return null;
         const fresh = accounts.find((entry) => entry.id === account.id);
         if (!fresh) continue;
+        if ((candidateTimedOut && fresh.status === "unknown") || this.service.lastProbeTimedOut?.(account.id)) {
+          // Skip any candidate with a live or cached CLI timeout so known-healthy accounts always win until a probe succeeds.
+          timedOut = true;
+          reasons.set(account.id, "probe-timeout");
+          continue;
+        }
         const picked = evaluate(fresh, index);
-        if (picked && (await verifyCandidate(picked.id))) return picked.id;
+        if (picked && (await verifyCandidate(picked.id))) {
+          return { id: picked.id, timedOut, decision: buildDecision(picked.id, accounts) };
+        }
       }
-      return null;
+      return { id: null, timedOut, decision: buildDecision(null, lastAccounts) };
     }
 
-    // For quota/reset strategies, probe unknown or expired-window profiles with bounded concurrency and shared time budget.
+    // For quota/reset strategies, probe unknown, previously timed-out, or expired-window profiles with bounded concurrency.
     const toProbe = eligibleBeforeProbe.filter(
       (account) =>
         (account.status === "unknown" && (account.id !== SYSTEM_ACCOUNT_ID || requireKnownQuota)) ||
+        Boolean(this.service.lastProbeTimedOut?.(account.id)) ||
         hasExpiredReset(this.service.knownQuota(account.id)),
     );
+    const timedOutProbes = new Set<string>();
     if (toProbe.length > 0) {
       let cursor = 0;
       const worker = async () => {
         while (cursor < toProbe.length) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
+          const remaining = probeDeadline - Date.now();
+          if (remaining <= 50) {
+            timedOut = true;
+            while (cursor < toProbe.length) {
+              timedOutProbes.add(toProbe[cursor++]!.id);
+            }
+            break;
+          }
           const next = toProbe[cursor++]!;
-          await probe(next.id, remaining);
+          const ok = await probe(next.id, remaining);
+          if (!ok) timedOutProbes.add(next.id);
         }
       };
       const concurrency = Math.min(3, toProbe.length);
@@ -900,26 +1480,31 @@ export class FallbackController {
     }
 
     const accounts = await freshAccounts();
-    if (!accounts) return null;
     const freshById = new Map(accounts.map((entry) => [entry.id, entry]));
     const candidates: Array<{ id: string; orderIndex: number; score: number; soonestReset: number }> = [];
     for (let index = 0; index < eligibleBeforeProbe.length; index += 1) {
       const fresh = freshById.get(eligibleBeforeProbe[index]!.id);
       if (!fresh) continue;
+      if (timedOutProbes.has(fresh.id) && (fresh.status === "unknown" || this.service.lastProbeTimedOut?.(fresh.id))) {
+        reasons.set(fresh.id, "probe-timeout");
+        continue;
+      }
       const evaluated = evaluate(fresh, index);
       if (evaluated) candidates.push(evaluated);
     }
 
-    if (!candidates.length) return null;
+    if (!candidates.length) return { id: null, timedOut, decision: buildDecision(null, accounts) };
     if (strategy === "quota") {
       candidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
     } else if (strategy === "reset") {
       candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
     }
     for (const candidate of candidates) {
-      if (await verifyCandidate(candidate.id)) return candidate.id;
+      if (await verifyCandidate(candidate.id)) {
+        return { id: candidate.id, timedOut, decision: buildDecision(candidate.id, accounts) };
+      }
     }
-    return null;
+    return { id: null, timedOut, decision: buildDecision(null, accounts) };
   }
 
   /**
@@ -933,10 +1518,17 @@ export class FallbackController {
     const budget = options?.budgetMs ?? 8000;
     const deadline = Date.now() + budget;
     const state = await awaitWithin(this.service.state(), budget);
-    if (!state) return null;
-    return this.selectFromOrdered(state.accounts, options?.tried ?? new Set(), model, strategy, {
-      budgetMs: Math.max(0, deadline - Date.now()),
-    }, state.revision);
+    const accounts = state?.accounts ?? this.service.cachedAccountsSnapshot();
+    if (!accounts.length) return null;
+    const picked = await this.selectFromOrderedDetailed(
+      accounts,
+      options?.tried ?? new Set(),
+      model,
+      strategy,
+      { budgetMs: Math.max(0, deadline - Date.now()) },
+      state?.revision ?? this.service.currentRevision(),
+    );
+    return picked.id;
   }
 
   /**
@@ -950,45 +1542,149 @@ export class FallbackController {
     strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
     options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number },
   ): Promise<string | null> {
+    const detailed = await this.pickNextDetailed(current, tried, model, strategy, options);
+    return detailed.id;
+  }
+
+  private async pickNextDetailed(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy: FallbackStrategy = this.service.fallbackSettings().strategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number },
+  ): Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }> {
     const budget = options?.budgetMs ?? 8000;
     const deadline = Date.now() + budget;
     const state = await awaitWithin(this.service.state(), budget);
-    if (!state) return null;
-    const index = state.accounts.findIndex(account => account.id === current);
-    const ordered = index < 0 ? state.accounts : [...state.accounts.slice(index + 1), ...state.accounts.slice(0, index)];
-    return this.selectFromOrdered(ordered, tried, model, strategy, { ...options, budgetMs: Math.max(0, deadline - Date.now()) }, state.revision);
+    const accounts = state?.accounts ?? this.service.cachedAccountsSnapshot();
+    if (!accounts.length) return { id: null, timedOut: true };
+    const index = accounts.findIndex((account) => account.id === current);
+    const ordered = index < 0 ? accounts : [...accounts.slice(index + 1), ...accounts.slice(0, index)];
+    return this.selectFromOrderedDetailed(
+      ordered,
+      tried,
+      model,
+      strategy,
+      { ...options, currentId: current, budgetMs: Math.max(0, deadline - Date.now()) },
+      state?.revision ?? this.service.currentRevision(),
+    );
   }
 
-  private async pickHealthy(
-    model: string | null | undefined, tried: ReadonlySet<string>, budgetMs: number,
-    pick: (rejected: ReadonlySet<string>, remaining: number) => Promise<string | null>,
-  ): Promise<string | null> {
+  private async pickHealthyDetailed(
+    model: string | null | undefined,
+    tried: ReadonlySet<string>,
+    budgetMs: number,
+    pick: (rejected: ReadonlySet<string>, remaining: number) => Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }>,
+  ): Promise<{ id: string | null; timedOut: boolean; decision?: RoutingDecision }> {
     const deadline = Date.now() + budgetMs;
     const rejected = new Set(tried);
-    while (Date.now() < deadline) {
-      const id = await pick(rejected, deadline - Date.now());
-      if (!id || rejected.has(id) || Date.now() >= deadline) break;
+    let anyTimedOut = false;
+    let lastDecision: RoutingDecision | undefined;
+    while (Date.now() < deadline + 50) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const res = await pick(rejected, remaining);
+      if (res.timedOut) anyTimedOut = true;
+      if (res.decision) lastDecision = res.decision;
+      const id = res.id;
+      if (!id || rejected.has(id)) break;
       rejected.add(id);
       try {
         this.service.assertAccountOpenable(id);
       } catch {
         continue;
       }
-      const reason = await awaitWithin(this.healthOf(id, model), deadline - Date.now());
-      if (reason === null && this.isEligible(id, model)) return id;
+      // Respect strict caller budgets (e.g. short 200ms checks) while keeping a brief grace window for normal 8s budgets.
+      const left = deadline - Date.now();
+      const verifyMs = budgetMs >= 1000 ? Math.max(800, left) : left;
+      const reason = verifyMs > 0 ? await awaitWithin(this.healthOf(id, model), verifyMs) : undefined;
+      if (reason === undefined) {
+        anyTimedOut = true;
+        if (lastDecision) {
+          lastDecision = {
+            ...lastDecision,
+            chosenId: null,
+            chosenLabel: null,
+            timedOut: true,
+            candidates: lastDecision.candidates.map((c) =>
+              c.accountId === id ? { ...c, reason: "probe-timeout" } : c,
+            ),
+          };
+        }
+        continue;
+      }
+      if (reason === null && this.isEligible(id, model)) {
+        return {
+          id,
+          timedOut: anyTimedOut,
+          decision: lastDecision ? { ...lastDecision, timedOut: anyTimedOut } : undefined,
+        };
+      }
+      if (lastDecision && lastDecision.chosenId === id) {
+        const mappedReason: RoutingExclusionReason =
+          reason === "quota"
+            ? "exhausted"
+            : reason === "auth"
+              ? "signed-out"
+              : "unusable";
+        lastDecision = {
+          ...lastDecision,
+          chosenId: null,
+          chosenLabel: null,
+          timedOut: anyTimedOut,
+          candidates: lastDecision.candidates.map((c) =>
+            c.accountId === id ? { ...c, reason: mappedReason } : c,
+          ),
+        };
+      }
     }
-    return null;
+    return {
+      id: null,
+      timedOut: anyTimedOut,
+      decision: lastDecision
+        ? { ...lastDecision, chosenId: null, chosenLabel: null, timedOut: anyTimedOut }
+        : undefined,
+    };
   }
 
-  pickHealthyBest(model?: string | null, tried: ReadonlySet<string> = new Set(), options?: { budgetMs?: number }) {
-    return this.pickHealthy(model, tried, options?.budgetMs ?? 8000,
-      (rejected, budgetMs) => this.pickBest(model, undefined, { tried: rejected, budgetMs }));
+  async pickHealthyBest(model?: string | null, tried: ReadonlySet<string> = new Set(), options?: { budgetMs?: number }) {
+    const res = await this.pickHealthyDetailed(model, tried, options?.budgetMs ?? 8000, async (rejected, budgetMs) => {
+      const deadline = Date.now() + budgetMs;
+      const state = await awaitWithin(this.service.state(), budgetMs);
+      const accounts = state?.accounts ?? this.service.cachedAccountsSnapshot();
+      if (!accounts.length) return { id: null, timedOut: true };
+      return this.selectFromOrderedDetailed(
+        accounts,
+        rejected,
+        model,
+        this.service.fallbackSettings().strategy,
+        { budgetMs: Math.max(0, deadline - Date.now()) },
+        state?.revision ?? this.service.currentRevision(),
+      );
+    });
+    return res.id;
   }
 
-  pickHealthyNext(current: string, tried: ReadonlySet<string>, model?: string | null, strategy?: FallbackStrategy,
-    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number }) {
-    return this.pickHealthy(model, tried, options?.budgetMs ?? 8000,
-      (rejected, budgetMs) => this.pickNext(current, rejected, model, strategy, { ...options, budgetMs }));
+  async pickHealthyNext(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackStrategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number },
+  ) {
+    const res = await this.pickHealthyNextDetailed(current, tried, model, strategy, options);
+    return res.id;
+  }
+
+  private pickHealthyNextDetailed(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackStrategy,
+    options?: { minScore?: number; requireKnownQuota?: boolean; budgetMs?: number },
+  ) {
+    return this.pickHealthyDetailed(model, tried, options?.budgetMs ?? 8000, (rejected, budgetMs) =>
+      this.pickNextDetailed(current, rejected, model, strategy, { ...options, budgetMs }),
+    );
   }
 
   /**
@@ -996,15 +1692,17 @@ export class FallbackController {
    * a missing sign-in file, a signed-out or unsafe account, an exhausted quota, or a cooldown.
    */
   async healthOf(accountId: string, model?: string | null): Promise<FailureKind | null> {
-    const pool = model?.trim() ? quotaPoolForModel(model) : null;
-    const cooling = this.activeCooldown(accountId, pool);
-    if (cooling) return cooling.reason;
+    if (this.service.isRemoving?.(accountId)) return "auth";
+    const spec = await this.poolsForModel(accountId, model);
+    const hasModel = Boolean(model && model.trim());
     const state = await this.service.state();
     const account = state.accounts.find((entry) => entry.id === accountId);
     if (!account || !account.usable || account.status === "signed-out") return "auth";
+    const knownQuota = this.service.knownQuota(accountId);
+    const gate = this.gatingProblem(accountId, hasModel ? knownQuota : null, spec);
+    if (gate) return gate.reason;
     if (account.kind === "profile" && !(await this.service.hasSignInFile(accountId))) return "auth";
-    if (pool && this.models?.supportsModel(accountId, model) === false) return "error";
-    if (pool && exhausted(this.service.knownQuota(accountId), pool)) return "quota";
+    if (hasModel && this.models?.supportsModel(accountId, model) === false) return "error";
     return null;
   }
 
@@ -1032,6 +1730,7 @@ export class FallbackController {
     const snapshot = await handle.refresh().catch(() => null);
     if (
       stale() ||
+      !this.service.fallbackSettings().enabled ||
       !snapshot ||
       snapshot.agent.archivedAt ||
       snapshot.agent.activeTurn ||
@@ -1043,6 +1742,11 @@ export class FallbackController {
     }
     chain.resumeState = "sending";
     try {
+      if (stale() || !this.service.fallbackSettings().enabled) {
+        chain.resumeState = "idle";
+        release();
+        return;
+      }
       await handle.send(RESUME_PROMPT);
       if (chain.resumeState === "sending") chain.resumeState = "sent";
     } catch (error) {

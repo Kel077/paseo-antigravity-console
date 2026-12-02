@@ -3,7 +3,17 @@ import { openExternalUrl, useRpc, useTranslation } from "@getpaseo/plugin/client
 import { copyText, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
-import { cancelSignInRpc, startSignInRpc, submitSignInRpc, type AccountSummary, type AccountsState } from "../shared/contracts";
+import {
+  cancelSignInRpc,
+  getSignInStatusRpc,
+  listAccountsRpc,
+  startSignInAsyncRpc,
+  startSignInRpc,
+  submitSignInAsyncRpc,
+  type AccountSummary,
+  type AccountsState,
+  type SignInPhase,
+} from "../shared/contracts";
 import { relative } from "./format";
 import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
@@ -65,8 +75,10 @@ export function SignIn({
   accept(state: AccountsState): void;
   close(): void;
 }) {
-  const start = useRpc(startSignInRpc);
-  const submit = useRpc(submitSignInRpc);
+  const startAsync = useRpc(startSignInAsyncRpc);
+  const submitAsync = useRpc(submitSignInAsyncRpc);
+  const getStatus = useRpc(getSignInStatusRpc);
+  const listAccounts = useRpc(listAccountsRpc);
   const cancel = useRpc(cancelSignInRpc);
   const toast = useToast();
   const { t, locale } = useTranslation(messages);
@@ -75,6 +87,7 @@ export function SignIn({
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState<SignInPhase | null>(null);
   const [opened, setOpened] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [now, setNow] = useState(Date.now);
@@ -94,17 +107,44 @@ export function SignIn({
     setSession(null);
     setSessionAlive(false);
     setOpened(false);
-    void start({ accountId: account.id })
-      .then((result) => {
-        if (disposed) return cancel({ loginId: result.loginId }).then(() => undefined);
-        login.current = result.loginId;
-        setSession(result);
-        setSessionAlive(true);
-        return undefined;
-      })
-      .catch((reason: unknown) => {
+    void (async () => {
+      try {
+        const started = await startAsync({ accountId: account.id });
+        if (disposed) {
+          void cancel({ loginId: started.loginId }).catch(() => undefined);
+          return;
+        }
+        login.current = started.loginId;
+        let current = started;
+        // Allow enough time for a prior queued sign-in submission (up to 90s) + CLI startup; explicitly cancel on timeout.
+        const deadline = Date.now() + 150_000;
+        while (!disposed && current.phase === "starting") {
+          if (Date.now() > deadline) {
+            login.current = null;
+            void cancel({ loginId: started.loginId }).catch(() => undefined);
+            throw new Error(t("signin.timeout"));
+          }
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          if (disposed) return;
+          const polled = await getStatus({ loginId: started.loginId }).catch(() => null);
+          if (polled) current = polled;
+        }
+        if (disposed) return;
+        if (current.phase === "waiting" && current.url && current.expiresAt) {
+          setSession({ loginId: current.loginId, url: current.url, expiresAt: current.expiresAt });
+          setSessionAlive(true);
+          return;
+        }
+        if (current.phase === "cancelled") {
+          login.current = null;
+          return;
+        }
+        login.current = null;
+        setError(current.error || t("signin.failed"));
+      } catch (reason: unknown) {
         if (!disposed) setError(errorMessage(reason));
-      });
+      }
+    })();
     return () => {
       disposed = true;
       active.current = false;
@@ -112,12 +152,13 @@ export function SignIn({
       login.current = null;
       if (loginId) void cancel({ loginId }).catch(() => undefined);
     };
-  }, [account.id, attempt, start, cancel]);
+  }, [account.id, attempt, startAsync, getStatus, cancel, t]);
 
   const expired = session ? Date.parse(session.expiresAt) <= now : false;
 
   async function finish() {
     if (!login.current || busy) return;
+    const loginId = login.current;
     const trimmed = code.trim();
     if (!trimmed) return;
     if (/[\r\n]/.test(trimmed)) {
@@ -125,15 +166,51 @@ export function SignIn({
       return;
     }
     setBusy(true);
+    setPhase("submitting");
     setError("");
     try {
-      const state = await submit({ loginId: login.current, code: trimmed });
-      login.current = null;
-      setSessionAlive(false);
-      accept(state);
-      if (active.current) {
-        toast.show(t("signin.done", { label: accountName }), { variant: "success" });
-        close();
+      const initial = await submitAsync({ loginId, code: trimmed });
+      if (!active.current) return;
+      setPhase(initial.phase);
+      // Poll lightweight status endpoint so slow OAuth/probe flows never trip Paseo's 30s RPC timeout.
+      const deadline = Date.now() + 150_000;
+      let latest = initial;
+      while (
+        active.current &&
+        (latest.phase === "waiting" || latest.phase === "submitting" || latest.phase === "scanning" || latest.phase === "probing")
+      ) {
+        if (Date.now() > deadline) {
+          throw new Error(t("signin.timeout"));
+        }
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        if (!active.current) return;
+        const polled = await getStatus({ loginId }).catch(() => null);
+        if (!polled) continue;
+        latest = polled;
+        if (active.current) setPhase(polled.phase);
+      }
+      if (!active.current) return;
+      if (latest.phase === "done") {
+        login.current = null;
+        setSessionAlive(false);
+        const state = await listAccounts({}).catch(() => null);
+        if (state) accept(state);
+        if (active.current) {
+          toast.show(t("signin.done", { label: accountName }), { variant: "success" });
+          close();
+        }
+        return;
+      }
+      if (latest.phase === "cancelled") {
+        login.current = null;
+        setSessionAlive(false);
+        return;
+      }
+      const raw = latest.error ?? t("signin.failed");
+      setError(latest.retryable ? raw.replace(RETRYABLE_INPUT_PREFIX, "") : raw);
+      if (!latest.retryable) {
+        login.current = null;
+        setSessionAlive(false);
       }
     } catch (reason) {
       if (active.current) {
@@ -148,17 +225,36 @@ export function SignIn({
         }
       }
     } finally {
-      if (active.current) setBusy(false);
+      if (active.current) {
+        setBusy(false);
+        setPhase(null);
+      }
     }
+  }
+
+  function cancelAndClose() {
+    active.current = false;
+    const loginId = login.current;
+    login.current = null;
+    if (loginId) void cancel({ loginId }).catch(() => undefined);
+    close();
   }
 
   function restart() {
     setCode("");
+    setPhase(null);
     setAttempt((value) => value + 1);
   }
 
+  const busyLabel =
+    phase === "scanning"
+      ? t("signin.stageScanning")
+      : phase === "probing"
+        ? t("signin.stageProbing")
+        : t("signin.waiting");
+
   return (
-    <Modal open title={t("signin.title", { label: accountName })} onOpenChange={(open) => { if (!open && !busy) close(); }}>
+    <Modal open title={t("signin.title", { label: accountName })} onOpenChange={(open) => { if (!open) cancelAndClose(); }}>
       <Modal.Content>
         {!session && !error ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.lg }}>
@@ -236,7 +332,7 @@ export function SignIn({
         ) : null}
 
         <View style={{ flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: space.sm, marginTop: space.sm }}>
-          <Button colors={colors} variant="ghost" label={t("dialog.cancel")} disabled={busy} onPress={close} />
+          <Button colors={colors} variant="ghost" label={t("dialog.cancel")} onPress={cancelAndClose} />
           {!sessionAlive || error || expired ? (
             <Button colors={colors} variant="secondary" icon="RotateCcw" label={t("signin.restart")} disabled={busy} onPress={restart} />
           ) : null}
@@ -245,7 +341,7 @@ export function SignIn({
               colors={colors}
               variant="primary"
               icon={busy ? undefined : "Check"}
-              label={busy ? t("signin.waiting") : t("signin.submit")}
+              label={busy ? busyLabel : t("signin.submit")}
               loading={busy}
               disabled={!code.trim()}
               onPress={() => void finish()}

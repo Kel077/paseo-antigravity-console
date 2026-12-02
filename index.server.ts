@@ -1,22 +1,29 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  accountRemovalPreviewRpc,
   agentTasksRpc,
+  cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
   contextUsageRpc,
+  conversationUsageDetailRpc,
   createAccountRpc,
   getOrchestratorRpc,
+  getPricingOverridesRpc,
   getPricingRpc,
+  getSignInStatusRpc,
   listAccountsRpc,
   listAgentArtifactsRpc,
   listSubagentsRpc,
   migrateAccountAgentsRpc,
   moveAccountRpc,
+  pendingQuestionsRpc,
   readAgentArtifactRpc,
   recoverSavedFilesRpc,
   refreshAccountsRpc,
   removeAccountRpc,
   renameAccountRpc,
+  routingPreviewRpc,
   savedFilesRpc,
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
@@ -25,11 +32,14 @@ import {
   setFallbackRpc,
   setOrchestratorRpc,
   setPricingRpc,
+  setWorkspaceDefaultAccountRpc,
   signOutAccountRpc,
+  startSignInAsyncRpc,
   startSignInRpc,
   subagentArtifactRpc,
   subagentCountsRpc,
   subagentDetailRpc,
+  submitSignInAsyncRpc,
   submitSignInRpc,
   switchAgentAccountRpc,
   usageDailyRpc,
@@ -40,7 +50,15 @@ import { AccountService } from "./server/accounts";
 import { ArtifactReader } from "./server/artifacts";
 import { ContextReader } from "./server/context";
 import { FallbackController } from "./server/fallback";
-import { PendingSwitches, migrateAccountAgents, registerHooks, switchAgentAccount } from "./server/hooks";
+import {
+  PendingSwitches,
+  cancelPendingSwitch,
+  countActiveAgentsOnAccount,
+  migrateAccountAgents,
+  previewAccountRemoval,
+  registerHooks,
+  switchAgentAccount,
+} from "./server/hooks";
 import { OrchestratorSettings } from "./server/orchestrator";
 import { PricingStore } from "./server/pricing";
 import { UsageStatsReader } from "./server/stats";
@@ -57,7 +75,9 @@ export default function contribute(server: PluginServerContext) {
   const context = new ContextReader();
   const stats = new UsageStatsReader();
   const pricing = new PricingStore();
-  const subagents = new SubagentReader(context);
+  const subagents = new SubagentReader(context, (conversationId) =>
+    stats.conversationCost(conversationId, pricing.snapshot()),
+  );
   const artifacts = new ArtifactReader(context, subagents);
   const orchestrator = new OrchestratorSettings(service);
   const ready = Promise.all([service.init(), pricing.load()]).then(() => undefined);
@@ -140,8 +160,9 @@ export default function contribute(server: PluginServerContext) {
   sweepTimer.unref?.();
 
   const fallback = new FallbackController(service, pending, orchestrator);
-  const removers = [fallback.register(server, () => registerHooks(server, service, pending, fallback, {
-    onConversationAccount: (conversationId, accountId, at) => stats.recordConversationAccount(conversationId, accountId, at),
+  const removers: Array<() => void | Promise<void>> = [fallback.register(server, () => registerHooks(server, service, pending, fallback, {
+    onConversationAccount: (conversationId, accountId, at) =>
+      stats.recordConversationAccount(conversationId, accountId, at, service.labelOf(accountId)),
     onAgentArchived: (agentId) => {
       context.forget(agentId);
       subagents.forget(agentId);
@@ -152,18 +173,30 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listAccountsRpc, async ({ refresh }) => {
     await ready;
-    if (refresh) await service.refreshAll({ forcePlan: true });
+    if (refresh) service.startRefreshAll({ forcePlan: true });
     return accountState();
   });
 
-  server.handle(refreshAccountsRpc, async ({ accountId }) => {
+  server.handle(refreshAccountsRpc, async ({ accountId, async: runAsync }) => {
     await ready;
     if (accountId) {
       service.requireAccount(accountId);
-      await service.refreshOne(accountId, { forcePlan: true });
+      if (runAsync) {
+        service.startRefreshOne(accountId, { forcePlan: true });
+      } else {
+        await service.refreshOne(accountId, { forcePlan: true });
+      }
+    } else if (runAsync) {
+      service.startRefreshAll({ forcePlan: true });
     } else {
       await service.refreshAll({ forcePlan: true });
     }
+    return accountState();
+  });
+
+  server.handle(setWorkspaceDefaultAccountRpc, async ({ workspaceId, accountId }) => {
+    await ready;
+    await service.setWorkspaceDefault(workspaceId, accountId);
     return accountState();
   });
 
@@ -243,9 +276,17 @@ export default function contribute(server: PluginServerContext) {
     return { moved };
   });
 
-  server.handle(removeAccountRpc, async ({ accountId }) => {
+  server.handle(accountRemovalPreviewRpc, async ({ accountId }, { paseo }) => {
     await ready;
-    const moved = await service.remove(accountId);
+    return previewAccountRemoval(paseo, service, pending, accountId);
+  });
+
+  server.handle(removeAccountRpc, async ({ accountId, force }, { paseo }) => {
+    await ready;
+    const moved = await service.remove(accountId, {
+      force,
+      checkActiveAgents: force ? undefined : () => countActiveAgentsOnAccount(paseo, pending, accountId),
+    });
     fallback.clearCooldown(accountId);
     orchestrator.invalidateAccount(accountId);
     return { state: await accountState(), moved };
@@ -264,18 +305,34 @@ export default function contribute(server: PluginServerContext) {
     return service.startSignIn(accountId);
   });
 
+  server.handle(startSignInAsyncRpc, async ({ accountId }) => {
+    await ready;
+    return service.startSignInAsync(accountId);
+  });
+
+  const onSignInDone = (accountId: string) => {
+    fallback.clearCooldown(accountId);
+    orchestrator.invalidateAccount(accountId);
+  };
+
   server.handle(submitSignInRpc, async ({ loginId, code }) => {
     await ready;
-    const accountId = service.signIns.accountOf(loginId);
-    await service.submitSignIn(loginId, code);
-    if (accountId) {
-      fallback.clearCooldown(accountId);
-      orchestrator.invalidateAccount(accountId);
-    }
+    await service.submitSignIn(loginId, code, onSignInDone);
     return accountState();
   });
 
+  server.handle(submitSignInAsyncRpc, async ({ loginId, code }) => {
+    await ready;
+    return service.submitSignInAsync(loginId, code, onSignInDone);
+  });
+
+  server.handle(getSignInStatusRpc, async ({ loginId }) => {
+    await ready;
+    return service.getSignInStatus(loginId);
+  });
+
   server.handle(cancelSignInRpc, async ({ loginId }) => {
+    await ready;
     service.cancelSignIn(loginId);
     return {};
   });
@@ -284,8 +341,20 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     fallback.cancelAgent(input.agentId);
     const outcome = await switchAgentAccount(paseo, service, pending, input);
-    if (outcome.result !== "unchanged") fallback.clearCooldown(input.accountId, false);
+    if (outcome.result === "switched" || outcome.result === "scheduled") {
+      fallback.clearCooldown(input.accountId, false);
+    }
     return outcome;
+  });
+
+  server.handle(cancelPendingSwitchRpc, async ({ agentId }, { paseo }) => {
+    await ready;
+    return cancelPendingSwitch(paseo, pending, agentId);
+  });
+
+  server.handle(routingPreviewRpc, async ({ model, workspaceId }) => {
+    await ready;
+    return fallback.previewRouting(model, workspaceId);
   });
 
   server.handle(migrateAccountAgentsRpc, async (input, { paseo }) => {
@@ -305,6 +374,16 @@ export default function contribute(server: PluginServerContext) {
   server.handle(usageDailyRpc, async (filter) => {
     await ready;
     return stats.daily(filter, pricing.snapshot());
+  });
+
+  server.handle(conversationUsageDetailRpc, async ({ conversationId }) => {
+    await ready;
+    return stats.conversationDetail(conversationId, (id) => service.labelOf(id), pricing.snapshot());
+  });
+
+  server.handle(getPricingOverridesRpc, async () => {
+    await ready;
+    return { overrides: await pricing.overridesOnly() };
   });
 
   server.handle(getPricingRpc, async () => {
@@ -333,8 +412,12 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(agentTasksRpc, async ({ agentIds }, { paseo }) => subagents.latestTasks(paseo, agentIds));
 
-  server.handle(subagentDetailRpc, async ({ agentId, subagentId }, { paseo }) =>
-    subagents.detail(paseo, agentId, subagentId),
+  server.handle(pendingQuestionsRpc, async ({ agentIds }, { paseo }) => ({
+    pending: await subagents.pendingQuestions(paseo, agentIds),
+  }));
+
+  server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, { paseo }) =>
+    subagents.detail(paseo, agentId, subagentId, { full }),
   );
 
   server.handle(subagentArtifactRpc, async ({ agentId, subagentId, path: artifactPath }, { paseo }) =>
@@ -347,19 +430,24 @@ export default function contribute(server: PluginServerContext) {
     artifacts.read(paseo, agentId, conversationId, artifactPath),
   );
 
-  server.handle(searchArtifactsAttachmentRpc, async ({ query }) => artifacts.searchAttachments(query));
+  server.handle(searchArtifactsAttachmentRpc, async ({ query, conversationIds }) =>
+    artifacts.searchAttachments(query, conversationIds),
+  );
 
   server.handle(getOrchestratorRpc, async ({ refresh, background, accountId }) => {
     await ready;
     return orchestrator.state(refresh ?? false, { background, accountId });
   });
 
-  server.handle(setOrchestratorRpc, async ({ planner, executor, accountId, inheritGlobal, applyTo }, { paseo }) => {
-    await ready;
-    const state = await orchestrator.save({ planner, executor, accountId, inheritGlobal });
-    const applied = applyTo ? await orchestrator.apply(paseo, applyTo) : "none";
-    return { state, applied };
-  });
+  server.handle(
+    setOrchestratorRpc,
+    async ({ planner, executor, accountId, inheritGlobal, replaceOverride, applyTo }, { paseo }) => {
+      await ready;
+      const state = await orchestrator.save({ planner, executor, accountId, inheritGlobal, replaceOverride });
+      const applied = applyTo ? await orchestrator.apply(paseo, applyTo) : "none";
+      return { state, applied };
+    },
+  );
 
   // Must return synchronously: a returned promise closes the subscription when it settles.
   server.handle(watchAccountsSubscription, (_input, { push, signal }) => {
@@ -374,8 +462,8 @@ export default function contribute(server: PluginServerContext) {
     clearTimeout(warmup);
     clearInterval(quotaTimer);
     clearInterval(sweepTimer);
-    for (const remove of removers) remove();
     fallback.dispose();
+    await Promise.allSettled(removers.map((remove) => Promise.resolve().then(() => remove())));
     stats.dispose();
     subagents.dispose();
     await service.dispose();

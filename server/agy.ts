@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { SYSTEM_ACCOUNT_ID, type QuotaGroup } from "../shared/contracts";
-import { REAL_CLI_DIR, profileCliDir, profileHome } from "./paths";
+import { REAL_CLI_DIR, dataDir, profileCliDir, profileHome } from "./paths";
 
 /** Older agy builds select file-backed sign-in in an SSH session. */
 export const FAKE_SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
@@ -150,26 +152,70 @@ export type ProbeResult =
   | { kind: "signed-out"; detail: string }
   | { kind: "error"; detail: string };
 
-const SIGN_IN_TEXT = /(authentication required|authentication failed|not signed in|sign in|log in|login)/i;
+const SIGN_IN_TEXT =
+  /(authentication required|authentication failed|not signed in|please sign in|sign.?in required|login required|credentials.*(?:expired|invalid|missing)|oauth.*(?:expired|invalid|required))/i;
 /** agy prints this and then waits up to 60 s for a code; there is no point waiting. */
 export const NEEDS_SIGN_IN = /Authentication required|paste the authorization code/i;
+
+/** Strips URLs, auth headers, OAuth parameters, and long token-like strings so secrets never enter statusDetail. */
+export function redactDetail(text: string): string {
+  return text
+    .replace(/https?:\/\/\S+/g, "<url>")
+    .replace(/(Bearer\s+)\S+/gi, "$1<redacted>")
+    .replace(/\b((?:access|refresh|id)_token|client_secret|api_key|code)\s*[:=]\s*[^\s&,"']+/gi, "$1=<redacted>")
+    .replace(/\b[\w./~-]{40,}\b/g, "<redacted>")
+    .trim();
+}
 
 function firstMeaningfulLine(text: string): string {
   const line = text
     .split("\n")
     .map((value) => value.trim())
     .find((value) => value.length > 0 && !value.startsWith("https://"));
-  return (line ?? "").slice(0, 300);
+  return redactDetail(line ?? "").slice(0, 300);
 }
 
-/** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
-export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
-  const result = await runAgy(agyPath, ["-p", "/usage", "--output-format", "json"], {
-    env: commandEnv(accountId),
-    cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
-    timeoutMs,
-    stopWhen: NEEDS_SIGN_IN,
-  });
+function probeLogFileName(accountId: string): string {
+  return `${accountId.replace(/[^a-zA-Z0-9_-]/g, "_") || "account"}.log`;
+}
+
+/**
+ * Prepares a private, symlink-checked rotating probe log file inside plugin data so background
+ * probes neither accumulate thousands of files nor follow/truncate symlinks outside plugin data.
+ */
+export async function probeLogFile(accountId: string, baseDir?: string): Promise<string | null> {
+  const root = baseDir ?? dataDir();
+  const logDir = path.join(root, "probe-logs");
+  try {
+    const rootStat = await fs.lstat(root).catch(() => null);
+    if (rootStat && !rootStat.isDirectory()) return null;
+    await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+    const dirStat = await fs.lstat(logDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+
+    const file = path.join(logDir, probeLogFileName(accountId));
+    // Open with O_NOFOLLOW so a symlink planted at the log path is rejected rather than truncated.
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = await fs.open(file, flags, 0o600);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) return null;
+      if (stat.size > 256 * 1024) {
+        await handle.truncate(0);
+      }
+    } finally {
+      await handle.close();
+    }
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function parseProbeResult(
+  result: { stdout: string; stderr: string; code: number | null; timedOut: boolean; stopped: boolean },
+  timeoutMs: number,
+): ProbeResult {
   if (result.stopped) return { kind: "signed-out", detail: "Not signed in" };
   const stdout = result.stdout.trim();
   const jsonStart = stdout.indexOf("{");
@@ -204,11 +250,113 @@ export async function probeAccount(agyPath: string, accountId: string, timeoutMs
   if (SIGN_IN_TEXT.test(combined)) {
     return { kind: "signed-out", detail: "Not signed in" };
   }
-  if (result.timedOut) return { kind: "error", detail: "agy did not answer within 25 seconds" };
+  if (result.timedOut) {
+    const secs = Math.max(1, Math.round(timeoutMs / 1000));
+    return { kind: "error", detail: `agy did not answer within ${secs} seconds` };
+  }
   return {
     kind: "error",
     detail: firstMeaningfulLine(combined) || `agy exited with code ${String(result.code)}`,
   };
+}
+
+/** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
+export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
+  const logFile = await probeLogFile(accountId);
+  const args = ["-p", "/usage", "--output-format", "json", ...(logFile ? ["--log-file", logFile] : [])];
+  const result = await runAgy(agyPath, args, {
+    env: commandEnv(accountId),
+    cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
+    timeoutMs,
+    stopWhen: NEEDS_SIGN_IN,
+  });
+  return parseProbeResult(result, timeoutMs);
+}
+
+export interface AccountIdentityProbe {
+  status: "signed-in" | "signed-out" | "error";
+  email: string | null;
+}
+
+async function createExclusiveProbeLogFile(baseDir?: string): Promise<string | null> {
+  const root = baseDir ?? dataDir();
+  const logDir = path.join(root, "probe-logs");
+  try {
+    const rootStat = await fs.lstat(root).catch(() => null);
+    if (rootStat && !rootStat.isDirectory()) return null;
+    await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+    const dirStat = await fs.lstat(logDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+
+    const file = path.join(logDir, `verify-${randomUUID()}.log`);
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = await fs.open(file, flags, 0o600);
+    await handle.close();
+    // Best-effort cleanup of orphaned verify-*.log files left behind by crashed processes (> 1h old).
+    const staleCutoff = Date.now() - 60 * 60_000;
+    void fs
+      .readdir(logDir)
+      .then((entries) =>
+        Promise.all(
+          entries
+            .filter((name) => name.startsWith("verify-") && name.endsWith(".log") && path.join(logDir, name) !== file)
+            .map(async (name) => {
+              const candidate = path.join(logDir, name);
+              const stat = await fs.lstat(candidate).catch(() => null);
+              if (stat && !stat.isSymbolicLink() && stat.isFile() && stat.mtimeMs < staleCutoff) {
+                await fs.rm(candidate, { force: true }).catch(() => undefined);
+              }
+            }),
+        ),
+      )
+      .catch(() => undefined);
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+async function readEmailFromSingleLog(filePath: string): Promise<string | null> {
+  const stat = await fs.lstat(filePath).catch(() => null);
+  if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return null;
+  const text = await readLogSample(filePath, stat.size).catch(() => "");
+  let last: string | null = null;
+  for (const match of text.matchAll(EMAIL_LINE)) last = match[1] ?? null;
+  return last ? last.replace(/[.,;)]+$/, "") : null;
+}
+
+/**
+ * Runs an isolated, per-invocation `agy -p /usage` check with its own exclusive temporary log file
+ * and extracts the email strictly from that single invocation (never from historical logs or caches).
+ */
+export async function probeAccountIdentity(
+  agyPath: string,
+  accountId: string,
+  timeoutMs = 12_000,
+  baseDir?: string,
+): Promise<AccountIdentityProbe> {
+  const logFile = await createExclusiveProbeLogFile(baseDir);
+  if (!logFile) return { status: "error", email: null };
+  try {
+    const result = await runAgy(
+      agyPath,
+      ["-p", "/usage", "--output-format", "json", "--log-file", logFile],
+      {
+        env: commandEnv(accountId),
+        cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
+        timeoutMs,
+        stopWhen: NEEDS_SIGN_IN,
+      },
+    );
+    const parsed = parseProbeResult(result, timeoutMs);
+    if (parsed.kind !== "signed-in") {
+      return { status: parsed.kind, email: null };
+    }
+    const email = await readEmailFromSingleLog(logFile);
+    return { status: "signed-in", email };
+  } finally {
+    await fs.rm(logFile, { force: true }).catch(() => undefined);
+  }
 }
 
 export interface AccountPlan {
@@ -242,9 +390,11 @@ const acpAuthenticate = z.object({
  * start a sign-in instead, so call this only after the quota probe found the account signed in.
  * Returns null when agy does not report a plan.
  */
-export function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {
+export async function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {
+  const logFile = await probeLogFile(accountId);
+  const args = ["acp", "--disable-telemetry", ...(logFile ? ["--log-file", logFile] : [])];
   return new Promise((resolve) => {
-    const child = spawn(agyPath, ["acp", "--disable-telemetry"], {
+    const child = spawn(agyPath, args, {
       cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
       env: commandEnv(accountId),
       stdio: ["pipe", "pipe", "pipe"],
@@ -345,32 +495,61 @@ async function readLogSample(filePath: string, size: number): Promise<string> {
   }
 }
 
-/** The Google account agy last reported for this account, from its own logs. */
+const LOG_TIMESTAMP = /(\d{8})_(\d{6})/;
+const MAX_EMAIL_STAT_CANDIDATES = 25;
+
+/** Picks the newest candidate log filenames without calling fs.stat on thousands of historical files. */
+export function selectRecentLogNames(names: readonly string[], limit = MAX_EMAIL_STAT_CANDIDATES): string[] {
+  const logNames = names.filter((name) => name.endsWith(".log"));
+  const pinned: string[] = [];
+  const stamped: Array<{ name: string; stamp: string }> = [];
+  const other: string[] = [];
+  for (const name of logNames) {
+    if (name === "paseo-probe.log") {
+      pinned.push(name);
+      continue;
+    }
+    const match = LOG_TIMESTAMP.exec(name);
+    if (match) stamped.push({ name, stamp: `${match[1]}_${match[2]}` });
+    else other.push(name);
+  }
+  stamped.sort((a, b) => (b.stamp !== a.stamp ? b.stamp.localeCompare(a.stamp) : b.name.localeCompare(a.name)));
+  other.sort((a, b) => b.localeCompare(a));
+  const picked: string[] = [...pinned];
+  for (const entry of stamped) {
+    if (picked.length >= limit) break;
+    picked.push(entry.name);
+  }
+  for (const name of other.slice(0, 8)) {
+    if (picked.length >= limit + 8) break;
+    picked.push(name);
+  }
+  return picked;
+}
+
+/** The Google account agy last reported for this account, from its own logs and private probe log. */
 export async function readAccountEmail(accountId: string): Promise<string | null> {
   const logDir = path.join(
     accountId === SYSTEM_ACCOUNT_ID ? REAL_CLI_DIR : profileCliDir(accountId),
     "log",
   );
-  let names: string[];
-  try {
-    names = await fs.readdir(logDir);
-  } catch {
-    emailCache.delete(logDir);
-    return null;
-  }
+  const privateProbe = path.join(dataDir(), "probe-logs", probeLogFileName(accountId));
+  const names = await fs.readdir(logDir).catch(() => [] as string[]);
+  const candidates = selectRecentLogNames(names, MAX_EMAIL_STAT_CANDIDATES);
+  const fullCandidates = [
+    privateProbe,
+    ...candidates.map((name) => path.join(logDir, name)),
+  ];
   const files = await Promise.all(
-    names
-      .filter((name) => name.endsWith(".log"))
-      .map(async (name) => {
-        const full = path.join(logDir, name);
-        const stat = await fs.stat(full).catch(() => null);
-        return stat?.isFile() ? { full, mtime: stat.mtimeMs, size: stat.size } : null;
-      }),
+    fullCandidates.map(async (full) => {
+      const stat = await fs.lstat(full).catch(() => null);
+      return stat && !stat.isSymbolicLink() && stat.isFile() ? { full, mtime: stat.mtimeMs, size: stat.size } : null;
+    }),
   );
   const recent = files
     .filter((file): file is { full: string; mtime: number; size: number } => file !== null)
     .sort((left, right) => right.mtime - left.mtime)
-    .slice(0, 25);
+    .slice(0, MAX_EMAIL_STAT_CANDIDATES);
   const newest = recent[0];
   if (!newest) {
     emailCache.delete(logDir);

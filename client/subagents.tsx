@@ -10,7 +10,7 @@ import {
 import { Icon, Markdown, ScrollView, TextInput, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
+import { Pressable, Image, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import {
   isAntigravityProvider,
   listSubagentsRpc,
@@ -26,9 +26,9 @@ import {
 import { estimateRequestCost, resolveEffectiveRates, resolvePricingKey, type ModelRates } from "../shared/pricing";
 import { clockTime, duration, tokens, upper, usd } from "./format";
 import { errorMessage, messages } from "./messages";
-import { usePricing } from "./pricing";
+import { usePricingOverrides } from "./pricing";
 import { font, mono, radius, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
-import { Badge } from "./ui";
+import { Badge, Button } from "./ui";
 
 export const SUBAGENT_PANEL_ID = "subagents";
 
@@ -124,23 +124,31 @@ function StateLabel({ colors, state, t }: { colors: Colors; state: ShownState; t
   );
 }
 
-function estimateSubagentCost(summary: SubagentSummary, overrides: Readonly<Record<string, ModelRates>>): number | null {
-  if (!summary.model) return null;
+function resolveSubagentCost(
+  summary: SubagentSummary,
+  overrides: Readonly<Record<string, ModelRates>>,
+): { cost: number | null; exact: boolean } {
+  if (summary.estimatedCostUsd !== undefined) {
+    return { cost: summary.estimatedCostUsd, exact: true };
+  }
+  if (!summary.model) return { cost: null, exact: false };
   const total = summary.inputTokens + summary.cachedTokens + summary.outputTokens;
-  if (total <= 0) return null;
+  if (total <= 0) return { cost: null, exact: false };
   const key = resolvePricingKey(summary.model, summary.model);
   const at = summary.startedAt ? Date.parse(summary.startedAt) : Date.now();
   const rates = resolveEffectiveRates(key, Number.isFinite(at) ? at : Date.now(), overrides);
-  if (!rates) return null;
-  // Estimate using base rates across accumulated subagent tokens.
+  if (!rates) return { cost: null, exact: false };
   const baseRates: ModelRates = { input: rates.input, cached: rates.cached, output: rates.output };
-  return estimateRequestCost(
-    { input: summary.inputTokens, cached: summary.cachedTokens, output: summary.outputTokens },
-    baseRates,
-  );
+  return {
+    cost: estimateRequestCost(
+      { input: summary.inputTokens, cached: summary.cachedTokens, output: summary.outputTokens },
+      baseRates,
+    ),
+    exact: false,
+  };
 }
 
-/** "86 steps · 9m · 50K out · ~$0.18" */
+/** "86 steps · 9m · 50K out · $0.18" */
 function metaLine(
   summary: SubagentSummary,
   t: Translate,
@@ -157,8 +165,8 @@ function metaLine(
   const took = since(summary.startedAt, end, locale);
   if (took) parts.push(took);
   if (summary.outputTokens) parts.push(t("subagents.output", { value: tokens(summary.outputTokens) }));
-  const cost = estimateSubagentCost(summary, overrides);
-  if (cost !== null) parts.push(`~${usd(cost, locale)}`);
+  const { cost, exact } = resolveSubagentCost(summary, overrides);
+  if (cost !== null) parts.push(`${exact ? "" : "~"}${usd(cost, locale)}`);
   return parts.join(" · ");
 }
 
@@ -168,7 +176,12 @@ function activityLine(summary: SubagentSummary | undefined, t: Translate): strin
   return summary.activity;
 }
 
-function transcriptToMarkdown(summary: SubagentSummary, entries: readonly TranscriptEntry[], report: string | null): string {
+function transcriptToMarkdown(
+  summary: SubagentSummary,
+  entries: readonly TranscriptEntry[],
+  report: string | null,
+  truncationNote?: string | null,
+): string {
   const lines: string[] = [
     `# ${summary.role ?? summary.type ?? summary.id}`,
     "",
@@ -176,6 +189,7 @@ function transcriptToMarkdown(summary: SubagentSummary, entries: readonly Transc
     `- **State**: ${summary.state}`,
     summary.model ? `- **Model**: ${summary.model}` : "",
     `- **Tokens**: ${summary.inputTokens} input / ${summary.cachedTokens} cached / ${summary.outputTokens} output`,
+    truncationNote ? `- **Note**: ${truncationNote}` : "",
     "",
   ].filter(Boolean);
   if (report) {
@@ -249,7 +263,7 @@ export function createSubagentViews(client: PluginClientContext) {
     const { t, locale } = useTranslation(messages);
     const card = item.data;
     const query = useSubagents(agentId, true, card.status === "running");
-    const pricing = usePricing();
+    const pricing = usePricingOverrides();
     const overrides = pricing.data?.overrides ?? EMPTY_OVERRIDES;
     const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
     const summary = useMemo(() => {
@@ -452,7 +466,7 @@ export function createSubagentViews(client: PluginClientContext) {
     const [agentProvider = "", agentBusy = "0"] = (agentInfo ?? "").split("|");
     const antigravity = isAntigravityProvider(agentProvider);
     const query = useSubagents(agentId, antigravity, agentBusy === "1");
-    const pricing = usePricing();
+    const pricing = usePricingOverrides();
     const overrides = pricing.data?.overrides ?? EMPTY_OVERRIDES;
     const list = query.data?.subagents ?? EMPTY_SUBAGENTS;
     const byId = useMemo(() => new Map(list.map((entry) => [entry.id, entry])), [list]);
@@ -495,6 +509,15 @@ export function createSubagentViews(client: PluginClientContext) {
 
     if (!antigravity) return <Empty colors={colors} icon="Bot" text={t("subagents.notAntigravity")} />;
     if (query.isLoading) return <Empty colors={colors} icon="LoaderCircle" text="" />;
+    if (query.isError && !list.length) {
+      return (
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.md, backgroundColor: colors.surface0, padding: space.xl }}>
+          <Icon name="CircleAlert" size={22} color={colors.statusDanger} />
+          <Text style={{ ...font.small, color: colors.statusDanger, textAlign: "center" }}>{errorMessage(query.error)}</Text>
+          <Button colors={colors} size="sm" variant="secondary" label={t("retry")} onPress={() => void query.refetch()} />
+        </View>
+      );
+    }
     if (!list.length) return <Empty colors={colors} icon="Bot" text={t("subagents.empty")} />;
 
     const header = (
@@ -636,7 +659,7 @@ export function createSubagentViews(client: PluginClientContext) {
     const agentId = props.context === "agent" ? props.agentId : null;
     const workspaceId = props.workspaceId;
     const query = useSubagents(agentId ?? "", Boolean(agentId), true);
-    const pricing = usePricing();
+    const pricing = usePricingOverrides();
     const overrides = pricing.data?.overrides ?? EMPTY_OVERRIDES;
     const list = query.data?.subagents ?? EMPTY_SUBAGENTS;
     const byId = useMemo(() => new Map(list.map((entry) => [entry.id, entry])), [list]);
@@ -696,6 +719,13 @@ export function createSubagentViews(client: PluginClientContext) {
         {query.isLoading && list.length === 0 ? (
           <View style={{ paddingVertical: space.lg, alignItems: "center" }}>
             <Icon name="LoaderCircle" size={18} color={colors.foregroundMuted} />
+          </View>
+        ) : query.isError && list.length === 0 ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: space.sm }}>
+            <Text numberOfLines={2} style={{ ...font.caption, color: colors.statusDanger, flex: 1 }}>
+              {errorMessage(query.error)}
+            </Text>
+            <Button colors={colors} size="sm" variant="secondary" label={t("retry")} onPress={() => void query.refetch()} />
           </View>
         ) : list.length === 0 ? (
           <Text style={{ ...font.small, color: colors.foregroundMuted, paddingVertical: space.sm }}>
@@ -891,7 +921,7 @@ function ArtifactPreview({
 }) {
   const readArtifact = useRpc(subagentArtifactRpc);
   const query = useQuery({
-    queryKey: ["antigravity-accounts", "subagent-artifact", agentId, subagentId, artifact.path],
+    queryKey: ["antigravity-accounts", "subagent-artifact", agentId, subagentId, artifact.path, artifact.updatedAt, artifact.size],
     queryFn: () => readArtifact({ agentId, subagentId, path: artifact.path }),
     staleTime: 10_000,
   });
@@ -904,6 +934,46 @@ function ArtifactPreview({
   }
   const data = query.data;
   if (!data) return null;
+  if (data.kind === "image") {
+    return (
+      <View
+        style={{
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface1,
+          padding: space.md,
+          alignItems: "center",
+        }}
+      >
+        {data.tooLarge || !data.dataUri ? (
+          <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("artifacts.imageTooLarge")}</Text>
+        ) : (
+          <Image
+            source={{ uri: data.dataUri }}
+            resizeMode="contain"
+            accessibilityLabel={artifact.name}
+            style={{ width: "100%", height: 280, borderRadius: radius.sm }}
+          />
+        )}
+      </View>
+    );
+  }
+  if (data.kind === "binary") {
+    return (
+      <View
+        style={{
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: radius.md,
+          backgroundColor: colors.surface1,
+          padding: space.md,
+        }}
+      >
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("artifacts.binaryNotice")}</Text>
+      </View>
+    );
+  }
   return (
     <View
       style={{
@@ -949,13 +1019,14 @@ function Detail({
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const read = useRpc(subagentDetailRpc);
-  const pricing = usePricing();
+  const pricing = usePricingOverrides();
   const overrides = pricing.data?.overrides ?? EMPTY_OVERRIDES;
   const scrollRef = useRef<NativeScrollView | null>(null);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [activitySearch, setActivitySearch] = useState("");
   const [follow, setFollow] = useState(false);
   const [openArtifact, setOpenArtifact] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const query = useQuery({
     queryKey: ["antigravity-accounts", "subagent", agentId, summary.id],
@@ -965,9 +1036,13 @@ function Detail({
     refetchInterval: summary.state === "running" ? 3000 : false,
   });
   const { refetch: refetchDetail } = query;
+  const detailSignal = `${summary.state}|${summary.steps}|${summary.reportedAt ?? ""}|${summary.updatedAt ?? ""}`;
+  const prevSignalRef = useRef<string>(detailSignal);
   useEffect(() => {
+    if (prevSignalRef.current === detailSignal) return;
+    prevSignalRef.current = detailSignal;
     void refetchDetail();
-  }, [summary.state, summary.steps, summary.reportedAt, summary.updatedAt, refetchDetail]);
+  }, [detailSignal, refetchDetail]);
   const detail = query.data;
   const entries = detail?.entries ?? EMPTY_ENTRIES;
   const artifacts = detail?.artifacts ?? EMPTY_ARTIFACTS;
@@ -1011,16 +1086,46 @@ function Detail({
         : summary.updatedAt
       : (summary.reportedAt ?? summary.updatedAt);
   const took = since(summary.startedAt, end, locale);
-  const estCost = estimateSubagentCost(summary, overrides);
+  const { cost: estCost, exact: exactCost } = resolveSubagentCost(summary, overrides);
   const facts = [
     summary.model,
     t("subagents.steps", { count: summary.steps }),
     t("subagents.calls", { count: summary.tools }),
     took,
-    estCost !== null ? `~${usd(estCost, locale)}` : null,
+    estCost !== null ? `${exactCost ? "" : "~"}${usd(estCost, locale)}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
+
+  async function handleCopyTranscript() {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const source = detail?.truncated
+        ? await read({ agentId, subagentId: summary.id, full: true }).catch(() => detail)
+        : detail;
+      const exportEntries = source?.entries ?? entries;
+      const exportReport = source?.report ?? detail?.report ?? null;
+      const truncationNote = source?.truncated
+        ? t("subagents.transcriptTruncatedNote", {
+            shown: exportEntries.length,
+            total: source.totalEntries ?? exportEntries.length,
+          })
+        : null;
+      const md = transcriptToMarkdown(summary, exportEntries, exportReport, truncationNote);
+      await copyText(md);
+      toast.show(
+        source?.truncated
+          ? t("subagents.transcriptCopiedPartial", { count: exportEntries.length })
+          : t("subagents.transcriptCopied"),
+        { durationMs: 2500 },
+      );
+    } catch (reason) {
+      toast.error(errorMessage(reason));
+    } finally {
+      setExporting(false);
+    }
+  }
 
   return (
     <ScrollView ref={scrollRef} style={{ flex: 1 }} contentContainerStyle={{ padding: pad, gap: space.xl }}>
@@ -1043,13 +1148,9 @@ function Detail({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("subagents.copyTranscript")}
-              onPress={() => {
-                const md = transcriptToMarkdown(summary, entries, detail?.report ?? null);
-                void copyText(md)
-                  .then(() => toast.show(t("subagents.transcriptCopied"), { durationMs: 2500 }))
-                  .catch((reason: unknown) => toast.error(errorMessage(reason)));
-              }}
-              style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: space.xs }}
+              disabled={exporting}
+              onPress={() => void handleCopyTranscript()}
+              style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: space.xs, opacity: exporting ? 0.5 : 1 }}
             >
               <Icon name="FileDown" size={14} color={colors.foregroundMuted} />
               <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("subagents.copyTranscript")}</Text>
@@ -1059,6 +1160,13 @@ function Detail({
         <Text style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>{facts}</Text>
         <TokenBar colors={colors} summary={summary} t={t} />
       </View>
+
+      {query.isError && !detail ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          <Text style={{ ...font.small, color: colors.statusDanger, flex: 1 }}>{errorMessage(query.error)}</Text>
+          <Button colors={colors} size="sm" variant="secondary" label={t("retry")} onPress={() => void query.refetch()} />
+        </View>
+      ) : null}
 
       {task?.text ? (
         <Section colors={colors} title={t("subagents.task")}>

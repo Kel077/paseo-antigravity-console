@@ -133,12 +133,14 @@ export function Badge({
   tone = "neutral",
   dot = false,
   icon,
+  maxWidth,
 }: {
   colors: Colors;
   label: string;
   tone?: Tone;
   dot?: boolean;
   icon?: string;
+  maxWidth?: number;
 }) {
   const color = toneColor(colors, tone);
   return (
@@ -149,6 +151,7 @@ export function Badge({
         gap: 5,
         paddingHorizontal: space.sm,
         height: 22,
+        maxWidth,
         borderRadius: radius.pill,
         backgroundColor: tone === "neutral" ? tint(colors.foreground, 0.06) : tint(color, 0.13),
       }}
@@ -157,7 +160,12 @@ export function Badge({
       {icon ? <Icon name={icon} size={12} color={tone === "neutral" ? colors.foregroundMuted : color} /> : null}
       <Text
         numberOfLines={1}
-        style={{ ...font.caption, fontWeight: "500", color: tone === "neutral" ? colors.foregroundMuted : color }}
+        style={{
+          ...font.caption,
+          fontWeight: "500",
+          color: tone === "neutral" ? colors.foregroundMuted : color,
+          flexShrink: 1,
+        }}
       >
         {label}
       </Text>
@@ -184,17 +192,38 @@ export function Avatar({
   colors,
   label,
   logo,
+  logoFrame = "full",
   hue,
   size = 40,
 }: {
   colors: Colors;
   label: string;
-  /** Inline SVG drawn on a neutral tile instead of an initial. */
+  /** Inline SVG drawn in the avatar tile instead of an initial. */
   logo?: string;
+  /** "full" fills the squircle edge-to-edge; "tile" frames a mark inside a bordered tile. */
+  logoFrame?: "full" | "tile";
   hue?: number;
   size?: number;
 }) {
   if (logo) {
+    if (logoFrame === "tile") {
+      return (
+        <View
+          style={{
+            width: size,
+            height: size,
+            borderRadius: Math.round(size * 0.3),
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: colors.surface0,
+            borderWidth: 1,
+            borderColor: colors.border,
+          }}
+        >
+          <Icon icon={{ svg: logo }} size={Math.round(size * 0.6)} color={colors.foreground} />
+        </View>
+      );
+    }
     return (
       <View
         style={{
