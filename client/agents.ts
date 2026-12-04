@@ -188,7 +188,9 @@ export function observeAgents(
       if (!agent.workspace) continue;
       const running = subagentCounts.get(agent.id)?.running ?? 0;
       if (running > 0) next.set(agent.workspace, (next.get(agent.workspace) ?? 0) + running);
-      const pendingQ = pendingQuestionsByAgent.get(agent.id);
+      // A running agent with an open question is waiting on Paseo's own question card, which the
+      // host already flags; the badge is only for agy's chat fallback, where the turn has ended.
+      const pendingQ = agent.running ? undefined : pendingQuestionsByAgent.get(agent.id);
       if (pendingQ) {
         const prev = nextPending.get(agent.workspace);
         if (prev) {

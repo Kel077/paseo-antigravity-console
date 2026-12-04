@@ -4,7 +4,7 @@ import {
   type PluginPopoverProps,
   type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
@@ -285,9 +285,26 @@ function PopoverAccountRow({
   );
 }
 
-/** Quick multi-account quota & default-switcher popover anchored to the sidebar footer row. */
-function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) {
-  const { colors } = theme;
+/**
+ * Multi-account quota & default switcher. `sheet` renders it inside the host's expandable modal
+ * sheet on compact layouts: the sheet already shows the title and owns scrolling, so the body
+ * drops its own header mark and inner ScrollView there.
+ */
+function QuotaOverview({
+  colors,
+  sheet,
+  width,
+  visible = true,
+  close,
+  openScreen,
+}: {
+  colors: Colors;
+  sheet: boolean;
+  width: number | "100%";
+  visible?: boolean;
+  close(): void;
+  openScreen: PluginPopoverProps["openScreen"];
+}) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
@@ -296,12 +313,12 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
   const [refreshing, setRefreshing] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [now, setNow] = useState(Date.now);
-  const rowWidth = useSyncExternalStore(subscribeSidebarRowWidth, getSidebarRowWidth);
-
   useEffect(() => {
+    if (!visible) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [visible]);
 
   const accounts = data?.accounts ?? [];
   const signedInCount = accounts.filter((entry) => entry.usable && entry.status === "signed-in").length;
@@ -309,11 +326,6 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
   const singleAccount = accounts.length === 1;
   const showAutoToggle = accounts.length > 1 || isAuto;
   const isRefreshing = refreshing || Boolean(data?.refreshing);
-
-  const innerWidth =
-    rowWidth > 0
-      ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
-      : POPOVER_FALLBACK_INNER;
 
   async function chooseDefault(accountId: typeof AUTO_ACCOUNT_ID | string) {
     if (switching) return;
@@ -327,13 +339,33 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
     }
   }
 
+  const rows = accounts.map((account, index) => (
+    <PopoverAccountRow
+      key={account.id}
+      account={account}
+      colors={colors}
+      singleAccount={singleAccount}
+      isSelectedDefault={!isAuto && data?.defaultAccountId === account.id}
+      isResolvedAuto={isAuto && data?.resolvedDefaultAccountId === account.id}
+      now={now}
+      locale={locale}
+      busy={switching}
+      showTopDivider={!singleAccount && index > 0}
+      onSelectDefault={() => void chooseDefault(account.id)}
+    />
+  ));
+
   return (
-    <View style={{ width: layout.compact ? "100%" : innerWidth, gap: space.sm }}>
+    <View style={{ width, gap: space.sm }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2 }}>
-        <Icon icon={SIDEBAR_LOGO} size={15} color={colors.foreground} />
-        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground }}>
-          {t("sidebar.shortTitle")}
-        </Text>
+        {sheet ? null : (
+          <>
+            <Icon icon={SIDEBAR_LOGO} size={15} color={colors.foreground} />
+            <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground }}>
+              {t("sidebar.shortTitle")}
+            </Text>
+          </>
+        )}
         {accounts.length > 1 ? (
           <Text
             accessibilityLabel={t("sidebar.signedInSummary", { signedIn: signedInCount, total: accounts.length })}
@@ -410,23 +442,11 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
         </View>
       ) : accounts.length === 0 ? (
         <Muted colors={colors}>{t("loading")}</Muted>
+      ) : sheet ? (
+        <View style={{ gap: singleAccount ? 0 : 4 }}>{rows}</View>
       ) : (
-        <ScrollView style={{ maxHeight: layout.compact ? 400 : 320 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
-          {accounts.map((account, index) => (
-            <PopoverAccountRow
-              key={account.id}
-              account={account}
-              colors={colors}
-              singleAccount={singleAccount}
-              isSelectedDefault={!isAuto && data?.defaultAccountId === account.id}
-              isResolvedAuto={isAuto && data?.resolvedDefaultAccountId === account.id}
-              now={now}
-              locale={locale}
-              busy={switching}
-              showTopDivider={!singleAccount && index > 0}
-              onSelectDefault={() => void chooseDefault(account.id)}
-            />
-          ))}
+        <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+          {rows}
         </ScrollView>
       )}
 
@@ -477,17 +497,37 @@ function QuotaPopover({ theme, layout, close, openScreen }: PluginPopoverProps) 
   );
 }
 
-/** Footer row: the active default account's 5-hour and weekly quota left; opens quick popover. */
-export function QuotaSidebarItem({ theme, currentScreen, openPopover }: PluginSidebarItemProps) {
+/** Wide layouts: anchored popover sized to the sidebar row. */
+function QuotaPopover({ theme, close, openScreen }: PluginPopoverProps) {
+  const rowWidth = useSyncExternalStore(subscribeSidebarRowWidth, getSidebarRowWidth);
+  const width =
+    rowWidth > 0
+      ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
+      : POPOVER_FALLBACK_INNER;
+  return <QuotaOverview colors={theme.colors} sheet={false} width={width} close={close} openScreen={openScreen} />;
+}
+
+/**
+ * Footer row: the active default account's 5-hour and weekly quota left. Wide layouts open the
+ * anchored popover; compact layouts open the host modal sheet, which can expand like Paseo's own
+ * usage sheet instead of the fixed-height popover sheet.
+ */
+export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, openPopover }: PluginSidebarItemProps) {
   const { colors } = theme;
   const { t, locale } = useTranslation(messages);
   const { data } = useAccounts();
   const [now, setNow] = useState(Date.now);
+  const [sheetOpen, setSheetOpen] = useState(false);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(timer);
   }, []);
+
+  // Leaving the compact layout unmounts the sheet; don't reopen it when coming back.
+  useEffect(() => {
+    if (!layout.compact) setSheetOpen(false);
+  }, [layout.compact]);
 
   const account = data?.resolvedDefaultAccountId
     ? data.accounts.find((entry) => entry.id === data.resolvedDefaultAccountId)
@@ -511,37 +551,61 @@ export function QuotaSidebarItem({ theme, currentScreen, openPopover }: PluginSi
           : percent(bucket.remainingFraction, locale);
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={t("sidebar.label", {
-        fiveHour: describe(fiveHour, fiveHourDisabled),
-        weekly: describe(weekly, weeklyDisabled),
-      })}
-      onLayout={(event) => publishSidebarRowWidth(event.nativeEvent.layout.width)}
-      onPress={() => openPopover(QuotaPopover)}
-      style={(state) => ({
-        width: "100%",
-        minHeight: 28,
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 10,
-        paddingVertical: 4,
-        paddingHorizontal: 8,
-        borderRadius: 8,
-        backgroundColor: active
-          ? colors.surface2
-          : (state as { hovered?: boolean }).hovered || state.pressed
-            ? tint(colors.foreground, 0.05)
-            : "transparent",
-      })}
-    >
-      {accountUnhealthy ? (
-        <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
-      ) : (
-        <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
-      )}
-      {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} /> : null}
-      {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} /> : null}
-    </Pressable>
+    <>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={t("sidebar.label", {
+          fiveHour: describe(fiveHour, fiveHourDisabled),
+          weekly: describe(weekly, weeklyDisabled),
+        })}
+        onLayout={(event) => publishSidebarRowWidth(event.nativeEvent.layout.width)}
+        onPress={() => {
+          if (layout.compact) setSheetOpen(true);
+          else openPopover(QuotaPopover);
+        }}
+        style={(state) => ({
+          width: "100%",
+          minHeight: 28,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingVertical: 4,
+          paddingHorizontal: 8,
+          borderRadius: 8,
+          backgroundColor: active
+            ? colors.surface2
+            : (state as { hovered?: boolean }).hovered || state.pressed
+              ? tint(colors.foreground, 0.05)
+              : "transparent",
+        })}
+      >
+        {accountUnhealthy ? (
+          <Icon name="AlertTriangle" size={ICON_SIZE} color={colors.statusWarning} />
+        ) : (
+          <Icon icon={SIDEBAR_LOGO} size={ICON_SIZE} color={colors.foregroundMuted} />
+        )}
+        {!hideFiveHour ? <Meter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} /> : null}
+        {!hideWeekly ? <Meter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} /> : null}
+      </Pressable>
+      {layout.compact ? (
+        <Modal
+          open={sheetOpen}
+          onOpenChange={setSheetOpen}
+          title={t("sidebar.shortTitle")}
+          icon={<Icon icon={SIDEBAR_LOGO} size={15} color={colors.foreground} />}
+        >
+          <Modal.Content>
+            <QuotaOverview
+              colors={colors}
+              sheet
+              width="100%"
+              visible={sheetOpen}
+              close={() => setSheetOpen(false)}
+              openScreen={openScreen}
+            />
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </>
   );
 }

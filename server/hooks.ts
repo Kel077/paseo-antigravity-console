@@ -1428,6 +1428,20 @@ export interface HookObservers {
   onAgentArchived?: (agentId: string) => void;
 }
 
+/**
+ * Whether opening an agent must fail when its account is unhealthy and no other account can take
+ * it. A new agent fails fast, and so does a signed-out or removed account. An existing agent whose
+ * account is only out of quota or cooling down still opens there: Paseo opens agents to show the
+ * chat and list commands, so failing would hide the conversation, while its next turn reports the
+ * real error and fallback can still move it once another account recovers.
+ */
+export function blocksOpenWithoutHealthyAccount(
+  reason: "create" | "resume" | "refresh" | "import",
+  problem: FallbackEvent["reason"],
+): boolean {
+  return reason === "create" || problem === "auth";
+}
+
 export function registerHooks(
   server: PluginServerContext,
   service: AccountService,
@@ -1669,7 +1683,7 @@ export function registerHooks(
             : checkQuota ? await wait(fallback.lowQuotaTarget(from, model, avoid)) : null;
           if (!next && problem && avoid.size > tried.size) next = await wait(fallback.pickHealthyNext(from, tried, model));
           check();
-          if (!next && healthProblem) {
+          if (!next && healthProblem && blocksOpenWithoutHealthyAccount(request.reason, healthProblem)) {
             throw new Error("No healthy account is available for this agent. Retry after account availability changes.");
           }
           return next && service.fallbackSettings().enabled ? { accountId: next, reason: problem ?? "low-quota" as const } : null;

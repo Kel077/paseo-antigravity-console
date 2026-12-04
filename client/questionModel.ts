@@ -51,6 +51,15 @@ export function firstNonEmptyLine(text: string): { line: string; hasMore: boolea
   return { line: "", hasMore: false };
 }
 
+/**
+ * Whether the host's own question card is collecting this `ask_question` answer. With ACP form
+ * elicitation (Paseo 0.18.2+), agy keeps the turn running while the tool call waits; without it,
+ * agy prints the options in chat and ends the turn, so an unanswered call sits on an idle agent.
+ */
+export function hostAnswersQuestion(callStatus: string, agentStatus: string): boolean {
+  return callStatus === "running" && (agentStatus === "running" || agentStatus === "initializing");
+}
+
 /** Exact chat fallback text `agy acp` emits in `askQuestionInChat` when the client lacks form elicitation. */
 export function formatQuestionEcho(questions: readonly AskQuestionEntry[]): string {
   return normalizeEchoText(

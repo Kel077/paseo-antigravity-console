@@ -18,6 +18,7 @@ import {
   migrateAccountAgentsRpc,
   moveAccountRpc,
   pendingQuestionsRpc,
+  questionAnswerRpc,
   readAgentArtifactRpc,
   recoverSavedFilesRpc,
   refreshAccountsRpc,
@@ -414,6 +415,9 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(pendingQuestionsRpc, async ({ agentIds }, { paseo }) => ({
     pending: await subagents.pendingQuestions(paseo, agentIds),
+  }));
+  server.handle(questionAnswerRpc, async ({ agentId, questions, at }, { paseo }) => ({
+    output: await subagents.questionAnswer(paseo, agentId, questions, at),
   }));
 
   server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, { paseo }) =>

@@ -453,6 +453,51 @@ function argText(call: ToolCall, key: string): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+/**
+ * Finds agy's logged answer to an `ask_question` call: the planner step that asked exactly these
+ * questions, then the tool result after it, from its first `A<n>:` line on. When the same questions
+ * were asked more than once, the call logged closest to `at` wins.
+ */
+export function askQuestionAnswerFromRows(
+  rows: readonly Pick<Row, "type" | "status" | "created_at" | "content" | "tool_calls">[],
+  questions: readonly string[],
+  at: string,
+): string | null {
+  const wanted = questions.map((question) => question.trim());
+  const target = Date.parse(at);
+  let best: { output: string; distance: number } | null = null;
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (row.type !== "PLANNER_RESPONSE") continue;
+    const call = (row.tool_calls ?? []).find((entry) => entry.name === "ask_question");
+    if (!call) continue;
+    const raw = argValue(call.args?.questions);
+    const asked = Array.isArray(raw)
+      ? raw.map((entry) =>
+          entry && typeof entry === "object" && typeof (entry as { question?: unknown }).question === "string"
+            ? (entry as { question: string }).question.trim()
+            : null,
+        )
+      : [];
+    if (asked.length !== wanted.length || asked.some((question, i) => question !== wanted[i])) continue;
+    let output: string | null = null;
+    for (let next = index + 1; next < rows.length; next += 1) {
+      const after = rows[next]!;
+      if (after.type === "PLANNER_RESPONSE" || after.type === "USER_INPUT") break;
+      if (after.type !== "GENERIC" || after.status !== "DONE") continue;
+      const content = after.content ?? "";
+      const start = content.search(/^A\d+:/m);
+      if (start >= 0) output = content.slice(start).trim();
+      break;
+    }
+    if (!output) continue;
+    const time = Date.parse(row.created_at ?? "");
+    const distance = Number.isFinite(target) && Number.isFinite(time) ? Math.abs(time - target) : Number.MAX_SAFE_INTEGER;
+    if (!best || distance <= best.distance) best = { output, distance };
+  }
+  return best?.output ?? null;
+}
+
 function oneLine(text: string, max = 140): string {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
@@ -1384,6 +1429,19 @@ export class SubagentReader {
       else tasks[id] = snapshot;
     }));
     return { tasks, unavailable };
+  }
+
+  /** The `A1: ...` answer agy logged for the `ask_question` call asking `questions` nearest to `at`. */
+  async questionAnswer(
+    paseo: PaseoApi,
+    agentId: string,
+    questions: readonly string[],
+    at: string,
+  ): Promise<string | null> {
+    const info = await this.agents.conversationOf(paseo, agentId).catch(() => null);
+    if (!info?.conversationId) return null;
+    const log = await this.rows(info.conversationId).catch(() => null);
+    return log ? askQuestionAnswerFromRows(log.rows, questions, at) : null;
   }
 
   /** Detects unanswered `ask_question` tool calls sitting at the tail of active Antigravity transcripts. */

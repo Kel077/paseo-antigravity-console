@@ -13,15 +13,18 @@ import {
 import { probeAccountIdentity, probeLogFile, redactDetail, selectRecentLogNames } from "../server/agy";
 import { AccountService, evaluateSystemIdentityChange } from "../server/accounts";
 import { FallbackController, classify, exhausted, resetOfExhausted } from "../server/fallback";
-import { PendingSwitches, countActiveAgentsOnAccount } from "../server/hooks";
+import { PendingSwitches, blocksOpenWithoutHealthyAccount, countActiveAgentsOnAccount } from "../server/hooks";
 import { PricingStore } from "../server/pricing";
 import { isSafeDeletableCredentialPath } from "../server/profile";
 import { decode, int, text } from "../server/protobuf";
 import { SignInManager } from "../server/signin";
 import { buildCalendarBins } from "../server/stats";
 import { AccountStore } from "../server/store";
+import { createUsageSource } from "../server/usage";
+import { hostAnswersQuestion, resolutionFromToolOutput } from "../client/questionModel";
 import { pickBestLocal } from "../client/quota";
 import {
+  askQuestionAnswerFromRows,
   parseSubagentDescriptorJson,
   parseSwarmAddOutput,
   parseSwarmMembersJson,
@@ -1262,4 +1265,80 @@ test("server/accounts: failed credential/isolation write retains in-memory prote
     await service.dispose();
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("client/questionModel: Paseo's question card owns a running ask_question; the chat fallback stays interactive", () => {
+  // ACP form elicitation keeps the turn open while the tool call waits.
+  assert.equal(hostAnswersQuestion("running", "running"), true);
+  assert.equal(hostAnswersQuestion("running", "initializing"), true);
+  // Chat fallback: agy printed the options and ended the turn, so only this card can answer.
+  assert.equal(hostAnswersQuestion("running", "idle"), false);
+  assert.equal(hostAnswersQuestion("running", "error"), false);
+  assert.equal(hostAnswersQuestion("running", "closed"), false);
+  // Answered or abandoned calls fall through to the read-only summary.
+  assert.equal(hostAnswersQuestion("completed", "running"), false);
+  assert.equal(hostAnswersQuestion("canceled", "running"), false);
+  assert.equal(hostAnswersQuestion("failed", "idle"), false);
+
+  const questions = [{ question: "Pick a color:", options: ["(Recommended) Red", "Blue"], multiSelect: false }];
+  assert.deepEqual(resolutionFromToolOutput(questions, "A1: 2"), {
+    state: "answered",
+    perQuestion: ["Blue"],
+    fallbackText: null,
+  });
+  assert.deepEqual(resolutionFromToolOutput(questions, "A1: User Skipped"), { state: "skipped" });
+  assert.equal(resolutionFromToolOutput(questions, "   "), null);
+});
+
+test("server/hooks: only new agents or signed-out accounts block an open when no account is healthy", () => {
+  for (const problem of ["quota", "low-quota", "transient", "error"] as const) {
+    assert.equal(blocksOpenWithoutHealthyAccount("create", problem), true);
+    for (const reason of ["resume", "refresh", "import"] as const) {
+      assert.equal(blocksOpenWithoutHealthyAccount(reason, problem), false, `${reason}/${problem}`);
+    }
+  }
+  for (const reason of ["create", "resume", "refresh", "import"] as const) {
+    assert.equal(blocksOpenWithoutHealthyAccount(reason, "auth"), true, reason);
+  }
+});
+
+test("server/usage: the accounts usage source refreshes only on demand and lists only added accounts", async () => {
+  const service = {
+    init: async () => undefined,
+    store: {
+      snapshot: () => ({ accounts: [{ id: "work", label: "Work" }] }),
+      get: () => null,
+    },
+  };
+  const source = createUsageSource(service as unknown as Parameters<typeof createUsageSource>[0]);
+  assert.equal(source.refresh, "manual");
+  assert.equal(source.id, "antigravity-accounts");
+  assert.deepEqual(await source.discover({ kind: "session", provider: "antigravity" } as never), []);
+  const entries = await source.discover({ kind: "global" } as never);
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0]?.input, { accountId: "work" });
+});
+
+test("server/subagents: askQuestionAnswerFromRows reads agy's logged answer for the matching call", () => {
+  const ask = (at: string, question: string) => ({
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: at,
+    tool_calls: [{ name: "ask_question", args: { questions: JSON.stringify([{ question, options: ["Red", "Blue"], is_multi_select: false }]) } }],
+  });
+  const result = (content: string) => ({ type: "GENERIC", status: "DONE", content });
+  const rows = [
+    ask("2026-12-04T04:00:00Z", "Pick a color:"),
+    result("Created At: 2026-12-03T23:00:00-05:00\nCompleted At: 2026-12-03T23:00:05-05:00\nA1: Red"),
+    { type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-12-04T04:00:06Z", content: "Red it is." },
+    ask("2026-12-04T05:00:00Z", "Pick a color:"),
+    result("Created At: 2026-12-04T00:00:00-05:00\nA1: Blue"),
+    ask("2026-12-04T06:00:00Z", "Pick a size:"),
+    { type: "USER_INPUT", status: "DONE", content: "never mind" },
+  ];
+  assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:"], "2026-12-04T04:00:01Z"), "A1: Red");
+  assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:"], "2026-12-04T05:00:02Z"), "A1: Blue");
+  // The unanswered call has no tool result before the next user turn.
+  assert.equal(askQuestionAnswerFromRows(rows, ["Pick a size:"], "2026-12-04T06:00:00Z"), null);
+  assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:", "Pick a size:"], "2026-12-04T05:00:00Z"), null);
 });

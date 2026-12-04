@@ -2,6 +2,7 @@ import {
   useAgent,
   useComposers,
   usePaseo,
+  useRpc,
   useTranslation,
   type PluginSurfaceProps,
   type PluginTimelineItemProps,
@@ -10,12 +11,18 @@ import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui"
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { isAntigravityProvider, type AskQuestionCard, type AskQuestionEntry } from "../shared/contracts";
+import {
+  isAntigravityProvider,
+  questionAnswerRpc,
+  type AskQuestionCard,
+  type AskQuestionEntry,
+} from "../shared/contracts";
 import { errorMessage, messages } from "./messages";
 import {
   SKIPPED_REPLY,
   buildSubmission,
   formatQuestionEcho,
+  hostAnswersQuestion,
   isQuestionAnswered,
   normalizeEchoText,
   parseOption,
@@ -627,7 +634,13 @@ function LiveQuestionResolver({
   const antigravity = !provider || isAntigravityProvider(provider);
 
   const echoSignature = useMemo(() => formatQuestionEcho(questions), [questions]);
-  const needsTimelineCheck = antigravity && agentStatus !== "closed";
+  // Paseo 0.18.2+ advertises ACP form elicitation, so agy keeps the turn open and Paseo shows its
+  // own question card until the user answers there. Only when agy ends the turn and waits for a
+  // chat reply (older Paseo) does this card need to collect the answer itself; while the host card
+  // is up, a second form would duplicate it and its chat reply would interrupt or queue behind
+  // the open turn.
+  const hostAnswering = antigravity && hostAnswersQuestion(callStatus, agentStatus);
+  const needsTimelineCheck = antigravity && agentStatus !== "closed" && !hostAnswering;
   const allowStreamingEcho = agentStatus === "running" || callStatus === "running";
 
   const timelineQuery = useQuery({
@@ -700,6 +713,7 @@ function LiveQuestionResolver({
   const resolved: QuestionResolution = useMemo(() => {
     if (!antigravity) return SETTLED_RESOLUTION;
     if (agentStatus === "closed") return SETTLED_RESOLUTION;
+    if (hostAnswering) return { state: "pending" };
 
     const data = timelineQuery.data;
     if (!data) {
@@ -740,6 +754,7 @@ function LiveQuestionResolver({
     return { state: "pending" };
   }, [
     antigravity,
+    hostAnswering,
     callStatus,
     agentStatus,
     allowStreamingEcho,
@@ -763,6 +778,9 @@ function LiveQuestionResolver({
       onSettled(resolved);
     }
   }, [agentStatus, cacheKey, resolved, onSettled]);
+
+  // The host question card carries this question; the answered summary appears here afterwards.
+  if (hostAnswering) return null;
 
   if (resolved.state === "loading") {
     return (
@@ -794,6 +812,31 @@ function LiveQuestionResolver({
   );
 }
 
+/**
+ * When Paseo's own question card collected the answer, the finished tool call has no output; agy
+ * still logs `A1: ...` in its transcript, which the server reads back for the summary.
+ */
+function useLoggedAnswer(
+  agentId: string,
+  questions: readonly AskQuestionEntry[],
+  timestamp: Date,
+  enabled: boolean,
+): string | null {
+  const read = useRpc(questionAnswerRpc);
+  const askedAt = timestamp.getTime();
+  const texts = useMemo(() => questions.map((entry) => entry.question), [questions]);
+  const query = useQuery({
+    queryKey: ["antigravity-accounts", "ask-question-answer", agentId, askedAt, texts],
+    queryFn: async () => (await read({ agentId, questions: texts, at: new Date(askedAt).toISOString() })).output,
+    enabled: enabled && texts.length > 0 && Number.isFinite(askedAt),
+    staleTime: Number.POSITIVE_INFINITY,
+    // agy can write the tool result a moment after the call completes.
+    refetchInterval: (state) =>
+      state.state.data || Date.now() - askedAt > 90_000 || state.state.dataUpdateCount >= 8 ? false : 2500,
+  });
+  return enabled ? (query.data ?? null) : null;
+}
+
 const AskQuestionRowInner = memo(function AskQuestionRowInner({
   agentId,
   item,
@@ -816,10 +859,21 @@ const AskQuestionRowInner = memo(function AskQuestionRowInner({
 
   const outputResolution = useMemo(() => resolutionFromToolOutput(questions, output), [questions, output]);
   const effectiveResolution = trackedKey === cacheKey ? localResolution : (submittedByKey.get(cacheKey) ?? null);
+  const loggedAnswer = useLoggedAnswer(
+    agentId,
+    questions,
+    timestamp,
+    callStatus === "completed" && !output && (!effectiveResolution || effectiveResolution.state === "settled"),
+  );
+  const loggedResolution = useMemo(
+    () => (loggedAnswer ? resolutionFromToolOutput(questions, loggedAnswer) : null),
+    [questions, loggedAnswer],
+  );
 
   if (questions.length === 0) return null;
 
   const immediate =
+    loggedResolution ??
     effectiveResolution ??
     (callStatus === "failed" || callStatus === "canceled" ? SETTLED_RESOLUTION : null) ??
     outputResolution;

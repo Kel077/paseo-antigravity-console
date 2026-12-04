@@ -82,17 +82,27 @@ export function quotaWindows(groups: readonly QuotaGroup[]): UsageWindow[] {
 }
 
 /**
- * Lists only the accounts this plugin added, on the host-wide Usage screen. Paseo's built-in
- * Antigravity source (0.17.1 and later) reports the system sign-in there, and in an agent's
- * popover the account that agent runs on: it follows the session's ANTIGRAVITY_HOME, which the
- * launch hook sets per account. Paseo keeps one card per source and account, so reporting those
- * here as well showed each of them twice.
+ * Paseo 0.19+ fetches a `"manual"` source only when the user selects Refresh. Older hosts copy the
+ * known registration fields and ignore this one, so it stays out of the 0.17.1 SDK types here.
  */
-export function createUsageSource(service: AccountService): UsageSourceRegistration {
+type ManualUsageSourceRegistration = UsageSourceRegistration & { refresh?: "automatic" | "manual" };
+
+/**
+ * Lists only the accounts this plugin added, on the host-wide Usage screen. Paseo's built-in
+ * Antigravity source reports the system sign-in there, and in an agent's popover the account that
+ * agent runs on: it follows the session's ANTIGRAVITY_HOME, which the launch hook sets per
+ * account. Paseo keeps one card per source and account, so reporting those here as well showed
+ * each of them twice.
+ *
+ * Every fetch runs `agy -p /usage`, which refreshes the quota on Google's side, so like Paseo's
+ * own Antigravity source this one refreshes only when asked instead of on Paseo's timer.
+ */
+export function createUsageSource(service: AccountService): ManualUsageSourceRegistration {
   return {
     id: "antigravity-accounts",
     label: "Antigravity accounts",
     icon: "assets/antigravity-mark.svg",
+    refresh: "manual",
     input,
     async discover(scope: UsageScope) {
       if (scope.kind !== "global") return [];

@@ -1438,6 +1438,24 @@ export const pendingQuestionsRpc = defineRpc({
   }),
 });
 
+/**
+ * The answer agy recorded for an `ask_question` call. When Paseo's own question card collects the
+ * answer (ACP form elicitation), the tool call carries no output, so the summary card reads the
+ * `A1: ...` lines from the transcript. `at` is the call's timeline time, to pick the right call when
+ * the same questions were asked more than once.
+ */
+export const questionAnswerRpc = defineRpc({
+  name: "questions.answer",
+  input: z
+    .object({
+      agentId: z.string().min(1).max(200),
+      questions: z.array(z.string().max(4000)).min(1).max(20),
+      at: z.string().max(64),
+    })
+    .strict(),
+  output: z.object({ output: z.string().nullable() }),
+});
+
 /** True when an account's latest runtime probe ended in a timeout error. */
 export function isProbeTimedOut(
   status: { status: AccountSummary["status"]; statusDetail: string | null } | null | undefined,
