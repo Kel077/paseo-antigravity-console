@@ -25,12 +25,14 @@ import {
   agyVersion,
   probeAccount,
   probeAccountIdentity,
-  readAccountEmail,
+  readAccountEmailObservation,
   readPlan,
   redactDetail,
   type AccountIdentityProbe,
   type AccountPlan,
 } from "./agy";
+import { AccountHistory } from "./accountHistory";
+import { ActiveEmailReader, normalizeEmail } from "./activeEmail";
 import { dataDir, displayPath, resolveAgy } from "./paths";
 import {
   deleteSignIn,
@@ -105,6 +107,8 @@ interface RuntimeStatus {
   statusDetail: string | null;
   checkedAt: string | null;
   quota: QuotaGroup[] | null;
+  /** Identity verified for this quota probe; absent in legacy status caches. */
+  quotaEmail?: string | null;
   /** The plan agy reported, and when it was last asked. */
   plan: AccountPlan | null;
   planCheckedAt: string | null;
@@ -188,6 +192,9 @@ export interface StatusUpdateEvent {
 
 /** Owns the account list, sign-in state, and change notifications. */
 export class AccountService {
+  constructor(private readonly usageHistory?: AccountHistory, private readonly activeEmail = new ActiveEmailReader()) {}
+  private usageLog?: { at: number; result: ReturnType<typeof readAccountEmailObservation> };
+  private credentialSeenAt = -1;
   readonly store = new AccountStore();
   readonly signIns = new SignInManager();
   private readonly runtime = new Map<string, RuntimeStatus>();
@@ -511,8 +518,57 @@ export class AccountService {
       } catch {
         // No cache yet.
       }
+      if (this.usageHistory) {
+        this.usageHistory.refresh();
+        for (const acc of this.cachedAccountsSnapshot()) {
+          const runtime = this.runtime.get(acc.id);
+          const email = runtime?.quotaEmail === undefined ? acc.email : runtime.quotaEmail;
+          const checkedAt = Date.parse(acc.checkedAt ?? "");
+          if (acc.status === "signed-in" && email && Number.isFinite(checkedAt)) {
+            this.usageHistory.record(acc.id, email, checkedAt, { quota: acc.quota ?? [], plan: acc.plan, checkedAt });
+          } else if (acc.kind === "profile" && acc.email) {
+            this.usageHistory.record(acc.id, acc.email, Date.now());
+          }
+        }
+      }
     })();
     return this.initialized;
+  }
+
+  /** Sample at the turn/refresh boundary; a delayed hook still resolves its original timestamp. */
+  async syncUsageIdentity(at = Date.now()): Promise<void> {
+    if (!this.usageHistory) return;
+    await this.init();
+    const history = this.usageHistory;
+    const previous = history.emailAt(at);
+    history.refresh();
+    const active = await this.activeEmail.observe(at);
+    if (this.disposed) return;
+    if (active.email) {
+      this.credentialSeenAt = Math.max(this.credentialSeenAt, active.sinceMs);
+      history.record(SYSTEM_ACCOUNT_ID, active.email, active.sinceMs);
+    } else if (this.runtime.get(SYSTEM_ACCOUNT_ID)?.status !== "signed-out") {
+      if (this.usageLog?.at !== active.sinceMs) {
+        this.usageLog = { at: active.sinceMs, result: readAccountEmailObservation(SYSTEM_ACCOUNT_ID) };
+      }
+      const log = await this.usageLog.result;
+      if (this.disposed) return;
+      if (log) history.record(SYSTEM_ACCOUNT_ID, log.email, log.sinceMs);
+      if (!history.emailAt(at)) history.record(SYSTEM_ACCOUNT_ID, this.store.readonlyData().systemEmail, at);
+    }
+    if (history.emailAt(at) !== previous) this.changed();
+  }
+
+  currentUsageAccounts(at: number) {
+    const system = this.runtime.get(SYSTEM_ACCOUNT_ID);
+    const signedOut = system?.status === "signed-out" && Date.parse(system.checkedAt ?? "") >= this.credentialSeenAt;
+    const activeEmail = signedOut ? null : this.usageHistory?.emailAt(at) ?? null;
+    if (activeEmail) return { activeEmail, quotaEmail: activeEmail };
+    const data = this.store.readonlyData();
+    const id = data.defaultAccountId === AUTO_ACCOUNT_ID
+      ? this.defaultResolver(this.cachedAccountsSnapshot(), data.fallback.strategy) : data.defaultAccountId;
+    const quotaEmail = id && id !== SYSTEM_ACCOUNT_ID ? this.usageHistory?.forSlot(id, at) ?? null : null;
+    return { activeEmail, quotaEmail };
   }
 
   private bumpEpoch(accountId: string): number {
@@ -781,10 +837,16 @@ export class AccountService {
         if (!current()) return;
         await this.ensureAccountProfile(accountId);
       }
+      let probeStartedAt = Date.now();
+      let beforeEmail: string | null = null;
       const result =
         accountId !== SYSTEM_ACCOUNT_ID && !(await this.hasSignInFile(accountId))
           ? ({ kind: "signed-out", detail: "No independent sign-in was found for this account." } as const)
-          : await this.withProbeSlot(() => probeAccount(agy, accountId, options?.timeoutMs));
+          : await this.withProbeSlot(async () => {
+              probeStartedAt = Date.now();
+              if (this.usageHistory && accountId === SYSTEM_ACCOUNT_ID) beforeEmail = (await this.activeEmail.observe(probeStartedAt)).email;
+              return probeAccount(agy, accountId, options?.timeoutMs);
+            });
       if (!current()) return;
       const nextStatus = {
         ...previous,
@@ -792,13 +854,26 @@ export class AccountService {
         statusDetail: result.kind === "signed-in" ? null : result.detail,
         checkedAt: new Date().toISOString(),
         quota: result.kind === "signed-in" ? result.quota : null,
+        quotaEmail: null,
       };
       apply(nextStatus);
       if (result.kind === "signed-in") {
         this.trackQuotaRecovery(accountId, nextStatus.quota);
       }
       finishUsage();
-      const email = result.kind === "signed-in" ? await readAccountEmail(accountId) : null;
+      const active = result.kind === "signed-in" && this.usageHistory && accountId === SYSTEM_ACCOUNT_ID
+        ? await this.activeEmail.observe() : null;
+      const probeEmail = result.kind === "signed-in" ? normalizeEmail(result.email) : null;
+      const log = result.kind === "signed-in" && !probeEmail && !active?.email
+        ? await readAccountEmailObservation(accountId) : null;
+      this.usageHistory?.refresh();
+      if (log && current()) this.usageHistory?.record(accountId, log.email, log.sinceMs);
+      const email = result.kind === "signed-in"
+        ? probeEmail ?? active?.email ?? this.usageHistory?.forSlot(accountId, Date.now()) ?? normalizeEmail(log?.email) : null;
+      // A keyring change during a probe cannot move the first login's quota onto the second.
+      const atStart = beforeEmail ?? this.usageHistory?.forSlot(accountId, probeStartedAt);
+      const uncertainQuota = (active?.email && active.email !== beforeEmail) || (atStart && atStart !== email);
+      const quotaEmail = probeEmail ?? (uncertainQuota ? null : email);
       // A prior probe may already be inside the store's atomic rename.
       // Compare with the committed email before deciding this probe has nothing to update.
       await this.emailWrites.get(accountId)?.catch(() => undefined);
@@ -806,12 +881,15 @@ export class AccountService {
       const knownEmail =
         accountId === SYSTEM_ACCOUNT_ID ? this.store.readonlyData().systemEmail : (this.store.get(accountId)?.email ?? null);
       let { plan, planCheckedAt } = previous;
+      const previousEmail = previous.quotaEmail ?? normalizeEmail(knownEmail);
+      const otherAccount = email !== null && previousEmail !== null && email !== previousEmail;
+      const canReadPlan = !probeEmail || !active?.email || probeEmail === active.email;
+      if (otherAccount || !canReadPlan) { plan = null; planCheckedAt = null; }
       if (result.kind === "signed-out") {
         plan = null;
         planCheckedAt = null;
-      } else if (result.kind === "signed-in" && (!options?.skipPlan || state.forcePlanRequested)) {
+      } else if (result.kind === "signed-in" && canReadPlan && (!options?.skipPlan || state.forcePlanRequested)) {
         // Another Google account signed in here: the old plan no longer applies.
-        const otherAccount = email !== null && knownEmail !== null && email !== knownEmail;
         const age = planCheckedAt ? Date.now() - Date.parse(planCheckedAt) : Infinity;
         const shouldCheckPlan =
           otherAccount ||
@@ -832,7 +910,13 @@ export class AccountService {
       }
       if (!current()) return;
       if (this.runtime.get(accountId) !== nextStatus) return;
-      apply({ ...nextStatus, plan, planCheckedAt });
+      apply({ ...nextStatus, plan, planCheckedAt, quotaEmail });
+      if (this.usageHistory && result.kind === "signed-in") {
+        const quotaAt = Date.parse(nextStatus.checkedAt);
+        if (quotaEmail) this.usageHistory.record(accountId, quotaEmail, probeStartedAt,
+          { quota: result.quota, plan: plan?.name ?? null, checkedAt: quotaAt });
+        if (active?.email) this.usageHistory.record(accountId, active.email, active.sinceMs);
+      }
       if ((result.kind === "signed-in" && email && email !== knownEmail) ||
           (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null)) {
         const write = this.store.update((data) => {

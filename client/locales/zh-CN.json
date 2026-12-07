@@ -271,6 +271,7 @@
   "stats": {
     "title": "用量",
     "range": {
+      "weekly": "本轮周限额",
       "24h": "24 小时",
       "7d": "7 天",
       "30d": "30 天"
@@ -288,7 +289,19 @@
     "costWithUnpriced": "{{avg}} / 次 · {{unpriced}} 次未定价",
     "costAllUnpriced": "当前所选模型暂未配置 API 价格",
     "accountAll": "全部账号",
-    "accountUnattributed": "未归因",
+    "accountUnattributed": "历史未归属",
+    "selectAccount": "选择账号，当前为{{account}}",
+    "systemActive": "系统当前登录",
+    "weeklyAnchor": "按 {{email}} 的额度周期",
+    "weeklyActive": "{{start}} – 现在（{{resets}} 重置）",
+    "weeklyUnstarted": "{{start}} – 现在 · 上次检查时本轮周限额尚未开始消耗",
+    "weeklyUnavailable": "{{start}} – 现在 · 最近 7 天（暂无本轮重置时间）",
+    "weeklyExpired": "{{start}} – 现在 · 上轮已重置，下次重置时间待同步",
+    "poolExpired": "{{pool}} 已于 {{reset}} 重置，下次重置时间待同步",
+    "poolUnstarted": "{{pool}} 上次检查时尚未消耗",
+    "poolUnavailable": "{{pool}} 暂无重置时间",
+    "perMinutes_one": "每分钟",
+    "perMinutes_other": "每 {{count}} 分钟",
     "accountsTable": "按账号",
     "accountsHint": "点击账号可筛选上方全部图表",
     "colAccount": "账号",

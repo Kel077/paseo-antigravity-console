@@ -148,7 +148,7 @@ const usageResponse = z.object({
 });
 
 export type ProbeResult =
-  | { kind: "signed-in"; quota: QuotaGroup[] }
+  | { kind: "signed-in"; quota: QuotaGroup[]; email?: string | null }
   | { kind: "signed-out"; detail: string }
   | { kind: "error"; detail: string };
 
@@ -263,6 +263,7 @@ function parseProbeResult(
 /** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
 export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
   const logFile = await probeLogFile(accountId);
+  const before = logFile ? await fs.stat(logFile).catch(() => null) : null;
   const args = ["-p", "/usage", "--output-format", "json", ...(logFile ? ["--log-file", logFile] : [])];
   const result = await runAgy(agyPath, args, {
     env: commandEnv(accountId),
@@ -270,7 +271,25 @@ export async function probeAccount(agyPath: string, accountId: string, timeoutMs
     timeoutMs,
     stopWhen: NEEDS_SIGN_IN,
   });
-  return parseProbeResult(result, timeoutMs);
+  const parsed = parseProbeResult(result, timeoutMs);
+  if (parsed.kind === "signed-in" && logFile) {
+    // Match the quota to this invocation, even if the system switches accounts while agy runs.
+    const handle = await fs.open(logFile, "r").catch(() => null);
+    if (handle) {
+      try {
+        const stat = await handle.stat();
+        const offset = before?.ino === stat.ino && stat.size >= before.size ? before.size : 0;
+        const length = Math.min(LOG_CHUNK_BYTES, stat.size - offset);
+        if (length > 0) {
+          const bytes = Buffer.alloc(length);
+          const { bytesRead } = await handle.read(bytes, 0, length, stat.size - length);
+          parsed.email = lastLogEmail(bytes.toString("utf8", 0, bytesRead));
+        }
+      } catch { /* Fall back to the active identity reader. */ }
+      finally { await handle.close(); }
+    }
+  }
+  return parsed;
 }
 
 export interface AccountIdentityProbe {
@@ -320,9 +339,7 @@ async function readEmailFromSingleLog(filePath: string): Promise<string | null> 
   const stat = await fs.lstat(filePath).catch(() => null);
   if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size === 0) return null;
   const text = await readLogSample(filePath, stat.size).catch(() => "");
-  let last: string | null = null;
-  for (const match of text.matchAll(EMAIL_LINE)) last = match[1] ?? null;
-  return last ? last.replace(/[.,;)]+$/, "") : null;
+  return lastLogEmail(text);
 }
 
 /**
@@ -475,8 +492,33 @@ const EMAIL_LINE = /authenticated successfully as (\S+@\S+)/g;
 const LOG_CHUNK_BYTES = 64 * 1024;
 const emailCache = new Map<
   string,
-  { newestFile: string; newestMtime: number; newestSize: number; email: string | null }
+  { newestFile: string; newestMtime: number; newestSize: number; observation: { email: string; sinceMs: number } | null }
 >();
+
+function lastLogin(value: string): RegExpMatchArray | undefined {
+  let last: RegExpMatchArray | undefined;
+  for (const match of value.matchAll(EMAIL_LINE)) last = match;
+  return last;
+}
+
+function lastLogEmail(value: string): string | null {
+  return lastLogin(value)?.[1]?.replace(/[.,;)]+$/, "") ?? null;
+}
+
+/** The login line can be much older than the most recent write to a long-lived agy log. */
+export function loginObservation(value: string, mtime: number): { email: string; sinceMs: number } | null {
+  const match = lastLogin(value);
+  const email = match?.[1]?.replace(/[.,;)]+$/, "");
+  if (!match || !email) return null;
+  const index = match.index ?? 0;
+  const prefix = value.slice(value.lastIndexOf("\n", index) + 1, index);
+  const stamp = /^[IWEF](\d\d)(\d\d)\s+(\d\d):(\d\d):(\d\d)(?:\.(\d+))?/.exec(prefix);
+  if (!stamp) return { email, sinceMs: mtime };
+  const date = new Date(new Date(mtime).getFullYear(), Number(stamp[1]) - 1, Number(stamp[2]),
+    Number(stamp[3]), Number(stamp[4]), Number(stamp[5]), Number((stamp[6] ?? "").padEnd(3, "0").slice(0, 3)));
+  if (date.getTime() > mtime + 86_400_000) date.setFullYear(date.getFullYear() - 1);
+  return { email, sinceMs: Math.min(date.getTime(), mtime) };
+}
 
 /** Reads small logs in full, or the head and tail of large logs so memory stays bounded. */
 async function readLogSample(filePath: string, size: number): Promise<string> {
@@ -529,6 +571,10 @@ export function selectRecentLogNames(names: readonly string[], limit = MAX_EMAIL
 
 /** The Google account agy last reported for this account, from its own logs and private probe log. */
 export async function readAccountEmail(accountId: string): Promise<string | null> {
+  return (await readAccountEmailObservation(accountId))?.email ?? null;
+}
+
+export async function readAccountEmailObservation(accountId: string) {
   const logDir = path.join(
     accountId === SYSTEM_ACCOUNT_ID ? REAL_CLI_DIR : profileCliDir(accountId),
     "log",
@@ -562,23 +608,20 @@ export async function readAccountEmail(accountId: string): Promise<string | null
     cached.newestMtime === newest.mtime &&
     cached.newestSize === newest.size
   ) {
-    return cached.email;
+    return cached.observation;
   }
-  let email: string | null = null;
+  let observation: { email: string; sinceMs: number } | null = null;
   for (const file of recent) {
+    if (observation && observation.sinceMs >= file.mtime) break;
     const text = await readLogSample(file.full, file.size).catch(() => "");
-    let last: string | null = null;
-    for (const match of text.matchAll(EMAIL_LINE)) last = match[1] ?? null;
-    if (last) {
-      email = last.replace(/[.,;)]+$/, "");
-      break;
-    }
+    const login = loginObservation(text, file.mtime);
+    if (login && (!observation || login.sinceMs > observation.sinceMs)) observation = login;
   }
   emailCache.set(logDir, {
     newestFile: newest.full,
     newestMtime: newest.mtime,
     newestSize: newest.size,
-    email,
+    observation,
   });
-  return email;
+  return observation;
 }

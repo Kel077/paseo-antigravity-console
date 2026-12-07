@@ -241,7 +241,7 @@ export const ActivityCalendar = memo(function ActivityCalendar({
   const read = useRpc(usageDailyRpc);
   const query = useQuery({
     // Under the "stats" prefix, so a pricing change refreshes the calendar's costs with the rest.
-    queryKey: ["antigravity-accounts", "stats", "daily", scope, accountId ?? "", model ?? ""],
+    queryKey: ["antigravity-accounts", "stats", "email", "daily", scope, accountId ?? "", model ?? ""],
     queryFn: () =>
       read({
         scope,
@@ -250,7 +250,7 @@ export const ActivityCalendar = memo(function ActivityCalendar({
       }),
     refetchInterval: 60_000,
     staleTime: 30_000,
-    placeholderData: (previous) => previous,
+    placeholderData: previous => previous,
   });
   const padding = compact ? space.md : space.lg;
   const inner = Math.max(0, width - padding * 2 - 2);

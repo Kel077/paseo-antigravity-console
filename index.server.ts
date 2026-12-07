@@ -63,18 +63,27 @@ import {
 import { OrchestratorSettings } from "./server/orchestrator";
 import { PricingStore } from "./server/pricing";
 import { UsageStatsReader } from "./server/stats";
+import { AccountHistory } from "./server/accountHistory";
 import { SubagentReader } from "./server/subagents";
 import { createUsageSource } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
-  const service = new AccountService();
+  const history = new AccountHistory();
+  const service = new AccountService(history);
   const pending = new PendingSwitches(() => service.store.isWritable());
   const accountState = async () => {
     const state = await service.state();
+    const system = state.accounts.find(account => account.kind === "system");
+    const active = history.emailAt(Date.now());
+    if (system && system.status !== "signed-out" && active && active !== system.email?.toLowerCase()) {
+      const snapshot = history.quotaFor(active);
+      Object.assign(system, { email: active, quota: snapshot?.quota ?? null, plan: snapshot?.plan ?? null,
+        checkedAt: snapshot ? new Date(snapshot.checkedAt).toISOString() : null });
+    }
     return { ...state, problems: [...state.problems, ...pending.problems()] };
   };
   const context = new ContextReader();
-  const stats = new UsageStatsReader();
+  const stats = new UsageStatsReader(undefined, { history, currentAccounts: at => service.currentUsageAccounts(at) });
   const pricing = new PricingStore();
   const subagents = new SubagentReader(context, (conversationId) =>
     stats.conversationCost(conversationId, pricing.snapshot()),
@@ -162,8 +171,14 @@ export default function contribute(server: PluginServerContext) {
 
   const fallback = new FallbackController(service, pending, orchestrator);
   const removers: Array<() => void | Promise<void>> = [fallback.register(server, () => registerHooks(server, service, pending, fallback, {
-    onConversationAccount: (conversationId, accountId, at) =>
-      stats.recordConversationAccount(conversationId, accountId, at, service.labelOf(accountId)),
+    onTurnStart: at => service.syncUsageIdentity(at),
+    onConversationAccount: (conversationId, accountId, at = Date.now()) => {
+      const label = service.labelOf(accountId);
+      stats.recordConversationAccount(conversationId, accountId, at, label, null);
+      void service.syncUsageIdentity().catch(() => undefined).then(() => {
+        stats.recordConversationAccount(conversationId, accountId, at, label);
+      });
+    },
     onAgentArchived: (agentId) => {
       context.forget(agentId);
       subagents.forget(agentId);
@@ -369,17 +384,20 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(usageStatsRpc, async (filter, { paseo }) => {
     await ready;
+    await service.syncUsageIdentity();
     return stats.summary(filter, (id) => service.labelOf(id), pricing.snapshot(), paseo);
   });
 
   server.handle(usageDailyRpc, async (filter) => {
     await ready;
+    await service.syncUsageIdentity();
     return stats.daily(filter, pricing.snapshot());
   });
 
-  server.handle(conversationUsageDetailRpc, async ({ conversationId }) => {
+  server.handle(conversationUsageDetailRpc, async ({ conversationId, ...filter }) => {
     await ready;
-    return stats.conversationDetail(conversationId, (id) => service.labelOf(id), pricing.snapshot());
+    await service.syncUsageIdentity();
+    return stats.conversationDetail(conversationId, (id) => service.labelOf(id), pricing.snapshot(), filter);
   });
 
   server.handle(getPricingOverridesRpc, async () => {

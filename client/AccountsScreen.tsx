@@ -1,5 +1,6 @@
 import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
@@ -222,6 +223,14 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const { t } = useTranslation(messages);
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
+  const cache = useQueryClient();
+  const wasRefreshing = useRef(false);
+  useEffect(() => {
+    if (wasRefreshing.current && data && !data.refreshing) {
+      void cache.invalidateQueries({ queryKey: ["antigravity-accounts", "stats"] });
+    }
+    wasRefreshing.current = Boolean(data?.refreshing);
+  }, [cache, data?.refreshing]);
   const counts = useSyncExternalStore(observation.subscribe, observation.counts);
   const create = useRpc(createAccountRpc);
   const refresh = useRpc(refreshAccountsRpc);
@@ -418,6 +427,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               onPress={() => {
                 setOpenMenuId(null);
                 setRefreshingAll(true);
+                void cache.invalidateQueries({ queryKey: ["antigravity-accounts", "stats"] });
                 void refresh({ async: true })
                   .then(accept)
                   .catch((reason: unknown) => toast.error(errorMessage(reason)))

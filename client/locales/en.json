@@ -271,6 +271,7 @@
   "stats": {
     "title": "Usage",
     "range": {
+      "weekly": "Current weekly quota",
       "24h": "24 h",
       "7d": "7 days",
       "30d": "30 days"
@@ -288,7 +289,19 @@
     "costWithUnpriced": "{{avg}} / req · {{unpriced}} unpriced",
     "costAllUnpriced": "No pricing configured for these models",
     "accountAll": "All accounts",
-    "accountUnattributed": "Unattributed",
+    "accountUnattributed": "Unattributed history",
+    "selectAccount": "Select account, currently {{account}}",
+    "systemActive": "Current system sign-in",
+    "weeklyAnchor": "Quota window for {{email}}",
+    "weeklyActive": "{{start}} – now (resets {{resets}})",
+    "weeklyUnstarted": "{{start}} – now · Weekly quota was untouched at the last check",
+    "weeklyUnavailable": "{{start}} – now · Last 7 days (weekly reset unavailable)",
+    "weeklyExpired": "{{start}} – now · Previous cycle ended, next reset pending",
+    "poolExpired": "{{pool}} reset {{reset}}, next reset pending",
+    "poolUnstarted": "{{pool}} was untouched at the last check",
+    "poolUnavailable": "{{pool}} reset unavailable",
+    "perMinutes_one": "Every minute",
+    "perMinutes_other": "Every {{count}} minutes",
     "accountsTable": "By account",
     "accountsHint": "Tap an account to filter the whole dashboard",
     "colAccount": "Account",

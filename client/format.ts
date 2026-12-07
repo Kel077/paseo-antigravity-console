@@ -1,3 +1,5 @@
+import { UNATTRIBUTED_ACCOUNT_ID, type ConversationRequestRow } from "../shared/contracts";
+
 export function safeLocale(locale: string | undefined): string {
   const cleaned = (locale ?? "").trim().replace(/_/g, "-");
   return cleaned || "en";
@@ -265,7 +267,7 @@ const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep"
 const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ZH_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-type DatePreset = "monthShort" | "weekdayShort" | "dayLabel" | "longDate" | "clockHM" | "clockHMS" | "monthDay";
+type DatePreset = "monthShort" | "weekdayShort" | "dayLabel" | "longDate" | "clockHM" | "clockHMS" | "monthDay" | "yearMonthDay";
 
 const DATE_PRESET_OPTIONS: Record<DatePreset, Intl.DateTimeFormatOptions> = {
   monthShort: { month: "short" },
@@ -275,6 +277,7 @@ const DATE_PRESET_OPTIONS: Record<DatePreset, Intl.DateTimeFormatOptions> = {
   clockHM: { hour: "2-digit", minute: "2-digit", hour12: false },
   clockHMS: { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false },
   monthDay: { month: "numeric", day: "numeric" },
+  yearMonthDay: { year: "numeric", month: "2-digit", day: "2-digit" },
 };
 
 /** Formatters are costly to build and charts format hundreds of dates, so each one is made once. */
@@ -430,7 +433,32 @@ export function weekStartsOn(locale: string): 0 | 1 {
 }
 
 /** Month/day label ("11/23"), safe across mobile ICU implementations. */
-export function monthDay(timestamp: number | Date, locale: string): string {
+export function monthDay(timestamp: number | Date, locale: string, timeZone?: string): string {
   const date = timestamp instanceof Date ? timestamp : new Date(timestamp);
-  return dateText(date, locale, "monthDay", () => `${date.getMonth() + 1}/${date.getDate()}`);
+  return dateText(date, locale, "monthDay", () => `${date.getMonth() + 1}/${date.getDate()}`, timeZone);
+}
+
+export function quotaDateTime(at: number, locale: string, timeZone?: string, withYear = false): string {
+  const date = new Date(at);
+  const day = withYear ? dateText(date, locale, "yearMonthDay",
+    () => `${date.getFullYear()}/${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`, timeZone) : monthDay(at, locale, timeZone);
+  return `${day} ${clockTime(at, locale, false, timeZone)}`;
+}
+
+function csvEscape(value: string | number | boolean): string {
+  const raw = String(value);
+  // Neutralize spreadsheet formula prefixes before CSV quoting.
+  const safe = typeof value === "string" && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+export function buildConversationCsv(rows: readonly ConversationRequestRow[]): string {
+  const header = "timestamp,model,pricing_key,account,input_tokens,cached_tokens,output_tokens,long_context,priced,cost_usd,account_email";
+  const lines = rows.map(row => {
+    const email = row.accountId?.includes("@") ? row.accountId : "";
+    const account = email || (row.accountLabel ?? row.accountId ?? UNATTRIBUTED_ACCOUNT_ID);
+    return [new Date(row.timestamp).toISOString(), row.model, row.pricingKey, account, row.input, row.cached,
+      row.output, row.longContext, row.priced, row.cost?.toFixed(6) ?? "", email].map(csvEscape).join(",");
+  });
+  return [header, ...lines].join("\n");
 }

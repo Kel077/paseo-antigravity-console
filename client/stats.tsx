@@ -1,25 +1,24 @@
 import { useRpc, useTranslation, type PluginTranslations } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   UNATTRIBUTED_ACCOUNT_ID,
   conversationUsageDetailRpc,
   usageStatsRpc,
   type AccountSummary,
-  type ConversationRequestRow,
   type StatsRange,
   type StatsScope,
   type TopConversation,
   type UsageStats,
   type UsageTotals,
 } from "../shared/contracts";
-import { clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, tokens, usd, usdFixed, usdShort } from "./format";
+import { buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
-import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
+import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
 import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
 import { Badge, Bar, Button, Callout, Card, Muted } from "./ui";
 
@@ -339,8 +338,10 @@ function showsTick(
   total: number,
   narrow: boolean,
   timeZone?: string,
+  weekly = false,
 ): boolean {
   if (index <= 1 || index >= total - 2) return false;
+  if (weekly) return index % Math.max(1, Math.ceil(total / (narrow ? 3 : 5))) === 0;
   if (binMs >= 86_400_000) return index % (narrow ? 8 : 5) === 0;
   const hour = hourInTimeZone(bin.start, timeZone);
   if (binMs >= 6 * 3_600_000) {
@@ -352,6 +353,23 @@ function showsTick(
 
 /** "Nov 23 00:00 – now" for hourly ranges, "Oct 25 – Nov 23" for days: the window the range covers. */
 function windowText(stats: UsageStats, locale: string, t: Translate): string {
+  const period = stats.weeklyWindow;
+  if (period) {
+    const start = quotaDateTime(period.windowStart, locale, stats.timeZone, true);
+    if (period.status === "unavailable") return t("stats.weeklyUnavailable", { start });
+    if (period.status === "unstarted") return t("stats.weeklyUnstarted", { start });
+    if (period.status === "expired") return t("stats.weeklyExpired", { start });
+    const active = period.pools.filter(p => p.status === "active");
+    const singleReset = active.every(p => Math.abs(p.resetAt! - period.resetAt!) < 60_000);
+    const resets = singleReset ? quotaDateTime(period.resetAt!, locale, stats.timeZone)
+      : active.map(p => `${p.label} ${quotaDateTime(p.resetAt!, locale, stats.timeZone)}`).join(" / ");
+    const details = period.pools.filter(p => p.status !== "active").map(p => {
+      if (p.status === "unstarted") return t("stats.poolUnstarted", { pool: p.label });
+      if (p.status === "expired") return t("stats.poolExpired", { pool: p.label, reset: quotaDateTime(p.start, locale, stats.timeZone) });
+      return t("stats.poolUnavailable", { pool: p.label });
+    });
+    return [t("stats.weeklyActive", { start, resets }), ...details].join(" · ");
+  }
   const first = stats.bins[0];
   const last = stats.bins[stats.bins.length - 1];
   if (!first || !last) return "";
@@ -470,7 +488,7 @@ const MetricChart = memo(function MetricChart({
             {t(METRIC_LABEL[metric])}
           </Text>
           <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
-            {t(periodKey)}
+            {stats.binMs < 3_600_000 ? t("stats.perMinutes", { count: stats.binMs / 60_000 }) : t(periodKey)}
           </Text>
         </View>
         {bin ? (
@@ -573,6 +591,7 @@ const MetricChart = memo(function MetricChart({
                   bins.length,
                   compact || (plotWidth > 0 && plotWidth < 420),
                   stats.timeZone,
+                  stats.range === "weekly",
                 ) ? (
                   <View pointerEvents="none" style={{ position: "absolute", width: 76, alignItems: "center" }}>
                     <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
@@ -1279,55 +1298,20 @@ const AccountTable = memo(function AccountTable({
 
 type TopConvSort = "cost" | "tokens" | "requests";
 
-function csvEscape(value: string | number | boolean | null | undefined): string {
-  const raw = value === null || value === undefined ? "" : String(value);
-  // Neutralize spreadsheet formula prefixes (=, +, -, @, tab, CR) on text fields before CSV quoting.
-  const safe = typeof value === "string" && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
-}
-
-function buildConversationCsv(rows: readonly ConversationRequestRow[]): string {
-  const header = [
-    "timestamp",
-    "model",
-    "pricing_key",
-    "account",
-    "input_tokens",
-    "cached_tokens",
-    "output_tokens",
-    "long_context",
-    "priced",
-    "cost_usd",
-  ].join(",");
-  const lines = rows.map((row) =>
-    [
-      new Date(row.timestamp).toISOString(),
-      row.model,
-      row.pricingKey,
-      row.accountLabel ?? row.accountId ?? "",
-      row.input,
-      row.cached,
-      row.output,
-      row.longContext,
-      row.priced,
-      row.cost !== null ? row.cost.toFixed(6) : "",
-    ]
-      .map(csvEscape)
-      .join(","),
-  );
-  return [header, ...lines].join("\n");
-}
-
 function ConversationAuditDialog({
   colors,
   conversationId,
   fallbackTitle,
+  accountId, range, model,
   locale,
   onClose,
 }: {
   colors: Colors;
   conversationId: string;
   fallbackTitle: string;
+  accountId: string | null;
+  range: StatsRange;
+  model: string | null;
   locale: string;
   onClose(): void;
 }) {
@@ -1336,8 +1320,8 @@ function ConversationAuditDialog({
   const readDetail = useRpc(conversationUsageDetailRpc);
   const [showAll, setShowAll] = useState(false);
   const query = useQuery({
-    queryKey: ["antigravity-accounts", "stats", "conversation-detail", conversationId],
-    queryFn: () => readDetail({ conversationId }),
+    queryKey: ["antigravity-accounts", "stats", "email", "conversation-detail", conversationId, accountId, range, model],
+    queryFn: () => readDetail({ conversationId, range, accountId: accountId ?? undefined, model: model ?? undefined }),
     staleTime: 15_000,
   });
   const detail = query.data;
@@ -1430,10 +1414,13 @@ function ConversationAuditDialog({
                         `${t("subagents.tokens.input")} ${tokens(row.input)}`,
                         `${t("subagents.tokens.cached")} ${tokens(row.cached)}`,
                         `${t("subagents.tokens.output")} ${tokens(row.output)}`,
-                        row.accountLabel ? displayLabel(row.accountLabel, t) : null,
                       ]
                         .filter(Boolean)
                         .join(" · ")}
+                    </Text>
+                    <Text selectable style={{ ...font.caption, color: colors.foreground }}>
+                      {row.accountId && row.accountId !== UNATTRIBUTED_ACCOUNT_ID
+                        ? row.accountLabel ?? row.accountId : t("stats.accountUnattributed")}
                     </Text>
                   </View>
                 ))}
@@ -1476,7 +1463,7 @@ function ConversationAuditDialog({
 const TopConversationsCard = memo(function TopConversationsCard({
   colors,
   conversations,
-  accountKindById,
+  accountLabels,
   locale,
   compact,
   onOpenAgent,
@@ -1484,7 +1471,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
 }: {
   colors: Colors;
   conversations: readonly TopConversation[];
-  accountKindById: ReadonlyMap<string, AccountSummary["kind"]>;
+  accountLabels: ReadonlyMap<string, string>;
   locale: string;
   compact: boolean;
   onOpenAgent?: (agentId: string) => void;
@@ -1533,15 +1520,10 @@ const TopConversationsCard = memo(function TopConversationsCard({
         {visible.map((conv, index) => {
           const totalTokens = conv.input + conv.cached + conv.output;
           const title = conv.title ?? conv.workspaceName ?? conv.conversationId.slice(0, 8);
-          const accountText = conv.mixedAccounts
-            ? t("stats.mixedAccounts")
-            : conv.accountId && conv.accountLabel
-              ? displayLabel(conv.accountLabel, t, accountKindById.get(conv.accountId))
-              : null;
+          const accountText = conv.accountIds.map(id => accountLabels.get(id) ?? id).join(" · ");
           const meta = [
             conv.title && conv.workspaceName ? conv.workspaceName : null,
             conv.primaryModel,
-            accountText,
           ]
             .filter(Boolean)
             .join(" · ");
@@ -1571,6 +1553,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
                   </Text>
                   {conv.isSubagent ? <Badge colors={colors} label={t("stats.scope.subagent")} /> : null}
                 </View>
+                <Text style={{ ...font.caption, color: colors.foreground }}>{accountText}</Text>
                 {meta ? (
                   <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
                     {meta}
@@ -1629,6 +1612,52 @@ const TopConversationsCard = memo(function TopConversationsCard({
   );
 });
 
+type AccountChoice = { accountId: string; label: string; description?: string };
+
+function AccountSelect({ colors, choices, value, onChange }: {
+  colors: Colors; choices: readonly AccountChoice[]; value: string | null; onChange(id: string | null): void;
+}) {
+  const { t } = useTranslation(messages);
+  const [open, setOpen] = useState(false);
+  const all = t("stats.accountAll");
+  const label = choices.find(item => item.accountId === value)?.label ?? value ?? all;
+  return (
+    <View style={{ maxWidth: "100%", flexShrink: 1 }}>
+      <Pressable accessibilityRole="button" accessibilityLabel={t("stats.selectAccount", { account: label })}
+        accessibilityState={{ expanded: open }} onPress={() => setOpen(true)}
+        style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md,
+          minHeight: 32, borderRadius: radius.md, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1 }}>
+        <Icon name="UserRound" size={14} color={colors.foregroundMuted} />
+        <Text numberOfLines={1} style={{ ...font.small, flexShrink: 1, color: colors.foreground }}>{label}</Text>
+        <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
+      </Pressable>
+      {open ? (
+        <Modal open title={t("stats.colAccount")} onOpenChange={setOpen}>
+          <Modal.Content>
+            <ScrollView style={{ maxHeight: 360 }}>
+              {[{ accountId: "", label: all, description: undefined }, ...choices].map(item => {
+                const selected = item.accountId === (value ?? "");
+                return (
+                  <Pressable key={item.accountId} accessibilityRole="button" accessibilityState={{ selected }}
+                    onPress={() => { onChange(item.accountId || null); setOpen(false); }}
+                    style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 44, padding: space.sm,
+                      borderRadius: radius.md, backgroundColor: selected ? tint(colors.accent, 0.12) : colors.surface0 }}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ ...font.body, color: colors.foreground }}>{item.label}</Text>
+                      {item.description ? <Muted colors={colors} small>{item.description}</Muted> : null}
+                    </View>
+                    {selected ? <Icon name="Check" size={16} color={colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </View>
+  );
+}
+
 export const UsageSection = memo(function UsageSection({
   colors,
   width,
@@ -1643,16 +1672,16 @@ export const UsageSection = memo(function UsageSection({
   onOpenAgent?: (agentId: string) => void;
 }) {
   const { t, locale } = useTranslation(messages);
-  const [range, setRange] = useState<StatsRange>("24h");
+  const [range, setRange] = useState<StatsRange>("weekly");
   const [scope, setScope] = useState<StatsScope>("all");
-  const [accountId, setAccountId] = useState<string | null>(null);
+  const [{ accountId, userPickedAccount }, dispatchAccount] = useReducer(updateAccountFilter, accounts, initialAccountFilter);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>("tokens");
   const [pricingOpen, setPricingOpen] = useState<{ open: boolean; focusKey?: string | null }>({ open: false });
   const [auditConv, setAuditConv] = useState<TopConversation | null>(null);
   const read = useRpc(usageStatsRpc);
   const query = useQuery({
-    queryKey: ["antigravity-accounts", "stats", range, scope, accountId ?? "", selectedModel ?? ""],
+    queryKey: ["antigravity-accounts", "stats", "email", range, scope, accountId ?? "", selectedModel ?? ""],
     queryFn: () =>
       read({
         range,
@@ -1662,7 +1691,7 @@ export const UsageSection = memo(function UsageSection({
       }),
     refetchInterval: 60_000,
     staleTime: 30_000,
-    // Keep the last figures on screen while a new range or filter loads, instead of flashing empty tiles.
+    // Keep the dashboard mounted while fetching a different range or filter.
     placeholderData: (previous) => previous,
   });
   const stats = query.data;
@@ -1706,38 +1735,54 @@ export const UsageSection = memo(function UsageSection({
     setPricingOpen({ open: true, focusKey: pricingKey });
   }, []);
   const handleSelectAccount = useCallback((next: string | null) => {
-    setAccountId(next);
+    dispatchAccount({ type: "pick", accountId: next });
     setSelectedModel(null);
   }, []);
   const hasSubagents = (stats?.breakdown.subagent.requests ?? 0) > 0;
-  const accountKindById = useMemo(() => new Map(accounts.map((a) => [a.id, a.kind])), [accounts]);
+  const catalog = stats?.availableAccounts;
+  const activeEmail = stats?.activeEmail;
+  const choices = useMemo(() => {
+    const items = new Map<string, AccountChoice>();
+    for (const entry of catalog ?? []) {
+      items.set(entry.accountId, { ...entry, label: entry.accountId === UNATTRIBUTED_ACCOUNT_ID
+        ? t("stats.accountUnattributed") : entry.label });
+    }
+    for (const slot of accounts) {
+      const email = slot.email?.trim().toLowerCase();
+      if (!email || slot.status === "signed-out") continue;
+      const current = items.get(email);
+      const alias = slot.kind === "profile" && slot.label !== email ? slot.label : undefined;
+      items.set(email, { accountId: email, label: email, description: alias ?? current?.description });
+    }
+    if (activeEmail && items.has(activeEmail)) {
+      const active = items.get(activeEmail)!;
+      active.description = [t("stats.systemActive"), active.description].filter(Boolean).join(" · ");
+    }
+    return [...items.values()].sort((a, b) => {
+      if (a.accountId === activeEmail) return -1;
+      if (b.accountId === activeEmail) return 1;
+      if (a.accountId === UNATTRIBUTED_ACCOUNT_ID) return 1;
+      if (b.accountId === UNATTRIBUTED_ACCOUNT_ID) return -1;
+      return a.label.localeCompare(b.label);
+    });
+  }, [accounts, catalog, activeEmail, t]);
+  const accountLabels = useMemo(() => new Map(choices.map(item => [item.accountId, item.label])), [choices]);
   const accountEntries = useMemo<AccountBreakdownRow[]>(() => {
-    const byId = new Map((stats?.accounts ?? []).map((entry) => [entry.accountId, entry]));
-    const rows: AccountBreakdownRow[] = [];
-    const seen = new Set<string>();
-    for (const account of accounts) {
-      seen.add(account.id);
-      const found = byId.get(account.id);
-      rows.push({
-        ...(found ?? { ...ZERO_TOTALS, conversations: 0 }),
-        accountId: account.id,
-        label: displayLabel(account.label, t, account.kind),
-      });
+    const byId = new Map(stats?.accounts.map(entry => [entry.accountId, entry]));
+    return choices.map(item => ({
+      ...(byId.get(item.accountId) ?? { ...ZERO_TOTALS, conversations: 0 }), accountId: item.accountId, label: item.label,
+    }));
+  }, [choices, stats]);
+  const multipleAccounts = accounts.length > 1 || choices.length > 1;
+  const showAccountControls = multipleAccounts || (userPickedAccount && accountId !== null);
+  const generatedAt = stats?.generatedAt;
+  const autoEmail = activeEmail ?? signedInDefaultProfileEmail(accounts);
+  useEffect(() => {
+    if (!userPickedAccount && !query.isPlaceholderData && generatedAt) {
+      dispatchAccount({ type: "sync", activeEmail: autoEmail, multiple: multipleAccounts, observedAt: Date.parse(generatedAt) });
     }
-    for (const entry of stats?.accounts ?? []) {
-      if (seen.has(entry.accountId)) continue;
-      seen.add(entry.accountId);
-      rows.push({
-        ...entry,
-        label:
-          entry.accountId === UNATTRIBUTED_ACCOUNT_ID
-            ? t("stats.accountUnattributed")
-            : displayLabel(entry.label, t, accountKindById.get(entry.accountId)),
-      });
-    }
-    return rows;
-  }, [accounts, stats?.accounts, accountKindById, t]);
-  const showAccountControls = accounts.length > 1 || accountEntries.length > 1;
+  }, [userPickedAccount, query.isPlaceholderData, generatedAt, autoEmail, multipleAccounts]);
+  const showRangeText = canShowUsagePeriod(range, stats?.range, query.isPlaceholderData);
   const unpriced = stats ? stats.totals.requests - stats.totals.pricedRequests : 0;
   const tile = (key: ChartMetric) => ({
     colors,
@@ -1778,124 +1823,31 @@ export const UsageSection = memo(function UsageSection({
         ) : null}
       </View>
 
-      {showAccountControls || accountId !== null || selectedModel ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
-          {showAccountControls ? (
-            <>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => handleSelectAccount(null)}
-                style={{
-                  paddingHorizontal: space.sm + 2,
-                  height: 26,
-                  borderRadius: radius.pill,
-                  justifyContent: "center",
-                  backgroundColor: accountId === null ? tint(colors.accent, 0.16) : tint(colors.foreground, 0.06),
-                }}
-              >
-                <Text style={{ ...font.caption, fontWeight: "500", color: accountId === null ? colors.accent : colors.foregroundMuted }}>
-                  {t("stats.accountAll")}
-                </Text>
-              </Pressable>
-              {accountEntries.map((chip) => {
-                const active = accountId === chip.accountId;
-                const costSuffix = chip.pricedRequests > 0 ? ` · ${usd(chip.cost, locale)}` : "";
-                return (
-                  <Pressable
-                    key={chip.accountId}
-                    accessibilityRole="button"
-                    onPress={() => handleSelectAccount(active ? null : chip.accountId)}
-                    style={{
-                      paddingHorizontal: space.sm + 2,
-                      height: 26,
-                      borderRadius: radius.pill,
-                      justifyContent: "center",
-                      backgroundColor: active ? tint(colors.accent, 0.16) : tint(colors.foreground, 0.06),
-                    }}
-                  >
-                    <Text style={{ ...font.caption, ...tabular, fontWeight: "500", color: active ? colors.accent : colors.foregroundMuted }}>
-                      {`${chip.label} · ${integer(chip.requests, locale)}${costSuffix}`}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </>
-          ) : accountId !== null ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => handleSelectAccount(null)}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: space.sm + 2,
-                height: 26,
-                borderRadius: radius.pill,
-                backgroundColor: tint(colors.accent, 0.16),
-              }}
-            >
-              <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
-                {accountId === UNATTRIBUTED_ACCOUNT_ID
-                  ? t("stats.accountUnattributed")
-                  : (() => {
-                      const matched = accounts.find((entry) => entry.id === accountId);
-                      return matched ? displayLabel(matched.label, t, matched.kind) : accountId;
-                    })()}
-              </Text>
-              <Icon name="X" size={12} color={colors.accent} />
-            </Pressable>
-          ) : null}
-
-          {selectedModel ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setSelectedModel(null)}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: space.sm + 2,
-                height: 26,
-                borderRadius: radius.pill,
-                backgroundColor: tint(colors.accent, 0.16),
-              }}
-            >
-              <Text style={{ ...font.caption, fontWeight: "500", color: colors.accent }}>
-                {t("stats.filterModel", { model: selectedModel })}
-              </Text>
-              <Icon name="X" size={12} color={colors.accent} />
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
-
-      {query.error ? <Muted colors={colors}>{(query.error as Error).message}</Muted> : null}
-
-      <ActivityCalendar
-        colors={colors}
-        width={width}
-        compact={compact}
-        scope={scope}
-        accountId={accountId}
-        model={selectedModel}
-      />
-
-      {/* The range scopes everything below it; the calendar above always covers a year. */}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, marginTop: space.sm }}>
-        <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted, flex: 1, minWidth: 120 }}>
-          {stats ? windowText(stats, locale, t) : ""}
-        </Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
         <SegmentedControl<StatsRange>
-          colors={colors}
-          value={range}
+          colors={colors} value={range} onChange={setRange}
           options={[
+            { value: "weekly", label: t("stats.range.weekly") },
             { value: "24h", label: t("stats.range.24h") },
             { value: "7d", label: t("stats.range.7d") },
             { value: "30d", label: t("stats.range.30d") },
           ]}
-          onChange={setRange}
         />
+        {showAccountControls ? <AccountSelect colors={colors} choices={choices} value={accountId} onChange={handleSelectAccount} /> : null}
+        {selectedModel ? (
+          <Button colors={colors} size="sm" variant="ghost" icon="X" label={t("stats.filterModel", { model: selectedModel })}
+            onPress={() => setSelectedModel(null)} />
+        ) : null}
       </View>
+      {stats ? (
+        <Text selectable style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
+          {showRangeText ? windowText(stats, locale, t) : t("loading")}
+          {showRangeText && stats.range === "weekly" && stats.weeklyWindow?.accountId && !accountId && showAccountControls
+            ? ` · ${t("stats.weeklyAnchor", { email: stats.weeklyWindow.accountId })}` : ""}
+        </Text>
+      ) : query.isFetching ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+      {query.error ? <Muted colors={colors}>{errorMessage(query.error)}</Muted> : null}
+      <ActivityCalendar colors={colors} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
 
       <View style={{ gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
         <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
@@ -2001,7 +1953,7 @@ export const UsageSection = memo(function UsageSection({
               <TopConversationsCard
                 colors={colors}
                 conversations={stats.topConversations}
-                accountKindById={accountKindById}
+                accountLabels={accountLabels}
                 locale={locale}
                 compact={compact || width < 640}
                 onOpenAgent={onOpenAgent}
@@ -2020,6 +1972,9 @@ export const UsageSection = memo(function UsageSection({
           colors={colors}
           conversationId={auditConv.conversationId}
           fallbackTitle={auditConv.title ?? auditConv.workspaceName ?? auditConv.conversationId.slice(0, 8)}
+          accountId={accountId}
+          range={range}
+          model={selectedModel}
           locale={locale}
           onClose={() => setAuditConv(null)}
         />

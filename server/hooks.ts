@@ -1424,6 +1424,7 @@ export interface OpenFallback {
 }
 
 export interface HookObservers {
+  onTurnStart?: (at: number) => Promise<void>;
   onConversationAccount?: (conversationId: string, accountId: string, at?: number) => void;
   onAgentArchived?: (agentId: string) => void;
 }
@@ -1882,6 +1883,7 @@ export function registerHooks(
     at = Date.now(),
     frozen?: { atTurn: OpenIntent | undefined; previousAccount: string },
   ) {
+    const identity = before ? observers?.onTurnStart?.(at).catch(() => undefined) : undefined;
     const intent = frozen ? frozen.atTurn : pending.inflightIntent(agent.id);
     const handle = paseo.agents.ref(agent.id);
     let snapshot: ReturnType<typeof handle.refresh> | undefined;
@@ -1895,7 +1897,7 @@ export function registerHooks(
       // to the account resolved at its boundary instead of transferring it on a later confirmation.
       const attributionIntent = intent?.skipCycles || intent?.sawPriorRefresh ? undefined : intent;
       const observedAccount = attributionIntent?.preAlive && attributionIntent.persistent ? attributionIntent.previousAccount ?? attributionIntent.forAccount : account;
-      void Promise.all([conversation, observedAccount]).then(([convId, accountId]) => {
+      void Promise.all([conversation, observedAccount, identity]).then(([convId, accountId]) => {
         if (!disposed && convId) pending.attributeTurn(attributionIntent, convId, accountId, at);
       }).catch(() => undefined);
     }
