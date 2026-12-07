@@ -51,13 +51,31 @@ export function firstNonEmptyLine(text: string): { line: string; hasMore: boolea
   return { line: "", hasMore: false };
 }
 
+function isTurnActiveOrLoading(agentStatus: string): boolean {
+  return agentStatus === "running" || agentStatus === "initializing" || agentStatus === "";
+}
+
 /**
  * Whether the host's own question card is collecting this `ask_question` answer. With ACP form
  * elicitation (Paseo 0.18.2+), agy keeps the turn running while the tool call waits; without it,
  * agy prints the options in chat and ends the turn, so an unanswered call sits on an idle agent.
+ * An empty `agentStatus` means `useAgent` has not delivered its first snapshot yet, so stay hidden
+ * until the snapshot confirms the agent is idle.
  */
 export function hostAnswersQuestion(callStatus: string, agentStatus: string): boolean {
-  return callStatus === "running" && (agentStatus === "running" || agentStatus === "initializing");
+  return callStatus === "running" && isTurnActiveOrLoading(agentStatus);
+}
+
+/**
+ * Whether an `ask_question` call has already finished while the agent's turn is still running (or
+ * its initial snapshot is still loading). Under ACP form elicitation (Paseo 0.18.2+), Paseo's own
+ * card just submitted or dismissed the answer and `agy` is continuing the same turn, whereas the
+ * legacy chat fallback (`askQuestionInChat`) always ends the turn (`idle`) before waiting for a
+ * user message. Keeping this state read-only prevents flashing a second interactive form while the
+ * model thinks or flushes the `A1:` transcript row.
+ */
+export function turnContinuedPastQuestion(callStatus: string, agentStatus: string): boolean {
+  return callStatus !== "running" && isTurnActiveOrLoading(agentStatus);
 }
 
 /** Exact chat fallback text `agy acp` emits in `askQuestionInChat` when the client lacks form elicitation. */

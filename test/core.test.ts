@@ -21,13 +21,15 @@ import { SignInManager } from "../server/signin";
 import { buildCalendarBins } from "../server/stats";
 import { AccountStore } from "../server/store";
 import { createUsageSource } from "../server/usage";
-import { hostAnswersQuestion, resolutionFromToolOutput } from "../client/questionModel";
+import { hostAnswersQuestion, resolutionFromToolOutput, turnContinuedPastQuestion } from "../client/questionModel";
 import { pickBestLocal } from "../client/quota";
 import {
   askQuestionAnswerFromRows,
+  askQuestionResolutionFromRows,
   parseSubagentDescriptorJson,
   parseSwarmAddOutput,
   parseSwarmMembersJson,
+  tailPendingQuestionFromRows,
 } from "../server/subagents";
 
 test("shared/contracts: quotaPoolForModel & groupForPool isolate argon from gemini", () => {
@@ -1267,18 +1269,26 @@ test("server/accounts: failed credential/isolation write retains in-memory prote
   }
 });
 
-test("client/questionModel: Paseo's question card owns a running ask_question; the chat fallback stays interactive", () => {
-  // ACP form elicitation keeps the turn open while the tool call waits.
+test("client/questionModel: Paseo's question card owns a running ask_question; active turns never reopen a second form", () => {
+  // ACP form elicitation keeps the turn open while the tool call waits (including before useAgent's first snapshot).
   assert.equal(hostAnswersQuestion("running", "running"), true);
   assert.equal(hostAnswersQuestion("running", "initializing"), true);
+  assert.equal(hostAnswersQuestion("running", ""), true);
   // Chat fallback: agy printed the options and ended the turn, so only this card can answer.
   assert.equal(hostAnswersQuestion("running", "idle"), false);
   assert.equal(hostAnswersQuestion("running", "error"), false);
   assert.equal(hostAnswersQuestion("running", "closed"), false);
-  // Answered or abandoned calls fall through to the read-only summary.
+  // Answered or abandoned calls fall through to the read-only summary, and stay read-only while the turn continues.
   assert.equal(hostAnswersQuestion("completed", "running"), false);
   assert.equal(hostAnswersQuestion("canceled", "running"), false);
   assert.equal(hostAnswersQuestion("failed", "idle"), false);
+
+  assert.equal(turnContinuedPastQuestion("completed", "running"), true);
+  assert.equal(turnContinuedPastQuestion("completed", "initializing"), true);
+  assert.equal(turnContinuedPastQuestion("completed", ""), true);
+  assert.equal(turnContinuedPastQuestion("running", "running"), false);
+  assert.equal(turnContinuedPastQuestion("completed", "idle"), false);
+  assert.equal(turnContinuedPastQuestion("running", "idle"), false);
 
   const questions = [{ question: "Pick a color:", options: ["(Recommended) Red", "Blue"], multiSelect: false }];
   assert.deepEqual(resolutionFromToolOutput(questions, "A1: 2"), {
@@ -1338,7 +1348,147 @@ test("server/subagents: askQuestionAnswerFromRows reads agy's logged answer for 
   ];
   assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:"], "2026-12-04T04:00:01Z"), "A1: Red");
   assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:"], "2026-12-04T05:00:02Z"), "A1: Blue");
-  // The unanswered call has no tool result before the next user turn.
+  // The unanswered call has no tool result before the next user turn, but the user turn settles it.
   assert.equal(askQuestionAnswerFromRows(rows, ["Pick a size:"], "2026-12-04T06:00:00Z"), null);
+  assert.deepEqual(askQuestionResolutionFromRows(rows, ["Pick a size:"], "2026-12-04T06:00:00Z"), {
+    output: null,
+    settled: true,
+  });
   assert.equal(askQuestionAnswerFromRows(rows, ["Pick a color:", "Pick a size:"], "2026-12-04T05:00:00Z"), null);
+});
+
+test("server/subagents: parallel tool calls (update_steps + ask_question) pair answers and tail pending state by slot", () => {
+  const parallelStep = (stepIndex: number, at: string, questionList: string[]) => ({
+    step_index: stepIndex,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: at,
+    tool_calls: [
+      {
+        name: "update_steps",
+        args: { steps: JSON.stringify([{ status: "in_progress", title: "Design gateway" }]) },
+      },
+      {
+        name: "ask_question",
+        args: {
+          questions: JSON.stringify(
+            questionList.map((question) => ({ question, options: ["Option A", "Option B"], is_multi_select: false })),
+          ),
+        },
+      },
+    ],
+  });
+  const generic = (stepIndex: number, content: string, status = "DONE") => ({
+    step_index: stepIndex,
+    type: "GENERIC",
+    status,
+    content,
+  });
+
+  // 1) While update_steps finished ("OK") and ask_question has not yet emitted its GENERIC result:
+  const waitingRows = [
+    parallelStep(62, "2026-12-07T03:50:18Z", ["How to configure openui?", "How to bind whitelist?"]),
+    generic(63, "Created At: 2026-12-06T22:50:44-05:00\nCompleted At: 2026-12-06T22:50:47-05:00\nOK"),
+  ];
+  assert.deepEqual(
+    askQuestionResolutionFromRows(
+      waitingRows,
+      ["How to configure openui?", "How to bind whitelist?"],
+      "2026-12-07T03:50:47Z",
+    ),
+    { output: null, settled: false },
+  );
+  assert.deepEqual(tailPendingQuestionFromRows(waitingRows), {
+    callId: "step-62",
+    question: "How to configure openui?",
+    count: 2,
+  });
+
+  // 2) Once ask_question completes in slot 1 after update_steps's "OK" in slot 0:
+  const answeredRows = [
+    ...waitingRows,
+    generic(
+      64,
+      "Created At: 2026-12-06T22:50:47-05:00\nCompleted At: 2026-12-06T22:51:56-05:00\nDuration: 1m9s\nA1: Option B\nA2: Option A",
+    ),
+  ];
+  assert.deepEqual(
+    askQuestionResolutionFromRows(
+      answeredRows,
+      ["How to configure openui?", "How to bind whitelist?"],
+      "2026-12-07T03:51:56Z",
+    ),
+    { output: "A1: Option B\nA2: Option A", settled: true },
+  );
+  assert.equal(tailPendingQuestionFromRows(answeredRows), null);
+
+  // 3) Out-of-order completion (ask_question writes its A1: result before a slower sibling tool finishes)
+  //    and canceled ask_question step:
+  const outOfOrderRows = [
+    parallelStep(10, "2026-12-07T04:00:00Z", ["Deploy now?"]),
+    generic(11, "Created At: 2026-12-06T23:00:01-05:00\nA1: Option A"),
+  ];
+  assert.deepEqual(askQuestionResolutionFromRows(outOfOrderRows, ["Deploy now?"], "2026-12-07T04:00:02Z"), {
+    output: "A1: Option A",
+    settled: true,
+  });
+  assert.equal(tailPendingQuestionFromRows(outOfOrderRows), null);
+
+  const canceledRows = [
+    ...waitingRows,
+    generic(64, "Created At: 2026-12-06T22:50:47-05:00\nStep was canceled", "CANCELED"),
+  ];
+  assert.deepEqual(
+    askQuestionResolutionFromRows(
+      canceledRows,
+      ["How to configure openui?", "How to bind whitelist?"],
+      "2026-12-07T03:51:00Z",
+    ),
+    { output: null, settled: true },
+  );
+  assert.equal(tailPendingQuestionFromRows(canceledRows), null);
+
+  // 4) Reversed call order `[ask_question, update_steps]` where fast `update_steps` writes its "OK" row
+  //    at GENERIC index 0 before `ask_question` finishes: must NOT prematurely mark ask_question settled.
+  const reversedStep = {
+    step_index: 70,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: "2026-12-07T04:10:00Z",
+    tool_calls: [
+      {
+        name: "ask_question",
+        args: {
+          questions: JSON.stringify([{ question: "Register in Topophany?", options: ["Yes", "No"], is_multi_select: false }]),
+        },
+      },
+      {
+        name: "update_steps",
+        args: { steps: JSON.stringify([{ status: "in_progress", title: "Confirm monitoring" }]) },
+      },
+    ],
+  };
+  const reversedWaiting = [
+    reversedStep,
+    generic(71, "Created At: 2026-12-06T23:10:00-05:00\nCompleted At: 2026-12-06T23:10:01-05:00\nOK"),
+  ];
+  assert.deepEqual(
+    askQuestionResolutionFromRows(reversedWaiting, ["Register in Topophany?"], "2026-12-07T04:10:01Z"),
+    { output: null, settled: false },
+  );
+  assert.deepEqual(tailPendingQuestionFromRows(reversedWaiting), {
+    callId: "step-70",
+    question: "Register in Topophany?",
+    count: 1,
+  });
+
+  const reversedAnswered = [
+    ...reversedWaiting,
+    generic(72, "Created At: 2026-12-06T23:10:01-05:00\nCompleted At: 2026-12-06T23:10:25-05:00\nA1: Yes"),
+  ];
+  assert.deepEqual(
+    askQuestionResolutionFromRows(reversedAnswered, ["Register in Topophany?"], "2026-12-07T04:10:25Z"),
+    { output: "A1: Yes", settled: true },
+  );
+  assert.equal(tailPendingQuestionFromRows(reversedAnswered), null);
 });

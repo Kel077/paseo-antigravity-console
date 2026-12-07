@@ -28,6 +28,7 @@ import {
   parseOption,
   resolutionFromToolOutput,
   resolutionFromUserReply,
+  turnContinuedPastQuestion,
   type QuestionResolution,
 } from "./questionModel";
 import { font, radius, space, tint, type Colors } from "./theme";
@@ -43,6 +44,8 @@ const SETTLED_RESOLUTION: Exclude<QuestionResolution, { state: "pending" } | { s
 
 /** Optimistic client-side memory of answers submitted from this session so the card settles immediately. */
 const submittedByKey = new Map<string, QuestionResolution>();
+/** Calls observed during a live running turn (owned by Paseo's native card); never regress to chat-fallback forms if stopped. */
+const hostOwnedKeys = new Set<string>();
 
 function rememberSubmitted(key: string, resolution: QuestionResolution) {
   submittedByKey.delete(key);
@@ -50,6 +53,15 @@ function rememberSubmitted(key: string, resolution: QuestionResolution) {
   if (submittedByKey.size > 200) {
     const oldest = submittedByKey.keys().next().value;
     if (oldest) submittedByKey.delete(oldest);
+  }
+}
+
+function rememberHostOwned(key: string) {
+  hostOwnedKeys.delete(key);
+  hostOwnedKeys.add(key);
+  if (hostOwnedKeys.size > 400) {
+    const oldest = hostOwnedKeys.keys().next().value;
+    if (oldest) hostOwnedKeys.delete(oldest);
   }
 }
 
@@ -639,8 +651,15 @@ function LiveQuestionResolver({
   // chat reply (older Paseo) does this card need to collect the answer itself; while the host card
   // is up, a second form would duplicate it and its chat reply would interrupt or queue behind
   // the open turn.
+  const liveTurnObserved = antigravity && (agentStatus === "running" || agentStatus === "initializing");
+  if (liveTurnObserved) rememberHostOwned(cacheKey);
+  const hostOwned = liveTurnObserved || hostOwnedKeys.has(cacheKey);
   const hostAnswering = antigravity && hostAnswersQuestion(callStatus, agentStatus);
-  const needsTimelineCheck = antigravity && agentStatus !== "closed" && !hostAnswering;
+  const hostFinishedInTurn =
+    antigravity &&
+    (turnContinuedPastQuestion(callStatus, agentStatus) || (callStatus !== "running" && hostOwned));
+  const needsTimelineCheck =
+    antigravity && agentStatus !== "closed" && !hostAnswering && !hostFinishedInTurn;
   const allowStreamingEcho = agentStatus === "running" || callStatus === "running";
 
   const timelineQuery = useQuery({
@@ -714,6 +733,7 @@ function LiveQuestionResolver({
     if (!antigravity) return SETTLED_RESOLUTION;
     if (agentStatus === "closed") return SETTLED_RESOLUTION;
     if (hostAnswering) return { state: "pending" };
+    if (hostFinishedInTurn) return SETTLED_RESOLUTION;
 
     const data = timelineQuery.data;
     if (!data) {
@@ -755,6 +775,7 @@ function LiveQuestionResolver({
   }, [
     antigravity,
     hostAnswering,
+    hostFinishedInTurn,
     callStatus,
     agentStatus,
     allowStreamingEcho,
@@ -770,14 +791,15 @@ function LiveQuestionResolver({
   ]);
 
   // Cache terminal timeline resolutions so historical cards stop subscribing & polling on later streaming turns.
-  // Never permanently cache a transient `agentStatus === "closed"` state: reopened/rehydrated sessions should re-check.
+  // Never permanently cache a transient `agentStatus === "closed"` or in-turn `hostFinishedInTurn` state:
+  // reopened sessions or `useLoggedAnswer` polling should still resolve the actual answer.
   useEffect(() => {
-    if (agentStatus === "closed") return;
+    if (agentStatus === "closed" || hostFinishedInTurn) return;
     if (resolved.state === "answered" || resolved.state === "skipped" || resolved.state === "settled") {
       rememberSubmitted(cacheKey, resolved);
       onSettled(resolved);
     }
-  }, [agentStatus, cacheKey, resolved, onSettled]);
+  }, [agentStatus, hostFinishedInTurn, cacheKey, resolved, onSettled]);
 
   // The host question card carries this question; the answered summary appears here afterwards.
   if (hostAnswering) return null;
@@ -812,6 +834,12 @@ function LiveQuestionResolver({
   );
 }
 
+interface LoggedAnswerState {
+  output: string | null;
+  settled: boolean;
+  checking: boolean;
+}
+
 /**
  * When Paseo's own question card collected the answer, the finished tool call has no output; agy
  * still logs `A1: ...` in its transcript, which the server reads back for the summary.
@@ -821,20 +849,32 @@ function useLoggedAnswer(
   questions: readonly AskQuestionEntry[],
   timestamp: Date,
   enabled: boolean,
-): string | null {
+): LoggedAnswerState {
   const read = useRpc(questionAnswerRpc);
   const askedAt = timestamp.getTime();
   const texts = useMemo(() => questions.map((entry) => entry.question), [questions]);
+  const queryEnabled = enabled && texts.length > 0 && Number.isFinite(askedAt);
   const query = useQuery({
     queryKey: ["antigravity-accounts", "ask-question-answer", agentId, askedAt, texts],
-    queryFn: async () => (await read({ agentId, questions: texts, at: new Date(askedAt).toISOString() })).output,
-    enabled: enabled && texts.length > 0 && Number.isFinite(askedAt),
+    queryFn: () => read({ agentId, questions: texts, at: new Date(askedAt).toISOString() }),
+    enabled: queryEnabled,
+    retry: 1,
     staleTime: Number.POSITIVE_INFINITY,
     // agy can write the tool result a moment after the call completes.
     refetchInterval: (state) =>
-      state.state.data || Date.now() - askedAt > 90_000 || state.state.dataUpdateCount >= 8 ? false : 2500,
+      state.state.data?.output ||
+      state.state.data?.settled ||
+      Date.now() - askedAt > 90_000 ||
+      state.state.dataUpdateCount >= 8
+        ? false
+        : 2500,
   });
-  return enabled ? (query.data ?? null) : null;
+  if (!queryEnabled) return { output: null, settled: false, checking: false };
+  return {
+    output: query.data?.output ?? null,
+    settled: query.data?.settled === true,
+    checking: query.isLoading,
+  };
 }
 
 const AskQuestionRowInner = memo(function AskQuestionRowInner({
@@ -859,15 +899,15 @@ const AskQuestionRowInner = memo(function AskQuestionRowInner({
 
   const outputResolution = useMemo(() => resolutionFromToolOutput(questions, output), [questions, output]);
   const effectiveResolution = trackedKey === cacheKey ? localResolution : (submittedByKey.get(cacheKey) ?? null);
-  const loggedAnswer = useLoggedAnswer(
+  const logged = useLoggedAnswer(
     agentId,
     questions,
     timestamp,
     callStatus === "completed" && !output && (!effectiveResolution || effectiveResolution.state === "settled"),
   );
   const loggedResolution = useMemo(
-    () => (loggedAnswer ? resolutionFromToolOutput(questions, loggedAnswer) : null),
-    [questions, loggedAnswer],
+    () => (logged.output ? resolutionFromToolOutput(questions, logged.output) : null),
+    [questions, logged.output],
   );
 
   if (questions.length === 0) return null;
@@ -876,7 +916,8 @@ const AskQuestionRowInner = memo(function AskQuestionRowInner({
     loggedResolution ??
     effectiveResolution ??
     (callStatus === "failed" || callStatus === "canceled" ? SETTLED_RESOLUTION : null) ??
-    outputResolution;
+    outputResolution ??
+    (logged.settled || logged.checking ? SETTLED_RESOLUTION : null);
 
   if (immediate && immediate.state !== "pending" && immediate.state !== "loading") {
     return <SettledQuestionCard colors={colors} questions={questions} resolution={immediate} />;

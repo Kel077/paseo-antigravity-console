@@ -43,6 +43,7 @@ import type { PaseoApi } from "./types";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CREATED_ID = /Created the following subagent:[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{36})"/i;
 const TIME_HEADER = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
+const STEP_META_HEADER = /^(?:(?:(?:Created|Completed) At|Duration): [^\n]*\n)+/;
 /** A child with no new step for this long is no longer running, whatever its last step says. */
 const STALE_MS = 12 * 60_000;
 const MAX_DEPTH = 3;
@@ -453,49 +454,172 @@ function argText(call: ToolCall, key: string): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+function stripStepHeaders(text: string): string {
+  return text.replace(STEP_META_HEADER, "").trim();
+}
+
+function extractAnswerBlock(content: string | undefined): string | null {
+  if (!content) return null;
+  const start = content.search(/^A\d+:/m);
+  if (start >= 0) return content.slice(start).trim() || null;
+  const body = stripStepHeaders(content);
+  if (body.toLowerCase() === "user skipped") return body;
+  return null;
+}
+
+function isTerminalGenericRow(row: Pick<Row, "status" | "content">): boolean {
+  const status = row.status ?? "";
+  if (!status || UNFINISHED.has(status)) return false;
+  if (status === "DONE") return stripStepHeaders(row.content ?? "").length > 0;
+  return true;
+}
+
+function resolveAskQuestionInStep(
+  calls: readonly ToolCall[],
+  slot: number,
+  genericRows: readonly Pick<Row, "status" | "content">[],
+  crossedNextStep: boolean,
+): { output: string | null; settled: boolean } {
+  let output: string | null = null;
+  const totalAskCalls = calls.filter((entry) => entry.name === "ask_question").length;
+  const paired = genericRows[slot];
+  if (paired?.status === "DONE") {
+    output = extractAnswerBlock(paired.content);
+  }
+  if (!output && totalAskCalls === 1) {
+    for (const candidate of genericRows) {
+      if (candidate.status !== "DONE") continue;
+      const fallbackOutput = extractAnswerBlock(candidate.content);
+      if (fallbackOutput) {
+        output = fallbackOutput;
+        break;
+      }
+    }
+  }
+  // A faster sibling tool (e.g. `update_steps` -> "OK" in `[ask_question, update_steps]`) can
+  // append its GENERIC row at index 0 before `ask_question` finishes. Never treat a non-answer
+  // GENERIC row as settling `ask_question` until every tool slot in the step is terminal, the
+  // sole tool call itself terminated, or a later planner/user step followed.
+  const allSlotsTerminal =
+    calls.length > 0 &&
+    genericRows.length >= calls.length &&
+    genericRows.slice(0, calls.length).every(isTerminalGenericRow);
+  const soleSlotTerminated = calls.length === 1 && paired !== undefined && isTerminalGenericRow(paired);
+  const settled = output !== null || crossedNextStep || allSlotsTerminal || soleSlotTerminated;
+  return { output, settled };
+}
+
+/**
+ * Resolves agy's logged outcome for an `ask_question` call: matches the planner step asking
+ * `questions`, pairs it with its `tool_calls` slot among the step's `GENERIC` tool-result rows
+ * (so sibling calls like `update_steps` in the same step never mask `ask_question`'s result),
+ * and reports both any `A<n>:` answer text and whether the call is already settled in the log.
+ */
+export function askQuestionResolutionFromRows(
+  rows: readonly Pick<Row, "type" | "status" | "created_at" | "content" | "tool_calls">[],
+  questions: readonly string[],
+  at: string,
+): { output: string | null; settled: boolean } {
+  const wanted = questions.map((question) => question.trim());
+  const target = Date.parse(at);
+  let best: { output: string | null; settled: boolean; distance: number } | null = null;
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (row.type !== "PLANNER_RESPONSE") continue;
+    const calls = row.tool_calls ?? [];
+    const matchingSlots: number[] = [];
+    for (let slot = 0; slot < calls.length; slot += 1) {
+      const call = calls[slot]!;
+      if (call.name !== "ask_question") continue;
+      const raw = argValue(call.args?.questions);
+      const asked = Array.isArray(raw)
+        ? raw.map((entry) =>
+            entry && typeof entry === "object" && typeof (entry as { question?: unknown }).question === "string"
+              ? (entry as { question: string }).question.trim()
+              : null,
+          )
+        : [];
+      if (asked.length === wanted.length && asked.every((question, i) => question === wanted[i])) {
+        matchingSlots.push(slot);
+      }
+    }
+    if (matchingSlots.length === 0) continue;
+
+    const genericRows: Array<Pick<Row, "status" | "content">> = [];
+    let crossedNextStep = false;
+    for (let next = index + 1; next < rows.length; next += 1) {
+      const after = rows[next]!;
+      if (after.type === "PLANNER_RESPONSE" || after.type === "USER_INPUT") {
+        crossedNextStep = true;
+        break;
+      }
+      if (after.type === "GENERIC") genericRows.push(after);
+    }
+
+    const time = Date.parse(row.created_at ?? "");
+    const distance =
+      Number.isFinite(target) && Number.isFinite(time) ? Math.abs(time - target) : Number.MAX_SAFE_INTEGER;
+
+    for (const slot of matchingSlots) {
+      const { output, settled } = resolveAskQuestionInStep(calls, slot, genericRows, crossedNextStep);
+      if (!best || distance < best.distance || (distance === best.distance && (output !== null || !best.output))) {
+        best = { output, settled, distance };
+      }
+    }
+  }
+  return best ? { output: best.output, settled: best.settled } : { output: null, settled: false };
+}
+
 /**
  * Finds agy's logged answer to an `ask_question` call: the planner step that asked exactly these
- * questions, then the tool result after it, from its first `A<n>:` line on. When the same questions
- * were asked more than once, the call logged closest to `at` wins.
+ * questions, then its corresponding tool result, from its first `A<n>:` line on. When the same
+ * questions were asked more than once, the call logged closest to `at` wins.
  */
 export function askQuestionAnswerFromRows(
   rows: readonly Pick<Row, "type" | "status" | "created_at" | "content" | "tool_calls">[],
   questions: readonly string[],
   at: string,
 ): string | null {
-  const wanted = questions.map((question) => question.trim());
-  const target = Date.parse(at);
-  let best: { output: string; distance: number } | null = null;
-  for (let index = 0; index < rows.length; index += 1) {
-    const row = rows[index]!;
-    if (row.type !== "PLANNER_RESPONSE") continue;
-    const call = (row.tool_calls ?? []).find((entry) => entry.name === "ask_question");
-    if (!call) continue;
-    const raw = argValue(call.args?.questions);
-    const asked = Array.isArray(raw)
-      ? raw.map((entry) =>
-          entry && typeof entry === "object" && typeof (entry as { question?: unknown }).question === "string"
-            ? (entry as { question: string }).question.trim()
-            : null,
-        )
-      : [];
-    if (asked.length !== wanted.length || asked.some((question, i) => question !== wanted[i])) continue;
-    let output: string | null = null;
-    for (let next = index + 1; next < rows.length; next += 1) {
-      const after = rows[next]!;
-      if (after.type === "PLANNER_RESPONSE" || after.type === "USER_INPUT") break;
-      if (after.type !== "GENERIC" || after.status !== "DONE") continue;
-      const content = after.content ?? "";
-      const start = content.search(/^A\d+:/m);
-      if (start >= 0) output = content.slice(start).trim();
-      break;
+  return askQuestionResolutionFromRows(rows, questions, at).output;
+}
+
+/** Detects an unanswered `ask_question` sitting at the tail of a transcript, pairing parallel tool slots. */
+export function tailPendingQuestionFromRows(
+  rows: readonly Pick<Row, "step_index" | "type" | "status" | "content" | "tool_calls">[],
+): PendingQuestionInfo | null {
+  const genericAfterPlanner: Array<Pick<Row, "status" | "content">> = [];
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const row = rows[i]!;
+    if (row.type === "USER_INPUT") return null;
+    if (row.type === "GENERIC") {
+      genericAfterPlanner.push(row);
+      continue;
     }
-    if (!output) continue;
-    const time = Date.parse(row.created_at ?? "");
-    const distance = Number.isFinite(target) && Number.isFinite(time) ? Math.abs(time - target) : Number.MAX_SAFE_INTEGER;
-    if (!best || distance <= best.distance) best = { output, distance };
+    if (row.type === "PLANNER_RESPONSE") {
+      const calls = row.tool_calls ?? [];
+      const askSlot = calls.findIndex((entry) => entry.name === "ask_question");
+      if (askSlot < 0) return null;
+      genericAfterPlanner.reverse();
+      if (resolveAskQuestionInStep(calls, askSlot, genericAfterPlanner, false).settled) {
+        return null;
+      }
+      const call = calls[askSlot]!;
+      const rawQuestions = argValue(call.args?.questions);
+      const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
+      const first =
+        questions[0] && typeof questions[0] === "object"
+          ? (questions[0] as { question?: unknown }).question
+          : null;
+      const questionText =
+        typeof first === "string" && first.trim() ? oneLine(first.trim(), 120) : "Waiting for answer";
+      return {
+        callId: `step-${row.step_index}`,
+        question: questionText,
+        count: Math.max(1, questions.length),
+      };
+    }
   }
-  return best?.output ?? null;
+  return null;
 }
 
 function oneLine(text: string, max = 140): string {
@@ -1431,6 +1555,19 @@ export class SubagentReader {
     return { tasks, unavailable };
   }
 
+  /** The `A1: ...` answer and settled state agy logged for the `ask_question` call nearest to `at`. */
+  async questionResolution(
+    paseo: PaseoApi,
+    agentId: string,
+    questions: readonly string[],
+    at: string,
+  ): Promise<{ output: string | null; settled: boolean }> {
+    const info = await this.agents.conversationOf(paseo, agentId).catch(() => null);
+    if (!info?.conversationId) return { output: null, settled: false };
+    const log = await this.rows(info.conversationId).catch(() => null);
+    return log ? askQuestionResolutionFromRows(log.rows, questions, at) : { output: null, settled: false };
+  }
+
   /** The `A1: ...` answer agy logged for the `ask_question` call asking `questions` nearest to `at`. */
   async questionAnswer(
     paseo: PaseoApi,
@@ -1438,10 +1575,7 @@ export class SubagentReader {
     questions: readonly string[],
     at: string,
   ): Promise<string | null> {
-    const info = await this.agents.conversationOf(paseo, agentId).catch(() => null);
-    if (!info?.conversationId) return null;
-    const log = await this.rows(info.conversationId).catch(() => null);
-    return log ? askQuestionAnswerFromRows(log.rows, questions, at) : null;
+    return (await this.questionResolution(paseo, agentId, questions, at)).output;
   }
 
   /** Detects unanswered `ask_question` tool calls sitting at the tail of active Antigravity transcripts. */
@@ -1496,31 +1630,7 @@ export class SubagentReader {
           pending[agentId] = null;
           return;
         }
-        let found: PendingQuestionInfo | null = null;
-        for (let i = rows.length - 1; i >= 0; i -= 1) {
-          const row = rows[i]!;
-          if (row.type === "USER_INPUT") break;
-          if (row.type === "GENERIC" && row.status === "DONE") {
-            // A non-empty completed ask_question tool output settles the question.
-            const content = (row.content ?? "").trim();
-            if (content) break;
-          }
-          if (row.type === "PLANNER_RESPONSE") {
-            const call = (row.tool_calls ?? []).find((entry) => entry.name === "ask_question");
-            if (call) {
-              const rawQuestions = argValue(call.args?.questions);
-              const questions = Array.isArray(rawQuestions) ? rawQuestions : [];
-              const first = questions[0] && typeof questions[0] === "object" ? (questions[0] as { question?: unknown }).question : null;
-              const questionText = typeof first === "string" && first.trim() ? oneLine(first.trim(), 120) : "Waiting for answer";
-              found = {
-                callId: `step-${row.step_index}`,
-                question: questionText,
-                count: Math.max(1, questions.length),
-              };
-            }
-            break;
-          }
-        }
+        const found = tailPendingQuestionFromRows(rows);
         this.pendingQuestionCache.set(agentId, {
           file,
           dev: stat.dev,

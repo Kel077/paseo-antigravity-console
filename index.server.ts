@@ -434,9 +434,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(pendingQuestionsRpc, async ({ agentIds }, { paseo }) => ({
     pending: await subagents.pendingQuestions(paseo, agentIds),
   }));
-  server.handle(questionAnswerRpc, async ({ agentId, questions, at }, { paseo }) => ({
-    output: await subagents.questionAnswer(paseo, agentId, questions, at),
-  }));
+  server.handle(questionAnswerRpc, async ({ agentId, questions, at }, { paseo }) =>
+    subagents.questionResolution(paseo, agentId, questions, at),
+  );
 
   server.handle(subagentDetailRpc, async ({ agentId, subagentId, full }, { paseo }) =>
     subagents.detail(paseo, agentId, subagentId, { full }),

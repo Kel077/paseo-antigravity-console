@@ -1343,7 +1343,9 @@ export function observeAgents(
       [...pendingQuestionsByAgent.entries()]
         .map(([agentId, info]) => {
           const agent = agents.get(agentId);
-          return agent ? { agentId, workspaceId: agent.workspace, title: agent.title, info } : null;
+          return agent && !agent.running
+            ? { agentId, workspaceId: agent.workspace, title: agent.title, info }
+            : null;
         })
         .filter((entry): entry is NonNullable<typeof entry> => entry !== null),
     activeConversationIds: () =>

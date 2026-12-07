@@ -1476,7 +1476,11 @@ export const questionAnswerRpc = defineRpc({
       at: z.string().max(64),
     })
     .strict(),
-  output: z.object({ output: z.string().nullable() }),
+  output: z.object({
+    output: z.string().nullable(),
+    /** True when the transcript shows the tool step already finished or a later step followed. */
+    settled: z.boolean().optional(),
+  }),
 });
 
 /** True when an account's latest runtime probe ended in a timeout error. */
