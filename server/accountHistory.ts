@@ -2,9 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { SYSTEM_ACCOUNT_ID, quotaGroupSchema, type QuotaGroup } from "../shared/contracts";
+import { SYSTEM_ACCOUNT_ID, isWeeklyQuotaBucket, quotaGroupSchema, weeklyPoolKey, type QuotaGroup } from "../shared/contracts";
 import { normalizeEmail } from "./activeEmail";
 import { dataDir, REAL_GEMINI } from "./paths";
+
+const CYCLE_MAX_POINTS = 64;
+const CYCLE_RETENTION_MS = 28 * 86_400_000;
+const CYCLE_MAX_RECORDS = 128;
+const CYCLE_MIN_DELTA = 0.001;
+const CYCLE_MIN_INTERVAL_MS = 15 * 60_000;
 
 const pointSchema = z.object({ email: z.string(), sinceMs: z.number().nonnegative() });
 type Point = z.infer<typeof pointSchema>;
@@ -12,25 +18,146 @@ const snapshotSchema = z.object({
   quota: z.array(quotaGroupSchema), plan: z.string().nullable(), checkedAt: z.number().nonnegative(),
 });
 export type QuotaSnapshot = z.infer<typeof snapshotSchema>;
+
+const checkpointSchema = z.object({
+  at: z.number().nonnegative(),
+  remainingFraction: z.number().min(0).max(1),
+});
+export type QuotaCheckpoint = z.infer<typeof checkpointSchema>;
+
+const cycleSampleSchema = z.object({
+  email: z.string(),
+  bucketId: z.string(),
+  window: z.string(),
+  resetAt: z.number().nonnegative(),
+  plan: z.string().nullable(),
+  points: z.array(checkpointSchema),
+});
+export type QuotaCycleRecord = z.infer<typeof cycleSampleSchema>;
+
 const historySchema = z.object({
   version: z.literal(1), slots: z.record(z.string(), z.array(pointSchema)),
   accounts: z.record(z.string(), snapshotSchema),
+  cycles: z.array(cycleSampleSchema).optional(),
 });
+
+interface ExternalSample {
+  reset: number;
+  at: number;
+  remainingFraction: number | null;
+}
 
 interface ExternalHistory {
   points: Point[];
   hints: Point[];
   emails: Set<string>;
   quotas: Map<string, QuotaSnapshot>;
-  samples: Map<string, Map<string, { reset: number; at: number }>>;
+  samples: Map<string, Map<string, ExternalSample>>;
+  cycles: QuotaCycleRecord[];
 }
 
 function emptyExternal(): ExternalHistory {
-  return { points: [], hints: [], emails: new Set(), quotas: new Map(), samples: new Map() };
+  return { points: [], hints: [], emails: new Set(), quotas: new Map(), samples: new Map(), cycles: [] };
 }
 
 function validTime(at: unknown): at is number {
   return typeof at === "number" && Number.isFinite(at) && at > 0 && at <= 8.64e15;
+}
+
+function canonicalBucketId(groupName: string, bucketId: string): string {
+  if (weeklyPoolKey(bucketId)) return bucketId;
+  if (groupName && weeklyPoolKey(groupName + " " + bucketId)) return `${groupName}:${bucketId}`;
+  return bucketId;
+}
+
+function cycleStorageKey(email: string, bucketId: string, resetAt: number): string {
+  return `${email}\0${bucketId}\0${resetAt}`;
+}
+
+function compressCyclePoints(points: QuotaCheckpoint[]): void {
+  while (points.length > CYCLE_MAX_POINTS) {
+    let minSpan = Infinity;
+    let removeIdx = 1;
+    for (let i = 1; i < points.length - 1; i += 1) {
+      const span = points[i + 1]!.at - points[i - 1]!.at;
+      if (span < minSpan) {
+        minSpan = span;
+        removeIdx = i;
+      }
+    }
+    points.splice(removeIdx, 1);
+  }
+}
+
+function appendCyclePoint(points: QuotaCheckpoint[], at: number, fraction: number): boolean {
+  if (points.length === 0) {
+    points.push({ at, remainingFraction: fraction });
+    return true;
+  }
+  const last = points[points.length - 1]!;
+  if (at > last.at) {
+    if (points.length >= 2) {
+      const prev = points[points.length - 2]!;
+      if (
+        Math.abs(prev.remainingFraction - last.remainingFraction) < 1e-6 &&
+        Math.abs(last.remainingFraction - fraction) < 1e-6
+      ) {
+        last.at = at;
+        return true;
+      }
+    }
+    if (Math.abs(fraction - last.remainingFraction) >= CYCLE_MIN_DELTA || at - last.at >= CYCLE_MIN_INTERVAL_MS) {
+      points.push({ at, remainingFraction: fraction });
+      compressCyclePoints(points);
+      return true;
+    }
+    return false;
+  }
+  if (at === last.at) {
+    if (Math.abs(last.remainingFraction - fraction) >= 1e-9) {
+      last.remainingFraction = fraction;
+      return true;
+    }
+    return false;
+  }
+  let lo = 0;
+  let hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid]!.at < at) lo = mid + 1;
+    else hi = mid;
+  }
+  const existing = points[lo];
+  if (existing && existing.at === at) {
+    if (Math.abs(existing.remainingFraction - fraction) >= 1e-9) {
+      existing.remainingFraction = fraction;
+      return true;
+    }
+    return false;
+  }
+  points.splice(lo, 0, { at, remainingFraction: fraction });
+  compressCyclePoints(points);
+  return true;
+}
+
+function pruneCycles(cycles: Map<string, QuotaCycleRecord>, referenceNow: number): boolean {
+  let removed = false;
+  const cutoff = referenceNow - CYCLE_RETENTION_MS;
+  for (const [key, record] of cycles) {
+    if (record.resetAt <= cutoff) {
+      cycles.delete(key);
+      removed = true;
+    }
+  }
+  if (cycles.size > CYCLE_MAX_RECORDS) {
+    const entries = [...cycles.entries()].sort((a, b) => a[1].resetAt - b[1].resetAt);
+    const excess = entries.length - CYCLE_MAX_RECORDS;
+    for (let i = 0; i < excess; i += 1) {
+      cycles.delete(entries[i]![0]);
+      removed = true;
+    }
+  }
+  return removed;
 }
 
 function lookup(points: readonly Point[], at: number): string | null {
@@ -101,12 +228,35 @@ function externalHistory(name: string, raw: unknown): ExternalHistory {
       if (!email || !id || !validTime(row.lastAt)) continue;
       data.emails.add(email);
       data.hints.push({ email, sinceMs: row.lastAt });
+      const checkpointMap = new Map<number, number>();
       if (Array.isArray(row.checkpoints)) {
-        for (const cp of row.checkpoints) if (validTime(cp?.atMs)) data.hints.push({ email, sinceMs: cp.atMs });
+        for (const cp of row.checkpoints) {
+          if (!validTime(cp?.atMs)) continue;
+          data.hints.push({ email, sinceMs: cp.atMs });
+          if (typeof cp.fraction === "number" && Number.isFinite(cp.fraction) && cp.fraction >= 0 && cp.fraction <= 1) {
+            checkpointMap.set(cp.atMs, cp.fraction);
+          }
+        }
+      }
+      const checkpoints: QuotaCheckpoint[] = [...checkpointMap.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([at, remainingFraction]) => ({ at, remainingFraction }));
+      if (validTime(row.resetTimeMs) && checkpoints.length > 0 && isWeeklyQuotaBucket("", id)) {
+        data.cycles.push({
+          email,
+          bucketId: id,
+          window: "weekly",
+          resetAt: row.resetTimeMs,
+          plan: null,
+          points: checkpoints,
+        });
       }
       if (row.active !== true || !validTime(row.resetTimeMs) || !/weekly/i.test(id)) continue;
-      const samples = data.samples.get(email) ?? new Map<string, { reset: number; at: number }>();
-      if ((samples.get(id)?.at ?? -1) < row.lastAt) samples.set(id, { reset: row.resetTimeMs, at: row.lastAt });
+      const lastFraction = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1]!.remainingFraction : null;
+      const samples = data.samples.get(email) ?? new Map<string, ExternalSample>();
+      if ((samples.get(id)?.at ?? -1) < row.lastAt) {
+        samples.set(id, { reset: row.resetTimeMs, at: row.lastAt, remainingFraction: lastFraction });
+      }
       data.samples.set(email, samples);
     }
   }
@@ -119,6 +269,7 @@ export class AccountHistory {
   private dirty = false;
   private readonly slots = new Map<string, Point[]>();
   private readonly quotas = new Map<string, QuotaSnapshot>();
+  private readonly cycles = new Map<string, QuotaCycleRecord>();
   private readonly external = new Map<string, { stamp: string; data: ExternalHistory }>();
   private system: Point[] = [];
   private soleSystemEmail: string | null = null;
@@ -138,6 +289,24 @@ export class AccountHistory {
         const data = historySchema.parse(JSON.parse(fs.readFileSync(this.file, "utf8")));
         for (const [id, points] of Object.entries(data.slots)) this.slots.set(id, sorted(points));
         for (const [email, snap] of Object.entries(data.accounts)) this.quotas.set(email, snap);
+        for (const rawCycle of data.cycles ?? []) {
+          const email = normalizeEmail(rawCycle.email);
+          if (!email || !rawCycle.bucketId || !validTime(rawCycle.resetAt) || !isWeeklyQuotaBucket(rawCycle.window, rawCycle.bucketId)) continue;
+          const pts = rawCycle.points
+            .filter((p) => validTime(p.at))
+            .sort((a, b) => a.at - b.at);
+          if (pts.length === 0) continue;
+          compressCyclePoints(pts);
+          const key = cycleStorageKey(email, rawCycle.bucketId, rawCycle.resetAt);
+          this.cycles.set(key, {
+            email,
+            bucketId: rawCycle.bucketId,
+            window: "weekly",
+            resetAt: rawCycle.resetAt,
+            plan: rawCycle.plan,
+            points: pts,
+          });
+        }
       } catch (err) {
         // Preserve an unreadable or newer-format local history.
         this.writable = (err as NodeJS.ErrnoException).code === "ENOENT";
@@ -165,6 +334,7 @@ export class AccountHistory {
   private rebuild() {
     const emails = new Set([...this.quotas.keys(), ...this.spanEmails]);
     for (const points of this.slots.values()) for (const p of points) emails.add(p.email);
+    for (const cycle of this.cycles.values()) emails.add(cycle.email);
     this.profiles.clear();
     for (const slot of new Set([...this.slots.keys(), ...this.spanProfiles.keys()])) {
       if (slot !== SYSTEM_ACCOUNT_ID) this.profiles.set(slot, sorted([
@@ -191,8 +361,12 @@ export class AccountHistory {
     const tmp = this.file + "." + randomUUID() + ".tmp";
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, slots: Object.fromEntries(this.slots),
-        accounts: Object.fromEntries(this.quotas) }), { mode: 0o600, flag: "wx" });
+      fs.writeFileSync(tmp, JSON.stringify({
+        version: 1,
+        slots: Object.fromEntries(this.slots),
+        accounts: Object.fromEntries(this.quotas),
+        cycles: [...this.cycles.values()],
+      }), { mode: 0o600, flag: "wx" });
       fs.renameSync(tmp, this.file);
       this.dirty = false;
     } catch {
@@ -213,12 +387,46 @@ export class AccountHistory {
       this.dirty = true;
     }
     const previous = this.quotas.get(email);
-    if (snapshot && validTime(snapshot.checkedAt) && (!previous || previous.checkedAt <= snapshot.checkedAt)) {
-      if (snapshot.quota.length || !previous) {
-        this.quotas.set(email, { ...snapshot, plan: snapshot.plan ?? previous?.plan ?? null });
+    const effectivePlan = snapshot?.plan ?? previous?.plan ?? null;
+    if (snapshot && validTime(snapshot.checkedAt)) {
+      if (!previous || previous.checkedAt <= snapshot.checkedAt) {
+        if (snapshot.quota.length || !previous) {
+          this.quotas.set(email, { ...snapshot, plan: effectivePlan });
+          this.dirty = true;
+        } else if (snapshot.plan && snapshot.plan !== previous.plan) {
+          this.quotas.set(email, { ...previous, plan: snapshot.plan });
+          this.dirty = true;
+        }
+      }
+      let cyclesChanged = false;
+      for (const group of snapshot.quota) {
+        for (const bucket of group.buckets) {
+          if (bucket.disabled) continue;
+          const fraction = bucket.remainingFraction;
+          if (typeof fraction !== "number" || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
+          const resetAt = Date.parse(bucket.resetTime ?? "");
+          if (!validTime(resetAt)) continue;
+          if (!isWeeklyQuotaBucket(bucket.window, bucket.id)) continue;
+          const bucketId = canonicalBucketId(group.name, bucket.id);
+          const key = cycleStorageKey(email, bucketId, resetAt);
+          let record = this.cycles.get(key);
+          if (!record) {
+            record = { email, bucketId, window: "weekly", resetAt, plan: effectivePlan, points: [] };
+            this.cycles.set(key, record);
+            cyclesChanged = true;
+          } else if (effectivePlan && record.plan !== effectivePlan) {
+            record.plan = effectivePlan;
+            cyclesChanged = true;
+          }
+          if (appendCyclePoint(record.points, snapshot.checkedAt, fraction)) {
+            cyclesChanged = true;
+          }
+        }
+      }
+      if (cyclesChanged) {
+        pruneCycles(this.cycles, Math.max(at, snapshot.checkedAt));
         this.dirty = true;
-      } else if (snapshot.plan && snapshot.plan !== previous.plan) {
-        this.quotas.set(email, { ...previous, plan: snapshot.plan });
+      } else if (pruneCycles(this.cycles, Math.max(at, snapshot.checkedAt))) {
         this.dirty = true;
       }
     }
@@ -269,7 +477,7 @@ export class AccountHistory {
     }
     // A more recent Gemini sample updates Gemini alone. Keep the other pools from
     // the last full snapshot, including the actual observation time of untouched pools.
-    const samples = new Map<string, { reset: number; at: number }>();
+    const samples = new Map<string, ExternalSample>();
     for (const { data } of this.external.values()) {
       for (const [id, sample] of data.samples.get(email) ?? []) {
         if (sample.at > (samples.get(id)?.at ?? best?.checkedAt ?? -1)) samples.set(id, sample);
@@ -282,11 +490,103 @@ export class AccountHistory {
         const sample = samples.get(bucket.id);
         if (!sample) return bucket;
         samples.delete(bucket.id);
-        return { ...bucket, disabled: false, remainingFraction: null, resetTime: new Date(sample.reset).toISOString() };
+        return { ...bucket, disabled: false, remainingFraction: sample.remainingFraction ?? null, resetTime: new Date(sample.reset).toISOString() };
       }),
     }));
     for (const [id, sample] of samples) quota.push({ name: id, buckets: [{ id, name: id, window: "weekly",
-      disabled: false, remainingFraction: null, resetTime: new Date(sample.reset).toISOString() }] });
+      disabled: false, remainingFraction: sample.remainingFraction ?? null, resetTime: new Date(sample.reset).toISOString() }] });
     return { quota, plan: best?.plan ?? null, checkedAt };
+  }
+
+  weeklyCyclesFor(email: string): QuotaCycleRecord[] {
+    const target = normalizeEmail(email);
+    if (!target) return [];
+
+    const merged = new Map<string, {
+      bucketId: string;
+      resetAt: number;
+      plan: string | null;
+      points: Map<number, number>;
+    }>();
+
+    const addPoints = (
+      bucketId: string,
+      resetAt: number,
+      plan: string | null,
+      points: readonly QuotaCheckpoint[],
+      preferIncoming: boolean,
+    ) => {
+      const pool = weeklyPoolKey(bucketId) ?? bucketId;
+      const key = `${pool}\0${resetAt}`;
+      let entry = merged.get(key);
+      if (!entry) {
+        entry = { bucketId, resetAt, plan, points: new Map() };
+        merged.set(key, entry);
+      } else {
+        if (preferIncoming && plan) entry.plan = plan;
+        else if (!entry.plan && plan) entry.plan = plan;
+      }
+      for (const point of points) {
+        if (preferIncoming || !entry.points.has(point.at)) {
+          entry.points.set(point.at, point.remainingFraction);
+        }
+      }
+    };
+
+    // 1) Local persisted cycle checkpoints (highest priority on timestamp tie).
+    for (const cycle of this.cycles.values()) {
+      if (cycle.email !== target || !isWeeklyQuotaBucket(cycle.window, cycle.bucketId)) continue;
+      addPoints(cycle.bucketId, cycle.resetAt, cycle.plan, cycle.points, true);
+    }
+
+    // 2) Local latest quota snapshot (covers pre-upgrade snapshots not yet stored in cycles).
+    const localQuota = this.quotas.get(target);
+    if (localQuota && validTime(localQuota.checkedAt)) {
+      for (const group of localQuota.quota) {
+        for (const bucket of group.buckets) {
+          if (bucket.disabled || !isWeeklyQuotaBucket(bucket.window, bucket.id)) continue;
+          if (bucket.remainingFraction === null) continue;
+          const resetAt = Date.parse(bucket.resetTime ?? "");
+          if (!validTime(resetAt)) continue;
+          const bucketId = canonicalBucketId(group.name, bucket.id);
+          addPoints(bucketId, resetAt, localQuota.plan, [{ at: localQuota.checkedAt, remainingFraction: bucket.remainingFraction }], false);
+        }
+      }
+    }
+
+    // 3) External read-only snapshots (accounts.json) and checkpoints (quota-samples.json).
+    for (const { data } of this.external.values()) {
+      const extQuota = data.quotas.get(target);
+      if (extQuota && validTime(extQuota.checkedAt)) {
+        for (const group of extQuota.quota) {
+          for (const bucket of group.buckets) {
+            if (bucket.disabled || !isWeeklyQuotaBucket(bucket.window, bucket.id)) continue;
+            if (bucket.remainingFraction === null) continue;
+            const resetAt = Date.parse(bucket.resetTime ?? "");
+            if (!validTime(resetAt)) continue;
+            const bucketId = canonicalBucketId(group.name, bucket.id);
+            addPoints(bucketId, resetAt, extQuota.plan, [{ at: extQuota.checkedAt, remainingFraction: bucket.remainingFraction }], false);
+          }
+        }
+      }
+      for (const extCycle of data.cycles) {
+        if (extCycle.email !== target || !isWeeklyQuotaBucket(extCycle.window, extCycle.bucketId)) continue;
+        addPoints(extCycle.bucketId, extCycle.resetAt, extCycle.plan, extCycle.points, false);
+      }
+    }
+
+    return [...merged.values()]
+      .filter((entry) => entry.points.size > 0)
+      .sort((a, b) => b.resetAt - a.resetAt)
+      .map((entry) => ({
+        email: target,
+        bucketId: entry.bucketId,
+        window: "weekly",
+        resetAt: entry.resetAt,
+        plan: entry.plan,
+        points: [...entry.points.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([at, remainingFraction]) => ({ at, remainingFraction })),
+      }));
   }
 }

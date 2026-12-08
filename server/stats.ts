@@ -16,6 +16,7 @@ import {
   type UsageDaily,
   type UsageStats,
   type UsageTotals,
+  type WeeklyPoolEstimate,
 } from "../shared/contracts";
 import {
   estimateRequestCost,
@@ -31,9 +32,9 @@ import {
 } from "./context";
 import { readTranscriptHead } from "./transcriptHead";
 import { REAL_CLI_DIR, REAL_GEMINI, dataDir } from "./paths";
-import { AccountHistory } from "./accountHistory";
+import { AccountHistory, type QuotaCycleRecord, type QuotaSnapshot } from "./accountHistory";
 import { normalizeEmail } from "./activeEmail";
-import { resolveWeeklyQuotaWindow, weeklyBillingTime } from "./weeklyQuota";
+import { estimateWeeklyPools, resolveWeeklyQuotaWindow, weeklyBillingTime, type EstimateCallInput } from "./weeklyQuota";
 import { decode, int, message, seconds, text } from "./protobuf";
 import { parseSwarmMembersJson } from "./subagents";
 import type { PaseoApi } from "./types";
@@ -65,6 +66,7 @@ interface CallRecord extends Generation {
   conversationId: string;
   isSubagent: boolean;
   subagentSpawnAt?: number;
+  origin: "cli" | "ide";
 }
 
 interface CollectedSnapshot {
@@ -150,31 +152,83 @@ interface SummariesCache {
 const summariesCaches = new Map<string, SummariesCache>();
 const summariesBackoffs = new Map<string, number>();
 
+const WAL_SNAPSHOT_RETRY_DELAYS_MS = [5, 15, 30, 60] as const;
+
+export class WalSnapshotBusyError extends Error {
+  constructor(message = "Conversation changed during WAL snapshot") {
+    super(message);
+    this.name = "WalSnapshotBusyError";
+  }
+}
+
+function isEnoent(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT");
+}
+
+function sameFileStat(a: fsSync.Stats, b: fsSync.Stats): boolean {
+  return a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
 /** An immutable main file never creates sidecars. Replay an outstanding WAL only in a private copy. */
-function openUsageDatabase(module: SqliteModule, file: string) {
+export async function openUsageDatabase(module: SqliteModule, file: string) {
   const wal = file + "-wal";
-  const stat = fsSync.statSync(wal, { throwIfNoEntry: false });
-  if (!stat?.size) {
-    const uri = pathToFileURL(file);
-    uri.search = "mode=ro&immutable=1";
-    const db = new module.DatabaseSync(uri.href, { readOnly: true });
-    return { db, close: () => db.close() };
+  for (let attempt = 0; attempt <= WAL_SNAPSHOT_RETRY_DELAYS_MS.length; attempt += 1) {
+    const walStat = fsSync.statSync(wal, { throwIfNoEntry: false });
+    if (!walStat || walStat.size === 0) {
+      const uri = pathToFileURL(file);
+      uri.search = "mode=ro&immutable=1";
+      const db = new module.DatabaseSync(uri.href, { readOnly: true });
+      return { db, close: () => db.close() };
+    }
+    const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "agy-usage-"));
+    let keepDir = false;
+    let snapshotBusy = false;
+    try {
+      const copy = path.join(dir, "usage.db");
+      const before = fsSync.statSync(file);
+      fsSync.copyFileSync(file, copy, fsSync.constants.COPYFILE_FICLONE);
+      try {
+        fsSync.copyFileSync(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
+      } catch (error) {
+        if (isEnoent(error)) {
+          snapshotBusy = true;
+        } else {
+          throw error;
+        }
+      }
+      if (!snapshotBusy) {
+        const after = fsSync.statSync(file);
+        const afterWal = fsSync.statSync(wal, { throwIfNoEntry: false });
+        if (!afterWal || !sameFileStat(before, after) || !sameFileStat(walStat, afterWal)) {
+          snapshotBusy = true;
+        } else {
+          const db = new module.DatabaseSync(copy, { readOnly: true });
+          keepDir = true;
+          return {
+            db,
+            close: () => {
+              try {
+                db.close();
+              } finally {
+                fsSync.rmSync(dir, { recursive: true, force: true });
+              }
+            },
+          };
+        }
+      }
+    } finally {
+      if (!keepDir) fsSync.rmSync(dir, { recursive: true, force: true });
+    }
+    if (snapshotBusy) {
+      const waitMs = WAL_SNAPSHOT_RETRY_DELAYS_MS[attempt];
+      if (waitMs !== undefined) {
+        await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+        continue;
+      }
+      throw new WalSnapshotBusyError("Conversation changed during WAL snapshot");
+    }
   }
-  const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "agy-usage-"));
-  try {
-    const copy = path.join(dir, "usage.db");
-    const before = fsSync.statSync(file);
-    fsSync.copyFileSync(file, copy, fsSync.constants.COPYFILE_FICLONE);
-    fsSync.copyFileSync(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
-    const after = fsSync.statSync(file), afterWal = fsSync.statSync(wal);
-    const same = (a: fsSync.Stats, b: fsSync.Stats) => a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs;
-    if (!same(before, after) || !same(stat, afterWal)) throw new Error("Conversation changed during WAL snapshot");
-    const db = new module.DatabaseSync(copy, { readOnly: true });
-    return { db, close: () => { try { db.close(); } finally { fsSync.rmSync(dir, { recursive: true, force: true }); } } };
-  } catch (error) {
-    fsSync.rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
+  throw new WalSnapshotBusyError("Conversation changed during WAL snapshot");
 }
 
 function parseWorkspaceName(rawUris: string): string | null {
@@ -224,9 +278,9 @@ export async function readConversationMeta(
 
   const module = await loadSqlite();
   if (!module) return summariesCache?.entries ?? new Map();
-  let reader: ReturnType<typeof openUsageDatabase> | undefined;
+  let reader: Awaited<ReturnType<typeof openUsageDatabase>> | undefined;
   try {
-    reader = openUsageDatabase(module, file);
+    reader = await openUsageDatabase(module, file);
     const { db } = reader;
     const colRows = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
     const cols = new Set(colRows.map((c) => (typeof c.name === "string" ? c.name : "")));
@@ -741,9 +795,9 @@ export class UsageStatsReader {
     if (!module) return null;
     let previous = this.files.get(file);
     if (previous && (previous.ino !== stat.ino || stat.size < previous.size)) previous = undefined;
-    let reader: ReturnType<typeof openUsageDatabase> | undefined;
+    let reader: Awaited<ReturnType<typeof openUsageDatabase>> | undefined;
     try {
-      reader = openUsageDatabase(module, file);
+      reader = await openUsageDatabase(module, file);
       const { db } = reader;
       db.exec("BEGIN");
       if (previous) {
@@ -790,6 +844,11 @@ export class UsageStatsReader {
       }
       return next;
     } catch (error) {
+      if (error instanceof WalSnapshotBusyError) {
+        if (previous) return previous;
+        console.warn(`antigravity-accounts: skipped busy WAL snapshot for ${path.basename(file)}: ${error.message}`);
+        return null;
+      }
       console.error(`antigravity-accounts: could not read usage from ${path.basename(file)}`, error);
       return previous ?? null;
     } finally {
@@ -827,6 +886,8 @@ export class UsageStatsReader {
   }
 
   private async collectRoot(root: string, snapshot: CollectedSnapshot, seen: Set<string>, requests: Map<string, Set<string>>) {
+    const base = path.basename(root).toLowerCase();
+    const origin: "cli" | "ide" = base === "antigravity" || base === "ide" ? "ide" : "cli";
     const dir = path.join(root, "conversations");
     const brainRoot = path.join(root, "brain");
     const [rawNames, rawBrainDirs] = await Promise.all([
@@ -929,7 +990,7 @@ export class UsageStatsReader {
         const key = requestKey(generation);
         if (ids.has(key)) continue;
         ids.add(key);
-        records.push({ ...generation, source: generation, at, conversationId, isSubagent, subagentSpawnAt });
+        records.push({ ...generation, source: generation, at, conversationId, isSubagent, subagentSpawnAt, origin });
       }
     }
   }
@@ -1004,7 +1065,7 @@ export class UsageStatsReader {
         const key = requestKey(generation);
         if (seen.has(key)) continue;
         seen.add(key);
-        const c = this.requestCost({ ...generation, source: generation, at, conversationId, isSubagent: false }, pricingSig, customPricing);
+        const c = this.requestCost({ ...generation, source: generation, at, conversationId, isSubagent: false, origin: "cli" }, pricingSig, customPricing);
         if (c !== null) { cost += c; pricedRequests += 1; }
         else unpricedRequests += 1;
       }
@@ -1058,6 +1119,18 @@ export class UsageStatsReader {
     return cost;
   }
 
+  private requestCostAt(
+    record: CallRecord,
+    at: number,
+    costAtRecordTime: number | null,
+    pricing: Readonly<Record<string, ModelRates>>,
+  ): number | null {
+    const ratesAtRecord = resolveEffectiveRates(record.pricingKey, record.at, pricing);
+    const ratesAtNow = resolveEffectiveRates(record.pricingKey, at, pricing);
+    if (ratesAtRecord === ratesAtNow) return costAtRecordTime;
+    return ratesAtNow ? estimateRequestCost(record, ratesAtNow) : null;
+  }
+
   async summary(
     filter: StatsFilter,
     labelOf: (accountId: string) => string = (id) => id,
@@ -1094,6 +1167,20 @@ export class UsageStatsReader {
     >();
 
     const available = new Set(this.history.knownEmails());
+    const estimateInputs = new Map<string, { quota: QuotaSnapshot | null; cycles: QuotaCycleRecord[]; calls: EstimateCallInput[] }>();
+    const registerEstimateEmail = (candidate: string | null | undefined) => {
+      const email = normalizeEmail(candidate);
+      if (!email || estimateInputs.has(email)) return;
+      const quota = this.history.quotaFor(email);
+      const cycles = this.history.weeklyCyclesFor(email);
+      if (quota || cycles.length > 0) {
+        estimateInputs.set(email, { quota, cycles, calls: [] });
+      }
+    };
+    for (const email of this.history.knownEmails()) registerEstimateEmail(email);
+    registerEstimateEmail(period.weekly?.accountId);
+    const estimateCutoff = now - 29 * 86_400_000;
+
     const signature = JSON.stringify(customPricing);
     for (const record of records) {
       const recordAccountId = this.accountForConversationCall(
@@ -1104,8 +1191,28 @@ export class UsageStatsReader {
       );
       available.add(recordAccountId);
       const at = rangeTime(record, period);
-      if (at === null) continue;
+      const estimateBucket = estimateInputs.get(recordAccountId);
+      const inEstimateRange = Boolean(
+        estimateBucket &&
+        record.at + Math.max(0, record.generation) * 1000 >= estimateCutoff &&
+        record.at <= now,
+      );
+      if (at === null && !inEstimateRange) continue;
       const cost = this.requestCost(record, signature, customPricing);
+      if (inEstimateRange && estimateBucket) {
+        estimateBucket.calls.push({
+          at: record.at,
+          generationSeconds: record.generation,
+          modelText: record.label + " " + (record.modelId ?? ""),
+          input: record.input,
+          cached: record.cached,
+          output: record.output,
+          cost,
+          currentCost: this.requestCostAt(record, now, cost, customPricing),
+          origin: record.origin,
+        });
+      }
+      if (at === null) continue;
 
       // Compare every identity in the same period, scope and model, including when one row is selected.
       if ((scope === "all" || (scope === "subagent") === record.isSubagent) && (!model || record.label === model)) {
@@ -1257,9 +1364,19 @@ export class UsageStatsReader {
           right.requests - left.requests,
       );
 
+    const accountWeeklyEstimates: Record<string, WeeklyPoolEstimate[]> = {};
+    for (const [email, input] of estimateInputs) {
+      const estimates = estimateWeeklyPools(email, input.quota, input.cycles, input.calls, now);
+      if (estimates.length > 0) accountWeeklyEstimates[email] = estimates;
+    }
+    const weeklyAccount = normalizeEmail(period.weekly?.accountId);
+    const weeklyEstimates = weeklyAccount ? (accountWeeklyEstimates[weeklyAccount] ?? []) : [];
+
     return {
       range,
       weeklyWindow: period.weekly,
+      weeklyEstimates,
+      accountWeeklyEstimates,
       activeEmail,
       availableAccounts: [...available].sort().map(id => ({ accountId: id, label: this.resolveAccountLabel(id, labelOf) })),
       binMs,

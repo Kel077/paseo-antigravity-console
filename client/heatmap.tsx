@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usageDailyRpc, type StatsScope, type UsageDaily } from "../shared/contracts";
-import { dayLabel, integer, longDate, monthShort, tokens, usdFixed, weekdayShort, weekStartsOn } from "./format";
+import { dayLabel, integer, longDate, monthShort, percent, shortDate, tokens, usd, usdFixed, weekdayShort, weekStartsOn } from "./format";
 import { messages } from "./messages";
 import { font, radius, space, tabular, tint, type Colors } from "./theme";
 import { Card } from "./ui";
@@ -90,11 +90,12 @@ function levelScale(values: readonly number[]): (value: number) => Level {
   };
 }
 
-function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: string) {
+export function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: string) {
   const today = data ? dayNumber(data.today) : todayNumber();
   const firstWeekday = weekStartsOn(locale);
   const todayRow = (weekday(today) - firstWeekday + 7) % 7;
   const firstDay = today - todayRow - (weeks - 1) * 7;
+  const visibleDays = today - firstDay + 1;
   const byDay = new Map((data?.days ?? []).map((entry) => [dayNumber(entry.date), entry]));
   const tokensOn = (day: number) => {
     const entry = byDay.get(day);
@@ -107,6 +108,9 @@ function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: stri
 
   const columns: Array<Array<DayCell | null>> = [];
   let total = 0;
+  let totalRequests = 0;
+  let totalCost = 0;
+  let pricedRequests = 0;
   let activeDays = 0;
   let busiest: DayCell | null = null;
   for (let column = 0; column < weeks; column += 1) {
@@ -128,6 +132,11 @@ function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: stri
       };
       cells.push(cell);
       total += value;
+      totalRequests += entry?.requests ?? 0;
+      if (entry && entry.pricedRequests > 0) {
+        totalCost += entry.cost;
+        pricedRequests += entry.pricedRequests;
+      }
       if (value > 0) activeDays += 1;
       if (value > 0 && (!busiest || value > busiest.tokens)) busiest = cell;
     }
@@ -138,6 +147,25 @@ function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: stri
   // even past the weeks a narrow screen shows.
   let streak = 0;
   for (let day = tokensOn(today) > 0 ? today : today - 1; tokensOn(day) > 0; day -= 1) streak += 1;
+
+  // Longest consecutive run across all known active days up to today (covering at least [firstDay, today]).
+  const activeDayNumbers: number[] = [];
+  for (const [day, entry] of byDay) {
+    if (day <= today && entry.input + entry.cached + entry.output > 0) activeDayNumbers.push(day);
+  }
+  activeDayNumbers.sort((left, right) => left - right);
+  let longestStreak = streak;
+  let currentRun = 0;
+  let previousActiveDay: number | null = null;
+  for (const day of activeDayNumbers) {
+    if (previousActiveDay !== null && day === previousActiveDay + 1) {
+      currentRun += 1;
+    } else {
+      currentRun = 1;
+    }
+    if (currentRun > longestStreak) longestStreak = currentRun;
+    previousActiveDay = day;
+  }
 
   // A month's name sits over the week holding its 1st, unless it would crowd the previous name.
   const months: Array<{ column: number; label: string }> = [];
@@ -160,14 +188,22 @@ function buildCalendar(data: UsageDaily | undefined, weeks: number, locale: stri
   });
 
   return {
+    firstDay,
+    today,
+    visibleDays,
     columns,
     months,
     weekdays,
     total,
+    totalRequests,
+    totalCost,
+    pricedRequests,
     activeDays,
     busiest,
     streak,
+    longestStreak,
     average: activeDays > 0 ? total / activeDays : 0,
+    averageCost: activeDays > 0 && pricedRequests > 0 ? totalCost / activeDays : null,
   };
 }
 
@@ -208,16 +244,43 @@ const CalendarCell = memo(function CalendarCell({
   );
 });
 
-function Figure({ colors, label, value, detail }: { colors: Colors; label: string; value: string; detail?: string }) {
+function Figure({
+  colors,
+  label,
+  value,
+  detail,
+  compact,
+  wide = false,
+}: {
+  colors: Colors;
+  label: string;
+  value: string;
+  detail?: string;
+  compact: boolean;
+  wide?: boolean;
+}) {
   return (
-    <View style={{ gap: 2, minWidth: 88 }}>
+    <View style={{ gap: 2, minWidth: wide ? (compact ? 128 : 156) : compact ? 92 : 108, flexShrink: 1 }}>
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
         {label}
       </Text>
-      <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, fontWeight: "600" }}>
+      <Text
+        numberOfLines={1}
+        style={{
+          fontSize: compact ? 16 : 18,
+          lineHeight: compact ? 22 : 24,
+          fontWeight: "600",
+          ...tabular,
+          color: colors.foreground,
+        }}
+      >
         {value}
-        {detail ? <Text style={{ fontWeight: "400", color: colors.foregroundMuted }}>{`  ${detail}`}</Text> : null}
       </Text>
+      {detail ? (
+        <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+          {detail}
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -331,11 +394,28 @@ export const ActivityCalendar = memo(function ActivityCalendar({
     blockWidth - tooltipWidth,
   );
   const tooltipBelow = activeRow <= 2;
-  const heading = query.data
-    ? weeks >= 52
-      ? t("stats.calendar.totalYear", { value: tokens(calendar.total) })
-      : t("stats.calendar.totalWeeks", { value: tokens(calendar.total), count: weeks })
-    : t("stats.calendar.title");
+  const legendInHeader = !compact && inner >= 520;
+  const rangeLabel = `${shortDate(localDate(calendar.firstDay), locale)} – ${shortDate(localDate(calendar.today), locale)}`;
+  const totalDetail = query.data
+    ? calendar.totalRequests > 0
+      ? calendar.pricedRequests > 0
+        ? `${usd(calendar.totalCost, locale)} · ${t("stats.readoutRequests", {
+            count: calendar.totalRequests,
+            value: integer(calendar.totalRequests, locale),
+          })}`
+        : t("stats.readoutRequests", {
+            count: calendar.totalRequests,
+            value: integer(calendar.totalRequests, locale),
+          })
+      : t("stats.noRequests")
+    : undefined;
+  const activeShareDetail =
+    query.data && calendar.visibleDays > 0
+      ? t("stats.calendar.activeShare", {
+          pct: percent(calendar.activeDays / calendar.visibleDays, locale),
+          total: integer(calendar.visibleDays, locale),
+        })
+      : undefined;
 
   const legend = (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }} accessibilityLabel={t("stats.calendar.legend")}>
@@ -349,17 +429,82 @@ export const ActivityCalendar = memo(function ActivityCalendar({
 
   return (
     <Card colors={colors} style={{ padding, gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-        <Text accessibilityRole="header" numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flexShrink: 1 }}>
-          {heading}
-        </Text>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          columnGap: space.md,
+          rowGap: space.xs,
+        }}
+      >
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: space.sm, rowGap: 2, flexShrink: 1 }}>
+          <Text accessibilityRole="header" numberOfLines={1} style={{ ...font.heading, color: colors.foreground }}>
+            {t("stats.calendar.title")}
+          </Text>
+          <Text numberOfLines={1} style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
+            {rangeLabel}
+          </Text>
+        </View>
+        {legendInHeader ? legend : null}
       </View>
       {query.error ? (
         <Text style={{ ...font.small, color: colors.statusDanger }}>{(query.error as Error).message}</Text>
       ) : null}
 
-      {/* Stacked above the figures that follow, so a tooltip running past the grid stays on top on native too. */}
-      <View style={{ flexDirection: "row", zIndex: 1 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          columnGap: compact ? space.lg : space.xxl,
+          rowGap: space.sm,
+        }}
+      >
+        <Figure
+          colors={colors}
+          compact={compact}
+          wide
+          label={t("stats.calendar.totalTokens")}
+          value={query.data ? tokens(calendar.total) : "—"}
+          detail={totalDetail}
+        />
+        <Figure
+          colors={colors}
+          compact={compact}
+          label={t("stats.calendar.activeDays")}
+          value={query.data ? t("stats.calendar.days", { count: calendar.activeDays }) : "—"}
+          detail={activeShareDetail}
+        />
+        <Figure
+          colors={colors}
+          compact={compact}
+          label={t("stats.calendar.average")}
+          value={calendar.activeDays > 0 ? tokens(Math.round(calendar.average)) : "—"}
+          detail={calendar.averageCost !== null ? t("stats.calendar.avgCostPerDay", { value: usd(calendar.averageCost, locale) }) : undefined}
+        />
+        <Figure
+          colors={colors}
+          compact={compact}
+          label={t("stats.calendar.busiest")}
+          value={calendar.busiest ? tokens(calendar.busiest.tokens) : "—"}
+          detail={calendar.busiest ? dayLabel(localDate(calendar.busiest.day), locale) : undefined}
+        />
+        <Figure
+          colors={colors}
+          compact={compact}
+          label={t("stats.calendar.streak")}
+          value={query.data ? t("stats.calendar.days", { count: calendar.streak }) : "—"}
+          detail={
+            query.data && calendar.longestStreak > calendar.streak
+              ? t("stats.calendar.longestStreak", { count: calendar.longestStreak })
+              : undefined
+          }
+        />
+      </View>
+
+      {/* Stacked above adjacent rows so a tooltip running past the grid edge stays on top on native too. */}
+      <View style={{ flexDirection: "row", zIndex: 2 }}>
         <View style={{ width: labelWidth, marginRight: LABEL_GAP, height: gridHeight }}>
           {calendar.weekdays.map((label, row) =>
             label ? (
@@ -491,29 +636,11 @@ export const ActivityCalendar = memo(function ActivityCalendar({
         ) : null}
       </View>
 
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "flex-end",
-          justifyContent: "space-between",
-          columnGap: space.xl,
-          rowGap: space.md,
-        }}
-      >
-        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: compact ? space.lg : space.xxl, rowGap: space.sm, flexShrink: 1 }}>
-          <Figure colors={colors} label={t("stats.calendar.activeDays")} value={integer(calendar.activeDays, locale)} />
-          <Figure
-            colors={colors}
-            label={t("stats.calendar.busiest")}
-            value={calendar.busiest ? tokens(calendar.busiest.tokens) : "—"}
-            detail={calendar.busiest ? dayLabel(localDate(calendar.busiest.day), locale) : undefined}
-          />
-          <Figure colors={colors} label={t("stats.calendar.average")} value={calendar.activeDays > 0 ? tokens(Math.round(calendar.average)) : "—"} />
-          <Figure colors={colors} label={t("stats.calendar.streak")} value={t("stats.calendar.days", { count: calendar.streak })} />
+      {!legendInHeader ? (
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+          {legend}
         </View>
-        {legend}
-      </View>
+      ) : null}
     </Card>
   );
 });

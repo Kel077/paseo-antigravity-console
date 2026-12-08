@@ -12,9 +12,9 @@ import { AccountHistory, type QuotaSnapshot } from "../server/accountHistory";
 import { ActiveEmailReader, extractCredentialEmail } from "../server/activeEmail";
 import { AccountService } from "../server/accounts";
 import { loginObservation } from "../server/agy";
-import { UsageStatsReader } from "../server/stats";
-import { resolveWeeklyQuotaWindow, weeklyBillingTime } from "../server/weeklyQuota";
-import { buildConversationCsv, quotaDateTime } from "../client/format";
+import { openUsageDatabase, UsageStatsReader, WalSnapshotBusyError } from "../server/stats";
+import { estimateWeeklyPools, resolveWeeklyQuotaWindow, weeklyBillingTime } from "../server/weeklyQuota";
+import { buildConversationCsv, quotaDateTime, shortDate } from "../client/format";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "../client/statsFilters";
 
 const a = "alpha@example.test";
@@ -526,4 +526,687 @@ console.log(JSON.stringify({status:"SUCCESS",command:{name:"usage",data:{groups:
     if (old === undefined) delete process.env.PASEO_HOME;
     else process.env.PASEO_HOME = old;
   }
+});
+
+type SizedCall = { id: string; at: number; model?: string; seconds?: number; input: number; cached?: number; output: number };
+function sizedDatabase(root: string, conversation: string, calls: SizedCall[]) {
+  const file = path.join(root, "conversations", conversation + ".db");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+  for (const [i, call] of calls.entries()) {
+    const model = call.model ?? "Gemini 4 Carbon";
+    const usage = Buffer.concat([
+      field(2, call.input),
+      field(3, call.output),
+      field(5, call.cached ?? 0),
+      field(7, call.id),
+    ]);
+    const gen = field(1, Buffer.concat([field(4, usage), field(12, field(1, call.seconds ?? 0)), field(21, model)]));
+    const timestamp = Buffer.concat([field(1, Math.floor(call.at / 1000)), field(2, (call.at % 1000) * 1e6)]);
+    const step = Buffer.concat([field(1, timestamp), field(9, field(7, call.id))]);
+    db.prepare("INSERT INTO gen_metadata VALUES(?,?)").run(i, gen);
+    db.prepare("INSERT INTO steps VALUES(?,?)").run(i, step);
+  }
+  db.close();
+}
+
+test("weekly capacity estimate: merges CLI and IDE origins, deduplicates shared calls, and aligns slope to checkedAt", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli, ide], history, reader } = fixture(t);
+  const cycleStart = now - 6 * hour;
+  const observedAt = now - 30 * 60_000;
+  // On 2026-12-06, Gemini 4 Carbon is $4/1M input and $20/1M output => (250k * 4 + 50k * 20) / 1e6 = $2.00 per call, 300k tokens.
+  history.record("default", a, cycleStart - hour, snapshot([quotaGroup("Gemini", cycleStart, 0.9)], observedAt));
+
+  // 2 CLI calls ($4) + 2 IDE calls ($4) before observedAt, plus 1 duplicate shared responseId and 1 post-observedAt CLI call ($2).
+  const shared = { id: "shared-call", at: cycleStart + hour, input: 250_000, output: 50_000 };
+  sizedDatabase(cli!, id(101), [
+    shared,
+    { id: "cli-2", at: cycleStart + 2 * hour, input: 250_000, output: 50_000 },
+    { id: "after-probe", at: observedAt + 5 * 60_000, input: 250_000, output: 50_000 },
+  ]);
+  sizedDatabase(ide!, id(101), [
+    shared,
+    { id: "ide-1", at: cycleStart + 3 * hour, input: 250_000, output: 50_000 },
+    { id: "ide-2", at: cycleStart + 4 * hour, input: 250_000, output: 50_000 },
+  ]);
+
+  const stats = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  assert.equal(stats.weeklyEstimates.length, 1);
+  const est = stats.weeklyEstimates[0]!;
+  assert.equal(est.pool, "gemini");
+  assert.equal(est.source, "current");
+  assert.equal(est.confidence, "low");
+  assert.equal(est.observedAt, observedAt);
+  assert.equal(est.remainingFraction, 0.9);
+  assert.equal(est.sampledRequests, 4);
+  assert.ok(Math.abs(est.sampledCostUsd - 8) < 1e-6);
+  assert.ok(Math.abs(est.sampledFractionDelta - 0.1) < 1e-6);
+  // $8 across 10% => $80 total limit, $72 remaining; post-probe $2 call must NOT inflate the slope.
+  assert.ok(Math.abs((est.estimatedLimitUsd ?? 0) - 80) < 1e-6);
+  assert.ok(Math.abs((est.remainingUsd ?? 0) - 72) < 1e-6);
+  assert.equal(est.estimatedLimitTokens, 12_000_000);
+  assert.equal(est.remainingTokens, 10_800_000);
+  // Live origins include the post-probe CLI call (3 CLI calls = $6, 2 IDE calls = $4).
+  assert.deepEqual(est.origins.cli, { requests: 3, tokens: 900_000, costUsd: 6 });
+  assert.deepEqual(est.origins.ide, { requests: 2, tokens: 600_000, costUsd: 4 });
+  assert.deepEqual(stats.accountWeeklyEstimates[a], stats.weeklyEstimates);
+});
+
+test("weekly capacity estimate: telescopes pre-auth hold and refund oscillations inside active macro-runs", () => {
+  const cycleStart = now - 2 * hour;
+  const resetAt = cycleStart + week;
+  const points = [
+    { at: cycleStart + 10 * 60_000, remainingFraction: 0.85 }, // hold drops 15%
+    { at: cycleStart + 12 * 60_000, remainingFraction: 0.92 }, // refund +7%
+    { at: cycleStart + 14 * 60_000, remainingFraction: 0.80 }, // hold drops 12%
+    { at: cycleStart + 16 * 60_000, remainingFraction: 0.88 }, // refund +8%
+    { at: cycleStart + 18 * 60_000, remainingFraction: 0.85 }, // net drop = 15% (1.00 -> 0.85)
+  ];
+  const calls = [
+    { at: cycleStart + 9 * 60_000, generationSeconds: 60, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "cli" as const },
+    { at: cycleStart + 13 * 60_000, generationSeconds: 60, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "ide" as const },
+    { at: cycleStart + 17 * 60_000, generationSeconds: 30, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "cli" as const },
+  ];
+  const estimates = estimateWeeklyPools(
+    a,
+    snapshot([quotaGroup("Gemini", cycleStart, 0.85)], cycleStart + 18 * 60_000),
+    [{ email: a, bucketId: "gemini-weekly", window: "weekly", resetAt, plan: "Test plan", points }],
+    calls,
+    now,
+  );
+  assert.equal(estimates.length, 1);
+  const est = estimates[0]!;
+  assert.equal(est.source, "current");
+  assert.equal(est.excludedExternalFraction, 0);
+  // Telescoped net drop is exactly 0.15 (not 0.15 + 0.12 + 0.03 = 0.30).
+  assert.ok(Math.abs(est.sampledFractionDelta - 0.15) < 1e-6);
+  assert.ok(Math.abs((est.estimatedLimitUsd ?? 0) - 80) < 1e-6);
+  assert.ok(Math.abs((est.remainingUsd ?? 0) - 68) < 1e-6);
+});
+
+test("weekly capacity estimate: excludes silent cross-device external drops before local usage", () => {
+  const cycleStart = now - 6 * hour;
+  const resetAt = cycleStart + week;
+  // First 2h silent on this machine while another device consumes 20%; next 2h local machine consumes 10% for $12.
+  const points = [
+    { at: cycleStart + 2 * hour, remainingFraction: 0.80 },
+    { at: cycleStart + 4 * hour, remainingFraction: 0.70 },
+  ];
+  const calls = [
+    { at: cycleStart + 2.5 * hour, generationSeconds: 10, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "cli" as const },
+    { at: cycleStart + 3 * hour, generationSeconds: 10, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "cli" as const },
+    { at: cycleStart + 3.5 * hour, generationSeconds: 10, modelText: "Gemini 4 Carbon", input: 500_000, cached: 0, output: 100_000, cost: 4, origin: "ide" as const },
+  ];
+  const estimates = estimateWeeklyPools(
+    a,
+    snapshot([quotaGroup("Gemini", cycleStart, 0.70)], cycleStart + 4 * hour),
+    [{ email: a, bucketId: "gemini-weekly", window: "weekly", resetAt, plan: "Test plan", points }],
+    calls,
+    now,
+  );
+  const est = estimates[0]!;
+  assert.equal(est.source, "current");
+  assert.ok(Math.abs(est.excludedExternalFraction - 0.20) < 1e-6);
+  assert.ok(Math.abs(est.sampledFractionDelta - 0.10) < 1e-6);
+  // $12 / 0.10 = $120 (not $12 / 0.30 = $40).
+  assert.ok(Math.abs((est.estimatedLimitUsd ?? 0) - 120) < 1e-6);
+  assert.ok(Math.abs((est.remainingUsd ?? 0) - 84) < 1e-6);
+});
+
+test("weekly capacity estimate: filter invariance, historical fallback with current pricing, plan isolation and unpriced block", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli, ide], history, reader } = fixture(t);
+  const prevStart = now - 9 * 24 * hour; // 2026-11-27 (before 2026-12-01 rate increase for Gemini 4 Carbon)
+  const currStart = now - 2 * hour;
+
+  // Record a historical cycle (8 calls across 10% drop) on Google AI Pro.
+  history.record("default", a, prevStart - hour, {
+    quota: [quotaGroup("Gemini", prevStart, 0.90)],
+    checkedAt: prevStart + 4 * hour,
+    plan: "Google AI Pro",
+  });
+  const histCalls: SizedCall[] = Array.from({ length: 8 }, (_, idx) => ({
+    id: `hist-${idx}`,
+    at: prevStart + (idx + 1) * 20 * 60_000,
+    input: 250_000,
+    output: 50_000,
+  }));
+  sizedDatabase(cli!, id(201), histCalls);
+
+  // Current cycle just reset (0.998 remaining => 0.2% drop, below 1% threshold), with 1 live subagent call on IDE.
+  history.record("default", a, currStart, {
+    quota: [quotaGroup("Gemini", currStart, 0.998)],
+    checkedAt: now - 5 * 60_000,
+    plan: "Google AI Pro",
+  });
+  sizedDatabase(ide!, id(202), [
+    { id: "live-1", at: currStart + 30 * 60_000, input: 100_000, output: 10_000 },
+  ]);
+  titles(ide!, [[id(202), "Child worker", id(201)]]);
+
+  const weeklyAll = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  const weeklySub = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a, scope: "subagent" }));
+  const weeklyModel = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a, model: "Claude Opus 5.5" }));
+  const range24h = usageStatsRpc.output.parse(await reader.summary({ range: "24h", accountId: a }));
+
+  assert.deepEqual(weeklySub.weeklyEstimates, weeklyAll.weeklyEstimates);
+  assert.deepEqual(weeklyModel.weeklyEstimates, weeklyAll.weeklyEstimates);
+  assert.deepEqual(range24h.accountWeeklyEstimates[a], weeklyAll.accountWeeklyEstimates[a]);
+  assert.deepEqual(range24h.weeklyEstimates, []);
+
+  const est = weeklyAll.weeklyEstimates[0]!;
+  assert.equal(est.source, "historical");
+  assert.equal(est.confidence, "medium");
+  // Each historical call is $2 at current 2026-12-06 rates ($1 at Nov 27 rates); 8 * $2 / 0.10 = $160.
+  assert.ok(Math.abs((est.estimatedLimitUsd ?? 0) - 160) < 1e-6);
+  assert.ok(Math.abs((est.remainingUsd ?? 0) - 160 * 0.998) < 1e-6);
+  // Live mix ratio: 110k tokens / $0.60 => $160 * (110_000 / 0.6) = 29_333_333 tokens.
+  assert.equal(est.estimatedLimitTokens, Math.round(160 * (110_000 / 0.6)));
+
+  // Plan upgrade (Pro -> Ultra) must NOT reuse Pro historical capacity.
+  history.record("default", a, now - 60_000, {
+    quota: [quotaGroup("Gemini", currStart, 0.998)],
+    checkedAt: now - 60_000,
+    plan: "Google AI Ultra",
+  });
+  const upgraded = await reader.summary({ range: "weekly", accountId: a });
+  assert.equal(upgraded.weeklyEstimates[0]?.source, "none");
+  assert.equal(upgraded.weeklyEstimates[0]?.confidence, "insufficient");
+  assert.equal(upgraded.weeklyEstimates[0]?.estimatedLimitUsd, null);
+
+  // Unpriced calls exceeding 20% in current cycle block estimation and suppress historical fallback.
+  const blocked = estimateWeeklyPools(
+    a,
+    { quota: [quotaGroup("Gemini", currStart, 0.90)], checkedAt: now - 10_000, plan: "Google AI Pro" },
+    [
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: prevStart + week, plan: "Google AI Pro", points: [{ at: prevStart + 4 * hour, remainingFraction: 0.90 }] },
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: currStart + week, plan: "Google AI Pro", points: [{ at: now - 10_000, remainingFraction: 0.90 }] },
+    ],
+    [
+      ...histCalls.map(c => ({ at: c.at, generationSeconds: 0, modelText: "Gemini 4 Carbon", input: c.input, cached: 0, output: c.output, cost: 2, origin: "cli" as const })),
+      { at: currStart + 10 * 60_000, generationSeconds: 0, modelText: "Gemini 4 Carbon", input: 100_000, cached: 0, output: 10_000, cost: 0.6, origin: "cli" as const },
+      { at: currStart + 20 * 60_000, generationSeconds: 0, modelText: "Gemini Mystery Unpriced", input: 100_000, cached: 0, output: 10_000, cost: null, origin: "cli" as const },
+      { at: currStart + 30 * 60_000, generationSeconds: 0, modelText: "Gemini Mystery Unpriced", input: 100_000, cached: 0, output: 10_000, cost: null, origin: "cli" as const },
+    ],
+    now,
+  );
+  assert.equal(blocked[0]?.blockedByUnpriced, true);
+  assert.equal(blocked[0]?.source, "none");
+  assert.equal(blocked[0]?.estimatedLimitUsd, null);
+});
+
+test("AccountHistory: persists compacted checkpoints across restarts and merges read-only Powertools checkpoints without writing", t => {
+  const { external: [cliExt], history, file } = fixture(t);
+  const resetAt = now + 2 * hour;
+  const samplesFile = path.join(cliExt!, "quota-samples.json");
+  const accountsFile = path.join(cliExt!, "accounts.json");
+
+  // External read-only merge must not create local account-timeline.json.
+  json(accountsFile, {
+    accounts: [{
+      id: "ext-a",
+      email: a,
+      syncedAtMs: now - 2 * hour,
+      tier: { name: "Google AI Pro" },
+      groups: [
+        { displayName: "Gemini", buckets: [{ bucketId: "gemini-weekly", remainingFraction: 0.90, resetTimeMs: resetAt }] },
+      ],
+    }],
+  });
+  json(samplesFile, [
+    {
+      id: `${a}::gemini-weekly`,
+      active: true,
+      lastAt: now - 10 * 60_000,
+      resetTimeMs: resetAt,
+      checkpoints: [
+        { atMs: now - hour, fraction: 0.85 },
+        { atMs: now - 10 * 60_000, fraction: 0.72 },
+      ],
+    },
+    {
+      id: `${a}::gemini-weekly`,
+      active: false,
+      lastAt: now - 8 * 24 * hour,
+      resetTimeMs: now - 7 * 24 * hour,
+      checkpoints: [
+        { atMs: now - 8 * 24 * hour, fraction: 0.50 },
+      ],
+    },
+  ]);
+
+  history.refresh();
+  assert.equal(fs.existsSync(file), false);
+  const extQuota = history.quotaFor(a);
+  assert.equal(extQuota?.checkedAt, now - 2 * hour);
+  assert.equal(extQuota?.quota[0]?.buckets[0]?.remainingFraction, 0.72);
+  const extCycles = history.weeklyCyclesFor(a);
+  assert.equal(extCycles.length, 2);
+  assert.deepEqual(
+    extCycles.find(c => c.resetAt === resetAt)?.points,
+    [
+      { at: now - 2 * hour, remainingFraction: 0.90 },
+      { at: now - hour, remainingFraction: 0.85 },
+      { at: now - 10 * 60_000, remainingFraction: 0.72 },
+    ],
+  );
+
+  // Local record: flat plateau advances in place, out-of-order point inserts cleanly, local wins on timestamp tie, and survives restart.
+  const t0 = now - 50 * 60_000;
+  history.record("default", a, t0, { quota: [quotaGroup("Gemini", resetAt - week, 0.80)], checkedAt: t0, plan: "Google AI Pro" });
+  history.record("default", a, t0 + 20 * 60_000, { quota: [quotaGroup("Gemini", resetAt - week, 0.80)], checkedAt: t0 + 20 * 60_000, plan: "Google AI Pro" });
+  history.record("default", a, t0 + 35 * 60_000, { quota: [quotaGroup("Gemini", resetAt - week, 0.80)], checkedAt: t0 + 35 * 60_000, plan: "Google AI Pro" });
+  // Local observation at the exact same timestamp as external checkpoint (now - 10m) overrides external fraction.
+  history.record("default", a, now - 10 * 60_000, { quota: [quotaGroup("Gemini", resetAt - week, 0.75)], checkedAt: now - 10 * 60_000, plan: "Google AI Pro" });
+  // Out-of-order insert before t0.
+  history.record("default", a, t0 - 10 * 60_000, { quota: [quotaGroup("Gemini", resetAt - week, 0.88)], checkedAt: t0 - 10 * 60_000, plan: "Google AI Pro" });
+
+  // Verify local-only persisted cycle compacts the 3-point plateau to 2 points and survives restart.
+  const reloaded = new AccountHistory(file, []);
+  reloaded.refresh();
+  const localCycle = reloaded.weeklyCyclesFor(a).find(c => c.resetAt === resetAt);
+  assert.deepEqual(localCycle?.points, [
+    { at: t0 - 10 * 60_000, remainingFraction: 0.88 },
+    { at: t0, remainingFraction: 0.80 },
+    { at: t0 + 35 * 60_000, remainingFraction: 0.80 },
+    { at: now - 10 * 60_000, remainingFraction: 0.75 },
+  ]);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+
+  // Merged view with external sources prefers local fraction (0.75) over external (0.72) on the shared timestamp.
+  const mergedPoints = history.weeklyCyclesFor(a).find(c => c.resetAt === resetAt)?.points ?? [];
+  assert.equal(mergedPoints.find(p => p.at === now - 10 * 60_000)?.remainingFraction, 0.75);
+});
+
+test("weekly capacity estimate: synthetic quotaFor checkedAt never injects newer sample fractions at older timestamps", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli], external: [cliExt], history, reader } = fixture(t);
+  const cycleStart = now - 6 * hour;
+  const resetAt = cycleStart + week;
+  const t1 = cycleStart + hour;
+  const t2 = cycleStart + 3 * hour;
+  const t3 = cycleStart + 5 * hour;
+
+  // accounts.json synced at t1 only carries an untouched 3p pool, so quotaFor(a).checkedAt stays at t1
+  // while its synthesized gemini-weekly bucket receives t3's remainingFraction (0.72) from quota-samples.json.
+  json(path.join(cliExt!, "accounts.json"), {
+    accounts: [{
+      id: "ext-a",
+      email: a,
+      syncedAtMs: t1,
+      tier: { name: "Google AI Pro" },
+      groups: [
+        { displayName: "Claude and GPT", buckets: [{ bucketId: "3p-weekly", remainingFraction: 1, description: "", resetTimeMs: resetAt }] },
+      ],
+    }],
+  });
+  json(path.join(cliExt!, "quota-samples.json"), [{
+    id: `${a}::gemini-weekly`,
+    active: true,
+    lastAt: t3,
+    resetTimeMs: resetAt,
+    checkpoints: [
+      { atMs: t2, fraction: 0.90 },
+      { atMs: t3, fraction: 0.72 },
+    ],
+  }]);
+
+  // Local calls occur strictly between t2 and t3 (3 * $6 = $18 across 18% drop => $100 weekly limit).
+  // Each call: 750k input ($3) + 150k output ($3) = $6 on Gemini 4 Carbon (2026-12-06 rates).
+  sizedDatabase(cli!, id(301), [
+    { id: "syn-1", at: t2 + 20 * 60_000, input: 750_000, output: 150_000 },
+    { id: "syn-2", at: t2 + 60 * 60_000, input: 750_000, output: 150_000 },
+    { id: "syn-3", at: t2 + 100 * 60_000, input: 750_000, output: 150_000 },
+  ]);
+
+  history.refresh();
+  assert.equal(history.quotaFor(a)?.checkedAt, t1);
+
+  const stats = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  const gemini = stats.weeklyEstimates.find(e => e.pool === "gemini");
+  assert.ok(gemini);
+  assert.equal(gemini.observedAt, t3);
+  assert.equal(gemini.remainingFraction, 0.72);
+  // If t3's 0.72 were erroneously inserted at t1, [cycleStart, t1] would exclude 0.28 instead of the true 0.10 external gap.
+  assert.ok(Math.abs(gemini.excludedExternalFraction - 0.10) < 1e-6);
+  assert.ok(Math.abs(gemini.sampledFractionDelta - 0.18) < 1e-6);
+  assert.ok(Math.abs((gemini.estimatedLimitUsd ?? 0) - 100) < 1e-6);
+  assert.ok(Math.abs((gemini.remainingUsd ?? 0) - 72) < 1e-6);
+});
+
+test("AccountHistory: 5h buckets never evict recent weekly cycles needed for 21-day historical fallback", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli], history, reader, file } = fixture(t);
+  const oldResetAt = now - 10 * 24 * hour;
+  const oldStart = oldResetAt - week;
+  const currStart = now - 2 * hour;
+
+  // Record a qualifying weekly cycle that ended 10 days ago (within the 21-day lookback).
+  history.record("default", a, oldStart - hour, {
+    quota: [quotaGroup("Gemini", oldStart, 0.90)],
+    checkedAt: oldStart + 4 * hour,
+    plan: "Google AI Pro",
+  });
+  sizedDatabase(cli!, id(401), Array.from({ length: 8 }, (_, idx) => ({
+    id: `old-hist-${idx}`,
+    at: oldStart + (idx + 1) * 20 * 60_000,
+    input: 250_000,
+    output: 50_000,
+  })));
+
+  // Record >130 distinct 5h bucket resets falling in (oldResetAt, now], which would evict oldResetAt if 5h shared CYCLE_MAX_RECORDS.
+  for (let i = 1; i <= 135; i += 1) {
+    const reset5h = oldResetAt + i * hour;
+    const checked5h = reset5h - 30 * 60_000;
+    const shortGroup: QuotaGroup = {
+      name: "Gemini",
+      buckets: [{
+        id: "gemini-5h",
+        name: "5h",
+        window: "5h",
+        disabled: false,
+        remainingFraction: 0.6,
+        resetTime: new Date(reset5h).toISOString(),
+      }],
+    };
+    history.record("default", a, checked5h, { quota: [shortGroup], checkedAt: checked5h, plan: "Google AI Pro" });
+  }
+
+  // Current weekly cycle just started (<1% drop), triggering historical fallback.
+  history.record("default", a, now - 5 * 60_000, {
+    quota: [quotaGroup("Gemini", currStart, 0.998)],
+    checkedAt: now - 5 * 60_000,
+    plan: "Google AI Pro",
+  });
+
+  // Verify both in-memory and reloaded history retain the 10-day-old weekly cycle and never stored 5h cycles.
+  assert.ok(history.weeklyCyclesFor(a).some(c => c.resetAt === oldResetAt));
+  const reloaded = new AccountHistory(file, []);
+  reloaded.refresh();
+  assert.ok(reloaded.weeklyCyclesFor(a).some(c => c.resetAt === oldResetAt));
+  const persisted = JSON.parse(fs.readFileSync(file, "utf8")) as { cycles: Array<{ window: string }> };
+  assert.ok(persisted.cycles.every(c => c.window === "weekly"));
+
+  const stats = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  const gemini = stats.weeklyEstimates.find(e => e.pool === "gemini");
+  assert.ok(gemini);
+  assert.equal(gemini.source, "historical");
+  assert.equal(gemini.confidence, "medium");
+  assert.ok(Math.abs((gemini.estimatedLimitUsd ?? 0) - 160) < 1e-6);
+});
+
+test("weekly capacity estimate: historical fallback live token/USD ratio excludes unpriced calls", () => {
+  const prevStart = now - 9 * 24 * hour;
+  const prevResetAt = prevStart + week;
+  const currStart = now - 2 * hour;
+  const currResetAt = currStart + week;
+  const observedAt = now - 20 * 60_000;
+
+  // Historical cycle: 8 priced calls ($2 each = $16) across 10% drop => $160 limit.
+  const histCalls = Array.from({ length: 8 }, (_, idx) => ({
+    at: prevStart + (idx + 1) * 20 * 60_000,
+    generationSeconds: 0,
+    modelText: "Gemini 4 Carbon",
+    input: 250_000,
+    cached: 0,
+    output: 50_000,
+    cost: 2,
+    origin: "cli" as const,
+  }));
+
+  // Current cycle: 1 priced call (110k tokens, $0.60) plus a huge unpriced call (6M tokens, cost: null) after observedAt.
+  const currCalls = [
+    {
+      at: currStart + 30 * 60_000,
+      generationSeconds: 0,
+      modelText: "Gemini 4 Carbon",
+      input: 100_000,
+      cached: 0,
+      output: 10_000,
+      cost: 0.6,
+      origin: "cli" as const,
+    },
+    {
+      at: observedAt + 5 * 60_000,
+      generationSeconds: 0,
+      modelText: "Gemini Mystery Unpriced",
+      input: 5_000_000,
+      cached: 0,
+      output: 1_000_000,
+      cost: null,
+      origin: "cli" as const,
+    },
+  ];
+
+  const estimates = estimateWeeklyPools(
+    a,
+    { quota: [quotaGroup("Gemini", currStart, 0.998)], checkedAt: observedAt, plan: "Google AI Pro" },
+    [
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: prevResetAt, plan: "Google AI Pro", points: [{ at: prevStart + 4 * hour, remainingFraction: 0.90 }] },
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: currResetAt, plan: "Google AI Pro", points: [{ at: observedAt, remainingFraction: 0.998 }] },
+    ],
+    [...histCalls, ...currCalls],
+    now,
+  );
+
+  const gemini = estimates[0]!;
+  assert.equal(gemini.source, "historical");
+  assert.ok(Math.abs((gemini.estimatedLimitUsd ?? 0) - 160) < 1e-6);
+  // Live origins still display all requests and total tokens (including unpriced).
+  assert.deepEqual(gemini.origins.cli, { requests: 2, tokens: 6_110_000, costUsd: 0.6 });
+  // Token limit conversion must strictly use priced mix (110_000 / 0.6), NOT (6_110_000 / 0.6).
+  assert.equal(gemini.estimatedLimitTokens, Math.round(160 * (110_000 / 0.6)));
+  assert.equal(gemini.remainingTokens, Math.round(160 * (110_000 / 0.6) * 0.998));
+});
+
+function appendCall(db: DatabaseSync, idx: number, call: Call) {
+  const model = call.model ?? "Gemini Carbon";
+  const usage = Buffer.concat([field(2, 10), field(3, 5), field(5, 3), field(7, call.id)]);
+  const gen = field(1, Buffer.concat([field(4, usage), field(12, field(1, call.seconds ?? 0)), field(21, model)]));
+  const timestamp = Buffer.concat([field(1, Math.floor(call.at / 1000)), field(2, (call.at % 1000) * 1e6)]);
+  const step = Buffer.concat([field(1, timestamp), field(9, field(7, call.id))]);
+  db.prepare("INSERT INTO gen_metadata VALUES(?,?)").run(idx, gen);
+  db.prepare("INSERT INTO steps VALUES(?,?)").run(idx, step);
+}
+
+test("WAL snapshot retries boundedly on concurrent writes or checkpoint ENOENT, and keeps cached stats silently when persistently busy", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli], reader } = fixture(t);
+  const db = database(cli!, id(501), [{ id: "wal-initial", at: now - hour }], true);
+  t.after(() => {
+    try { db.close(); } catch { /* already closed */ }
+  });
+
+  const errors: unknown[][] = [];
+  const warns: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
+  t.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args); });
+
+  const realCopyFileSync = fs.copyFileSync.bind(fs);
+  let injectedAppend = false;
+  let walCopies = 0;
+  let nextIdx = 1;
+  const copyMock = t.mock.method(fs, "copyFileSync", (src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+    realCopyFileSync(src, dest, mode);
+    if (String(src).endsWith("-wal")) {
+      walCopies += 1;
+      if (!injectedAppend) {
+        injectedAppend = true;
+        // Mutate the live WAL right inside the first snapshot window to force a bounded retry.
+        appendCall(db, nextIdx++, { id: "wal-concurrent", at: now - 30 * 60_000 });
+      }
+    }
+  });
+
+  const first = await reader.summary({ range: "24h" });
+  assert.equal(first.totals.requests, 2);
+  assert.equal(walCopies, 2);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(warns, []);
+
+  // Force persistent WAL writes across all 5 attempts; openUsageDatabase rejects with WalSnapshotBusyError.
+  copyMock.mock.mockImplementation((src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+    realCopyFileSync(src, dest, mode);
+    if (String(src).endsWith("-wal")) {
+      appendCall(db, nextIdx++, { id: `wal-busy-${nextIdx}`, at: now - 10 * 60_000 });
+    }
+  });
+  const sqliteMod = await import("node:sqlite");
+  const dbFile = path.join(cli!, "conversations", `${id(501)}.db`);
+  await assert.rejects(() => openUsageDatabase(sqliteMod, dbFile), WalSnapshotBusyError);
+
+  // With a primed cache, persistent WAL contention returns the previous cache silently (no error/warn).
+  t.mock.timers.tick(6000);
+  const cachedFallback = await reader.summary({ range: "24h" });
+  assert.equal(cachedFallback.totals.requests, 2);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(warns, []);
+
+  // Without a prior cache, persistent WAL contention emits a single-line warning rather than console.error.
+  const freshReader = new UsageStatsReader(() => path.join(cli!, "unused.json"), { roots: [cli!] });
+  t.after(() => freshReader.dispose());
+  const coldResult = await freshReader.summary({ range: "24h" });
+  assert.equal(coldResult.totals.requests, 0);
+  assert.deepEqual(errors, []);
+  assert.equal(warns.length, 1);
+
+  // Checkpoint deleting -wal mid-copy raises ENOENT; retry falls through to immutable=1 and succeeds.
+  const db2 = database(cli!, id(502), [{ id: "wal-checkpoint-1", at: now - 20 * 60_000 }], true);
+  let closedOnCopy = false;
+  copyMock.mock.mockImplementation((src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+    if (!closedOnCopy && String(src).endsWith(`${id(502)}.db-wal`)) {
+      closedOnCopy = true;
+      db2.close();
+    }
+    realCopyFileSync(src, dest, mode);
+  });
+  const reopened = await openUsageDatabase(sqliteMod, path.join(cli!, "conversations", `${id(502)}.db`));
+  try {
+    const row = reopened.db.prepare("SELECT COUNT(*) AS count FROM gen_metadata").get() as { count: number };
+    assert.equal(row.count, 1);
+    assert.equal(closedOnCopy, true);
+  } finally {
+    reopened.close();
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("weekly capacity estimate: never falls back to external quota-samples.json historical cycles with unknown plan (plan: null)", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli], external: [cliExt], history, reader } = fixture(t);
+  const prevStart = now - 9 * 24 * hour;
+  const prevResetAt = prevStart + week;
+  const currStart = now - 2 * hour;
+  const currResetAt = currStart + week;
+  const observedAt = now - 5 * 60_000;
+
+  // External Powertools historical cycle has no plan metadata (plan: null) with 10% drop across 8 priced calls.
+  json(path.join(cliExt!, "quota-samples.json"), [
+    {
+      id: `${a}::gemini-weekly`,
+      active: false,
+      lastAt: prevStart + 4 * hour,
+      resetTimeMs: prevResetAt,
+      checkpoints: [{ atMs: prevStart + 4 * hour, fraction: 0.90 }],
+    },
+  ]);
+  const histCalls: SizedCall[] = Array.from({ length: 8 }, (_, idx) => ({
+    id: `ext-hist-${idx}`,
+    at: prevStart + (idx + 1) * 20 * 60_000,
+    input: 250_000,
+    output: 50_000,
+  }));
+  sizedDatabase(cli!, id(601), histCalls);
+
+  // Current account is on Google AI Ultra and has only consumed 0.2% in the new cycle.
+  history.record("default", a, observedAt, {
+    quota: [quotaGroup("Gemini", currStart, 0.998)],
+    checkedAt: observedAt,
+    plan: "Google AI Ultra",
+  });
+  history.refresh();
+
+  // Direct pure-function verification.
+  const direct = estimateWeeklyPools(
+    a,
+    { quota: [quotaGroup("Gemini", currStart, 0.998)], checkedAt: observedAt, plan: "Google AI Ultra" },
+    [
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: prevResetAt, plan: null, points: [{ at: prevStart + 4 * hour, remainingFraction: 0.90 }] },
+      { email: a, bucketId: "gemini-weekly", window: "weekly", resetAt: currResetAt, plan: "Google AI Ultra", points: [{ at: observedAt, remainingFraction: 0.998 }] },
+    ],
+    histCalls.map(c => ({ at: c.at, generationSeconds: 0, modelText: "Gemini 4 Carbon", input: c.input, cached: 0, output: c.output, cost: 2, origin: "cli" as const })),
+    now,
+  );
+  assert.equal(direct[0]?.source, "none");
+  assert.equal(direct[0]?.confidence, "insufficient");
+  assert.equal(direct[0]?.estimatedLimitUsd, null);
+
+  // End-to-end UsageStatsReader verification with external quota-samples.json loaded via AccountHistory.
+  const stats = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  const gemini = stats.weeklyEstimates.find(e => e.pool === "gemini");
+  assert.ok(gemini);
+  assert.equal(gemini.source, "none");
+  assert.equal(gemini.confidence, "insufficient");
+  assert.equal(gemini.estimatedLimitUsd, null);
+});
+
+test("weekly capacity estimate: synthesized quota snapshot never stamps an older cycle's plan onto a planless expired external cycle", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const { roots: [cli], external: [cliExt], history, reader } = fixture(t);
+  const oldResetAt = now - 12 * 24 * hour;
+  const oldStart = oldResetAt - week;
+  const oldCheckedAt = now - 16 * 24 * hour;
+  const extResetAt = now - 2 * 24 * hour;
+  const extCheckedAt = now - 3 * 24 * hour;
+
+  // Local snapshot from an earlier cycle carries Google AI Pro.
+  history.record("default", a, oldCheckedAt, {
+    quota: [quotaGroup("Gemini", oldStart, 0.80)],
+    checkedAt: oldCheckedAt,
+    plan: "Google AI Pro",
+  });
+
+  // External quota-samples.json records a newer, now-expired cycle with no plan metadata (plan: null).
+  json(path.join(cliExt!, "quota-samples.json"), [
+    {
+      id: `${a}::gemini-weekly`,
+      active: true,
+      lastAt: extCheckedAt,
+      resetTimeMs: extResetAt,
+      checkpoints: [{ atMs: extCheckedAt, fraction: 0.90 }],
+    },
+  ]);
+
+  // 8 priced Gemini calls inside the external cycle window [extResetAt - week, extCheckedAt].
+  sizedDatabase(cli!, id(602), Array.from({ length: 8 }, (_, idx) => ({
+    id: `ext-expired-${idx}`,
+    at: extCheckedAt - (8 - idx) * 20 * 60_000,
+    input: 250_000,
+    output: 50_000,
+  })));
+
+  history.refresh();
+  const stats = usageStatsRpc.output.parse(await reader.summary({ range: "weekly", accountId: a }));
+  const gemini = stats.weeklyEstimates.find(e => e.pool === "gemini");
+  assert.ok(gemini);
+  assert.equal(gemini.status, "expired");
+  assert.equal(gemini.source, "none");
+  assert.equal(gemini.confidence, "insufficient");
+  assert.equal(gemini.estimatedLimitUsd, null);
+});
+
+test("shortDate formatting and calendar locale key parity", () => {
+  const sample = new Date(2026, 11, 7, 12, 0, 0);
+  const enDate = shortDate(sample, "en");
+  const zhDate = shortDate(sample, "zh-CN");
+  assert.match(enDate, /Dec\s+7,\s+2026/);
+  assert.match(zhDate, /2026年12月7日/);
+
+  const en = JSON.parse(fs.readFileSync(path.resolve("client/locales/en.json"), "utf8")) as { stats: { calendar: Record<string, string> } };
+  const zh = JSON.parse(fs.readFileSync(path.resolve("client/locales/zh-CN.json"), "utf8")) as { stats: { calendar: Record<string, string> } };
+  assert.deepEqual(Object.keys(en.stats.calendar).sort(), Object.keys(zh.stats.calendar).sort());
+  assert.equal("totalYear" in en.stats.calendar, false);
+  assert.equal("totalWeeks_one" in en.stats.calendar, false);
+  assert.equal("totalWeeks_other" in en.stats.calendar, false);
 });

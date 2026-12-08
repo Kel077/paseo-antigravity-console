@@ -21,6 +21,7 @@ import {
   type DefaultAccountId,
   type FallbackStrategy,
   type OrchestratorState,
+  type WeeklyPoolEstimate,
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
@@ -114,6 +115,7 @@ function AccountsGrid({
   gap,
   openMenuId,
   showAddTile,
+  weeklyEstimatesByEmail,
   onCloseMenu,
   onToggleMenu,
   onAction,
@@ -129,6 +131,7 @@ function AccountsGrid({
   gap: number;
   openMenuId: string | null;
   showAddTile: boolean;
+  weeklyEstimatesByEmail: Readonly<Record<string, readonly WeeklyPoolEstimate[]>>;
   onCloseMenu(): void;
   onToggleMenu(accountId: string): void;
   onAction(account: AccountSummary, action: CardAction): void;
@@ -171,6 +174,11 @@ function AccountsGrid({
               canMoveUp={index > 0}
               canMoveDown={index < accounts.length - 1}
               menuOpen={isOpen}
+              weeklyEstimates={
+                account.status === "signed-in" && account.email
+                  ? weeklyEstimatesByEmail[account.email.trim().toLowerCase()]
+                  : undefined
+              }
               onToggleMenu={onToggleMenu}
               onAction={onAction}
             />
@@ -247,6 +255,9 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, CardAction | null>>({});
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [weeklyEstimatesByEmail, setWeeklyEstimatesByEmail] = useState<
+    Readonly<Record<string, readonly WeeklyPoolEstimate[]>>
+  >({});
   const [width, setWidth] = useState(0);
   const dialogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -473,6 +484,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               compact={compact}
               accounts={data?.accounts ?? EMPTY_ACCOUNTS}
               onOpenAgent={openAgent}
+              onWeeklyEstimatesChange={setWeeklyEstimatesByEmail}
             />
           ) : null}
 
@@ -505,6 +517,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                 gap={gap}
                 openMenuId={openMenuId}
                 showAddTile={showAddTile}
+                weeklyEstimatesByEmail={weeklyEstimatesByEmail}
                 onCloseMenu={handleCloseMenu}
                 onToggleMenu={handleToggleMenu}
                 onAction={onAction}

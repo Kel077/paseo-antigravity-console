@@ -28,6 +28,10 @@ export function upper(text: string, locale?: string): string {
 
 /** "11.8K", "456K", "1M", "1.05M" — compact token counts. */
 export function tokens(value: number): string {
+  if (value >= 1_000_000_000) {
+    const billions = value / 1_000_000_000;
+    return `${trim(billions, billions >= 10 ? 1 : 2)}B`;
+  }
   if (value >= 1_000_000) {
     // Context windows are binary sizes: 1,048,576 reads as "1M".
     const millions = value % 1_048_576 === 0 ? value / 1_048_576 : value / 1_000_000;
@@ -117,6 +121,15 @@ export function usd(value: number, locale = "en-US"): string {
     }
   }
   return `$${value.toFixed(2)}`;
+}
+
+/** "~$890", "~$96", "~$4.5", "~$0.420": approximate USD for capacity estimates, avoiding false precision. */
+export function approxUsd(value: number, locale = "en-US"): string {
+  if (!Number.isFinite(value) || value <= 0) return "$0";
+  if (value >= 100) return `~$${integer(Math.round(value), locale)}`;
+  if (value >= 10) return `~$${Math.round(value)}`;
+  if (value >= 1) return `~$${trim(value, 1)}`;
+  return `~${usd(value, locale)}`;
 }
 
 /** "$113.05", "$0.12", "<$0.01": always two decimals, so a column of costs lines up on the point. */
@@ -267,12 +280,13 @@ const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep"
 const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const ZH_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-type DatePreset = "monthShort" | "weekdayShort" | "dayLabel" | "longDate" | "clockHM" | "clockHMS" | "monthDay" | "yearMonthDay";
+type DatePreset = "monthShort" | "weekdayShort" | "dayLabel" | "shortDate" | "longDate" | "clockHM" | "clockHMS" | "monthDay" | "yearMonthDay";
 
 const DATE_PRESET_OPTIONS: Record<DatePreset, Intl.DateTimeFormatOptions> = {
   monthShort: { month: "short" },
   weekdayShort: { weekday: "short" },
   dayLabel: { month: "short", day: "numeric" },
+  shortDate: { year: "numeric", month: "short", day: "numeric" },
   longDate: { weekday: "short", year: "numeric", month: "short", day: "numeric" },
   clockHM: { hour: "2-digit", minute: "2-digit", hour12: false },
   clockHMS: { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false },
@@ -415,6 +429,20 @@ export function dayKeyLabel(dayKey: string, locale: string): string {
     "dayLabel",
     () => (isChineseLocale(locale) ? `${month}月${day}日` : `${EN_MONTHS[month - 1] ?? month} ${day}`),
     "UTC",
+  );
+}
+
+/** Date with year ("Dec 7, 2026", "2026年12月7日"). */
+export function shortDate(date: Date, locale: string, timeZone?: string): string {
+  return dateText(
+    date,
+    locale,
+    "shortDate",
+    () =>
+      isChineseLocale(locale)
+        ? `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`
+        : `${EN_MONTHS[date.getMonth()]} ${date.getDate()}, ${date.getFullYear()}`,
+    timeZone,
   );
 }
 

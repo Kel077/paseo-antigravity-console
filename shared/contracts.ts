@@ -145,6 +145,24 @@ export function quotaPoolForModel(model: string | null | undefined): ModelQuotaP
   return "gemini";
 }
 
+/** True when a quota bucket represents a weekly limit window. */
+export function isWeeklyQuotaBucket(windowName: string, bucketId: string): boolean {
+  return windowName.trim().toLowerCase() === "weekly" || /weekly/i.test(bucketId);
+}
+
+/** Maps a group/bucket or model description to its canonical weekly pool key, when recognized. */
+export function weeklyPoolKey(text: string): ModelQuotaPool | null {
+  if (/claude|gpt|3p|third[ -]?party/i.test(text)) return "third-party";
+  if (/argon/i.test(text)) return "argon";
+  if (/gemini|orchestrator/i.test(text)) return "gemini";
+  return null;
+}
+
+/** Resolves the weekly pool key for a quota bucket within `groupName`, preserving custom pool names. */
+export function resolveWeeklyBucketPoolKey(groupName: string, bucketId: string): string {
+  return weeklyPoolKey(`${groupName} ${bucketId}`) ?? (groupName || bucketId);
+}
+
 /**
  * Picks the primary QuotaGroup matching a model pool (`gemini`, `argon`, or `third-party`).
  * Shared between server routing and client UI so previews and enforcement never diverge.
@@ -718,6 +736,45 @@ const weeklyWindowSchema = z.object({
 });
 export type WeeklyWindow = z.infer<typeof weeklyWindowSchema>;
 
+export const estimateConfidenceSchema = z.enum(["high", "medium", "low", "insufficient"]);
+export type EstimateConfidence = z.infer<typeof estimateConfidenceSchema>;
+
+export const estimateSourceSchema = z.enum(["current", "historical", "none"]);
+export type EstimateSource = z.infer<typeof estimateSourceSchema>;
+
+export const usageOriginSummarySchema = z.object({
+  requests: z.number().int().nonnegative(),
+  tokens: z.number().nonnegative(),
+  costUsd: z.number().nonnegative(),
+});
+export type UsageOriginSummary = z.infer<typeof usageOriginSummarySchema>;
+
+export const weeklyPoolEstimateSchema = z.object({
+  pool: z.string(),
+  label: z.string(),
+  status: weeklyStateSchema,
+  start: z.number(),
+  resetAt: z.number().nullable(),
+  remainingFraction: z.number().min(0).max(1).nullable(),
+  observedAt: z.number().nullable(),
+  estimatedLimitUsd: z.number().positive().nullable(),
+  remainingUsd: z.number().nonnegative().nullable(),
+  estimatedLimitTokens: z.number().nonnegative().nullable(),
+  remainingTokens: z.number().nonnegative().nullable(),
+  confidence: estimateConfidenceSchema,
+  source: estimateSourceSchema,
+  sampledFractionDelta: z.number().nonnegative(),
+  sampledRequests: z.number().int().nonnegative(),
+  sampledCostUsd: z.number().nonnegative(),
+  excludedExternalFraction: z.number().nonnegative(),
+  blockedByUnpriced: z.boolean().optional(),
+  origins: z.object({
+    cli: usageOriginSummarySchema,
+    ide: usageOriginSummarySchema,
+  }),
+});
+export type WeeklyPoolEstimate = z.infer<typeof weeklyPoolEstimateSchema>;
+
 export const statsScopeSchema = z.enum(["all", "main", "subagent"]);
 export type StatsScope = z.infer<typeof statsScopeSchema>;
 
@@ -781,6 +838,8 @@ export const usageStatsSchema = z.object({
   availableAccounts: z.array(z.object({ accountId: z.string(), label: z.string() })),
   activeEmail: z.string().nullable(),
   weeklyWindow: weeklyWindowSchema.nullable(),
+  weeklyEstimates: z.array(weeklyPoolEstimateSchema),
+  accountWeeklyEstimates: z.record(z.string(), z.array(weeklyPoolEstimateSchema)),
   /** All accounts in the selected time window, scope and model. The account filter applies to the other metrics. */
   accounts: z.array(usageAccountBreakdownSchema),
   /** Top conversations in the selected range/filter, highest cost / tokens first. */

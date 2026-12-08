@@ -13,14 +13,15 @@ import {
   type TopConversation,
   type UsageStats,
   type UsageTotals,
+  type WeeklyPoolEstimate,
 } from "../shared/contracts";
-import { buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
+import { approxUsd, buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
-import { font, mono, radius, space, tabular, tint, type Colors } from "./theme";
-import { Badge, Bar, Button, Callout, Card, Muted } from "./ui";
+import { font, mono, radius, remainingTone, space, tabular, tint, type Colors } from "./theme";
+import { Badge, Bar, Button, Callout, Card, Divider, Muted } from "./ui";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type ChartMetric = "tokens" | "cost" | "requests" | "tps" | "cache" | "firstToken";
@@ -1658,18 +1659,219 @@ function AccountSelect({ colors, choices, value, onChange }: {
   );
 }
 
+type WeeklyEstimates = Readonly<Record<string, readonly WeeklyPoolEstimate[]>>;
+
+function estimateBadge(estimate: WeeklyPoolEstimate, t: Translate): { label: string; tone: "neutral" | "success" | "accent" | "warning" } {
+  if (estimate.source === "historical") return { label: t("stats.estimate.badge.historical"), tone: "neutral" };
+  if (estimate.confidence === "high") return { label: t("stats.estimate.badge.high"), tone: "success" };
+  if (estimate.confidence === "medium") return { label: t("stats.estimate.badge.medium"), tone: "accent" };
+  return { label: t("stats.estimate.badge.low"), tone: "warning" };
+}
+
+function originsText(estimate: WeeklyPoolEstimate, locale: string, t: Translate): string {
+  return t("stats.estimate.origins", {
+    cliCost: usd(estimate.origins.cli.costUsd, locale),
+    cliRequests: integer(estimate.origins.cli.requests, locale),
+    ideCost: usd(estimate.origins.ide.costUsd, locale),
+    ideRequests: integer(estimate.origins.ide.requests, locale),
+  });
+}
+
+function EstimateFigure({ colors, label, value, foot }: { colors: Colors; label: string; value: string; foot: string }) {
+  return (
+    <View style={{ flex: 1, minWidth: 140, gap: 2 }}>
+      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>{label}</Text>
+      <Text style={{ ...font.title, ...tabular, color: colors.foreground }}>{value}</Text>
+      <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>{foot || "\u00a0"}</Text>
+    </View>
+  );
+}
+
+function PoolEstimateView({ colors, estimate, locale, t }: {
+  colors: Colors; estimate: WeeklyPoolEstimate; locale: string; t: Translate;
+}) {
+  const badge = estimateBadge(estimate, t);
+  const limit = estimate.estimatedLimitUsd ?? 0;
+  const fraction = estimate.remainingFraction;
+  return (
+    <View style={{ gap: space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+        <Text numberOfLines={1} style={{ ...font.body, fontWeight: "600", color: colors.foreground, flex: 1 }}>{estimate.label}</Text>
+        <Badge colors={colors} label={badge.label} tone={badge.tone} />
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.lg, rowGap: space.md }}>
+        <EstimateFigure
+          colors={colors}
+          label={t("stats.estimate.remaining")}
+          value={estimate.remainingUsd !== null ? approxUsd(estimate.remainingUsd, locale) : t("stats.estimate.pendingRefresh")}
+          foot={[
+            fraction !== null ? percent(fraction, locale) : "",
+            estimate.remainingTokens !== null ? t("stats.estimate.tokensEquivalent", { value: tokens(estimate.remainingTokens) }) : "",
+          ].filter(Boolean).join(" · ")}
+        />
+        <EstimateFigure
+          colors={colors}
+          label={t("stats.estimate.limit")}
+          value={approxUsd(limit, locale)}
+          foot={estimate.estimatedLimitTokens !== null ? t("stats.estimate.tokensTotal", { value: tokens(estimate.estimatedLimitTokens) }) : ""}
+        />
+      </View>
+      {fraction !== null ? <Bar colors={colors} fraction={fraction} tone={remainingTone(fraction)} height={6} /> : null}
+      <Muted colors={colors} small>{originsText(estimate, locale, t)}</Muted>
+      {estimate.excludedExternalFraction >= 0.015 ? (
+        <Muted colors={colors} small>
+          {t("stats.estimate.excluded", { value: percent(estimate.excludedExternalFraction, locale) })}
+        </Muted>
+      ) : null}
+    </View>
+  );
+}
+
+function SingleAccountEstimate({ colors, estimates, locale, t }: {
+  colors: Colors; estimates: readonly WeeklyPoolEstimate[]; locale: string; t: Translate;
+}) {
+  const ready = estimates.filter(item => item.estimatedLimitUsd !== null);
+  if (ready.length > 0) {
+    const waiting = estimates.filter(item => item.estimatedLimitUsd === null && item.status === "unstarted");
+    return (
+      <Card colors={colors} style={{ padding: space.lg, gap: space.md }}>
+        <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.title")}</Text>
+        {ready.map((estimate, index) => (
+          <View key={estimate.pool} style={{ gap: space.md }}>
+            {index > 0 ? <Divider colors={colors} /> : null}
+            <PoolEstimateView colors={colors} estimate={estimate} locale={locale} t={t} />
+          </View>
+        ))}
+        {waiting.length > 0 ? (
+          <Muted colors={colors} small>{t("stats.estimate.unstarted", { pools: waiting.map(item => item.label).join(", ") })}</Muted>
+        ) : null}
+      </Card>
+    );
+  }
+  const blocked = estimates.some(item => item.blockedByUnpriced);
+  const observed = estimates.reduce<WeeklyPoolEstimate | null>((best, item) => {
+    const requests = item.origins.cli.requests + item.origins.ide.requests;
+    return requests > 0 && (!best || requests > best.origins.cli.requests + best.origins.ide.requests) ? item : best;
+  }, null);
+  return (
+    <Card colors={colors} style={{ padding: space.lg, gap: space.xs }}>
+      <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.title")}</Text>
+      <Muted colors={colors}>{blocked ? t("stats.estimate.blockedByUnpriced") : t("stats.estimate.gathering")}</Muted>
+      {observed ? <Muted colors={colors} small>{originsText(observed, locale, t)}</Muted> : null}
+    </Card>
+  );
+}
+
+function AllAccountsEstimate({ colors, choices, estimatesByEmail, locale, t, onSelectAccount }: {
+  colors: Colors;
+  choices: readonly AccountChoice[];
+  estimatesByEmail: WeeklyEstimates;
+  locale: string;
+  t: Translate;
+  onSelectAccount(accountId: string): void;
+}) {
+  const rows = choices.flatMap(choice => {
+    if (choice.accountId === UNATTRIBUTED_ACCOUNT_ID) return [];
+    const pools = (estimatesByEmail[choice.accountId] ?? []).filter(item => item.estimatedLimitUsd !== null);
+    if (pools.length === 0) return [];
+    // Remaining and limit must cover the same pools: pools awaiting a refresh (remainingUsd null) are left out of a pair.
+    const knownPools = pools.filter(item => item.remainingUsd !== null);
+    const scope = knownPools.length > 0 ? knownPools : pools;
+    const sum = (pick: (item: WeeklyPoolEstimate) => number | null): number | null => {
+      let total: number | null = null;
+      for (const item of scope) {
+        const value = pick(item);
+        if (value !== null) total = (total ?? 0) + value;
+      }
+      return total;
+    };
+    return [{
+      accountId: choice.accountId,
+      label: choice.label,
+      limitUsd: sum(item => item.estimatedLimitUsd) ?? 0,
+      remainingUsd: sum(item => item.remainingUsd),
+      limitTokens: sum(item => item.estimatedLimitTokens),
+      remainingTokens: sum(item => item.remainingTokens),
+    }];
+  });
+  if (rows.length === 0) return null;
+  const known = rows.filter(row => row.remainingUsd !== null);
+  const totalLimit = known.reduce((acc, row) => acc + row.limitUsd, 0);
+  const totalRemaining = known.reduce((acc, row) => acc + (row.remainingUsd ?? 0), 0);
+  const totalLimitTokens = known.reduce((acc, row) => acc + (row.limitTokens ?? 0), 0);
+  const totalRemainingTokens = known.reduce((acc, row) => acc + (row.remainingTokens ?? 0), 0);
+  return (
+    <Card colors={colors} style={{ padding: space.lg, gap: space.md }}>
+      <View style={{ gap: 2 }}>
+        <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.allTitle")}</Text>
+        <Muted colors={colors} small>{t("stats.estimate.allHint", { count: rows.length })}</Muted>
+      </View>
+      {known.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.lg, rowGap: space.md }}>
+          <EstimateFigure
+            colors={colors}
+            label={t("stats.estimate.remaining")}
+            value={approxUsd(totalRemaining, locale)}
+            foot={totalRemainingTokens > 0 ? t("stats.estimate.tokensEquivalent", { value: tokens(totalRemainingTokens) }) : ""}
+          />
+          <EstimateFigure
+            colors={colors}
+            label={t("stats.estimate.limit")}
+            value={approxUsd(totalLimit, locale)}
+            foot={totalLimitTokens > 0 ? t("stats.estimate.tokensTotal", { value: tokens(totalLimitTokens) }) : ""}
+          />
+        </View>
+      ) : null}
+      <View>
+        {rows.map((row, index) => {
+          const fraction = row.remainingUsd !== null && row.limitUsd > 0 ? Math.min(1, row.remainingUsd / row.limitUsd) : null;
+          return (
+            <View key={row.accountId}>
+              {index > 0 ? <Divider colors={colors} /> : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("stats.estimate.openAccount", { account: row.label })}
+                onPress={() => onSelectAccount(row.accountId)}
+                style={(state) => ({
+                  gap: 6,
+                  paddingVertical: space.sm + 2,
+                  paddingHorizontal: space.xs,
+                  borderRadius: radius.sm,
+                  backgroundColor: state.pressed || (state as PressState).hovered ? tint(colors.foreground, 0.05) : "transparent",
+                })}
+              >
+                <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
+                  <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flex: 1 }}>{row.label}</Text>
+                  <Text style={{ ...font.small, ...tabular, fontWeight: "600", color: colors.foreground }}>
+                    {row.remainingUsd !== null
+                      ? t("stats.estimate.rowValue", { remaining: approxUsd(row.remainingUsd, locale), limit: approxUsd(row.limitUsd, locale) })
+                      : approxUsd(row.limitUsd, locale)}
+                  </Text>
+                </View>
+                {fraction !== null ? <Bar colors={colors} fraction={fraction} tone={remainingTone(fraction)} height={4} /> : null}
+              </Pressable>
+            </View>
+          );
+        })}
+      </View>
+    </Card>
+  );
+}
+
 export const UsageSection = memo(function UsageSection({
   colors,
   width,
   compact,
   accounts,
   onOpenAgent,
+  onWeeklyEstimatesChange,
 }: {
   colors: Colors;
   width: number;
   compact: boolean;
   accounts: readonly AccountSummary[];
   onOpenAgent?: (agentId: string) => void;
+  onWeeklyEstimatesChange?: (estimates: WeeklyEstimates) => void;
 }) {
   const { t, locale } = useTranslation(messages);
   const [range, setRange] = useState<StatsRange>("weekly");
@@ -1783,6 +1985,11 @@ export const UsageSection = memo(function UsageSection({
     }
   }, [userPickedAccount, query.isPlaceholderData, generatedAt, autoEmail, multipleAccounts]);
   const showRangeText = canShowUsagePeriod(range, stats?.range, query.isPlaceholderData);
+  const accountWeeklyEstimates = stats?.accountWeeklyEstimates;
+  const isPlaceholder = query.isPlaceholderData;
+  useEffect(() => {
+    if (accountWeeklyEstimates && !isPlaceholder) onWeeklyEstimatesChange?.(accountWeeklyEstimates);
+  }, [accountWeeklyEstimates, isPlaceholder, onWeeklyEstimatesChange]);
   const unpriced = stats ? stats.totals.requests - stats.totals.pricedRequests : 0;
   const tile = (key: ChartMetric) => ({
     colors,
@@ -1795,61 +2002,84 @@ export const UsageSection = memo(function UsageSection({
 
   return (
     <View style={{ gap: space.md }}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-        <Text style={{ ...font.heading, color: colors.foreground, flex: 1, minWidth: 80 }}>{t("stats.title")}</Text>
-        <Button
-          colors={colors}
-          size="sm"
-          variant="secondary"
-          icon="DollarSign"
-          label={compact ? "" : t("pricing.button")}
-          accessibilityLabel={t("pricing.button")}
-          onPress={() => setPricingOpen({ open: true, focusKey: null })}
-        />
-        {hasSubagents || scope !== "all" ? (
-          <SegmentedControl<StatsScope>
+      <View style={{ gap: space.sm }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+          <Text style={{ ...font.heading, color: colors.foreground, flex: 1, minWidth: 80 }}>{t("stats.title")}</Text>
+          <Button
             colors={colors}
-            value={scope}
-            options={[
-              { value: "all", label: t("stats.scope.all") },
-              { value: "main", label: t("stats.scope.main") },
-              { value: "subagent", label: t("stats.scope.subagent") },
-            ]}
-            onChange={(next) => {
-              setScope(next);
-              setSelectedModel(null);
-            }}
+            size="sm"
+            variant="secondary"
+            icon="DollarSign"
+            label={compact ? "" : t("pricing.button")}
+            accessibilityLabel={t("pricing.button")}
+            onPress={() => setPricingOpen({ open: true, focusKey: null })}
           />
+          {hasSubagents || scope !== "all" ? (
+            <SegmentedControl<StatsScope>
+              colors={colors}
+              value={scope}
+              options={[
+                { value: "all", label: t("stats.scope.all") },
+                { value: "main", label: t("stats.scope.main") },
+                { value: "subagent", label: t("stats.scope.subagent") },
+              ]}
+              onChange={(next) => {
+                setScope(next);
+                setSelectedModel(null);
+              }}
+            />
+          ) : null}
+        </View>
+        {showAccountControls || selectedModel ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+            {showAccountControls ? <AccountSelect colors={colors} choices={choices} value={accountId} onChange={handleSelectAccount} /> : null}
+            {selectedModel ? (
+              <Button colors={colors} size="sm" variant="ghost" icon="X" label={t("stats.filterModel", { model: selectedModel })}
+                onPress={() => setSelectedModel(null)} />
+            ) : null}
+          </View>
         ) : null}
       </View>
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-        <SegmentedControl<StatsRange>
-          colors={colors} value={range} onChange={setRange}
-          options={[
-            { value: "weekly", label: t("stats.range.weekly") },
-            { value: "24h", label: t("stats.range.24h") },
-            { value: "7d", label: t("stats.range.7d") },
-            { value: "30d", label: t("stats.range.30d") },
-          ]}
-        />
-        {showAccountControls ? <AccountSelect colors={colors} choices={choices} value={accountId} onChange={handleSelectAccount} /> : null}
-        {selectedModel ? (
-          <Button colors={colors} size="sm" variant="ghost" icon="X" label={t("stats.filterModel", { model: selectedModel })}
-            onPress={() => setSelectedModel(null)} />
-        ) : null}
-      </View>
-      {stats ? (
-        <Text selectable style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
-          {showRangeText ? windowText(stats, locale, t) : t("loading")}
-          {showRangeText && stats.range === "weekly" && stats.weeklyWindow?.accountId && !accountId && showAccountControls
-            ? ` · ${t("stats.weeklyAnchor", { email: stats.weeklyWindow.accountId })}` : ""}
-        </Text>
-      ) : query.isFetching ? <ActivityIndicator size="small" color={colors.accent} /> : null}
-      {query.error ? <Muted colors={colors}>{errorMessage(query.error)}</Muted> : null}
       <ActivityCalendar colors={colors} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
 
+      <View style={{ gap: space.xs }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+          <SegmentedControl<StatsRange>
+            colors={colors} value={range} onChange={setRange}
+            options={[
+              { value: "weekly", label: t("stats.range.weekly") },
+              { value: "24h", label: t("stats.range.24h") },
+              { value: "7d", label: t("stats.range.7d") },
+              { value: "30d", label: t("stats.range.30d") },
+            ]}
+          />
+        </View>
+        {stats ? (
+          <Text selectable style={{ ...font.small, ...tabular, color: colors.foregroundMuted }}>
+            {showRangeText ? windowText(stats, locale, t) : t("loading")}
+            {showRangeText && stats.range === "weekly" && stats.weeklyWindow?.accountId && !accountId && showAccountControls
+              ? ` · ${t("stats.weeklyAnchor", { email: stats.weeklyWindow.accountId })}` : ""}
+          </Text>
+        ) : query.isFetching ? <ActivityIndicator size="small" color={colors.accent} /> : null}
+        {query.error ? <Muted colors={colors}>{errorMessage(query.error)}</Muted> : null}
+      </View>
+
       <View style={{ gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
+        {showRangeText && stats && stats.range === "weekly" && accountId !== UNATTRIBUTED_ACCOUNT_ID ? (
+          accountId === null && multipleAccounts ? (
+            <AllAccountsEstimate
+              colors={colors}
+              choices={choices}
+              estimatesByEmail={stats.accountWeeklyEstimates}
+              locale={locale}
+              t={t}
+              onSelectAccount={handleSelectAccount}
+            />
+          ) : stats.weeklyEstimates.length > 0 ? (
+            <SingleAccountEstimate colors={colors} estimates={stats.weeklyEstimates} locale={locale} t={t} />
+          ) : null
+        ) : null}
         <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
           <StatTile
             {...tile("tokens")}

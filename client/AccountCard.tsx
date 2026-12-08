@@ -2,8 +2,15 @@ import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import { memo } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import type { AccountSummary, QuotaBucket, QuotaGroup } from "../shared/contracts";
-import { percent, relative, upper } from "./format";
+import {
+  isWeeklyQuotaBucket,
+  resolveWeeklyBucketPoolKey,
+  type AccountSummary,
+  type QuotaBucket,
+  type QuotaGroup,
+  type WeeklyPoolEstimate,
+} from "../shared/contracts";
+import { approxUsd, percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityBrandLogoSvg } from "./logo";
 import { messages } from "./messages";
@@ -56,12 +63,14 @@ function Meter({
   label,
   now,
   locale,
+  estimate,
 }: {
   colors: Colors;
   bucket: QuotaBucket | null;
   label: string;
   now: number;
   locale: string;
+  estimate?: WeeklyPoolEstimate | null;
 }) {
   const { t } = useTranslation(messages);
   // An empty slot keeps a lone meter at half width, so groups line up across cards.
@@ -69,6 +78,16 @@ function Meter({
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : bucket.remainingFraction;
   const tone = bucket.disabled || expired ? "neutral" : remainingTone(fraction);
+  const valueText =
+    estimate && estimate.estimatedLimitUsd !== null && estimate.remainingUsd !== null && !bucket.disabled && !expired
+      ? `${approxUsd(estimate.remainingUsd, locale)} / ${approxUsd(estimate.estimatedLimitUsd, locale)}`
+      : null;
+  const resetText =
+    bucket.resetTime && !bucket.disabled
+      ? expired
+        ? t("resetting")
+        : t("resets", { time: relative(bucket.resetTime, now, locale) })
+      : null;
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -94,11 +113,7 @@ function Meter({
       <Bar colors={colors} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
       {/* Always one line tall, so cards with and without reset times line up. */}
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
-        {bucket.resetTime && !bucket.disabled
-          ? expired
-            ? t("resetting")
-            : t("resets", { time: relative(bucket.resetTime, now, locale) })
-          : "\u00a0"}
+        {valueText ? (resetText ? t("resetWithValue", { reset: resetText, value: valueText }) : valueText) : (resetText ?? "\u00a0")}
       </Text>
     </View>
   );
@@ -110,12 +125,14 @@ function QuotaGroupView({
   now,
   locale,
   compact,
+  weeklyEstimates,
 }: {
   colors: Colors;
   group: QuotaGroup;
   now: number;
   locale: string;
   compact: boolean;
+  weeklyEstimates?: readonly WeeklyPoolEstimate[];
 }) {
   const { t: translate } = useTranslation(messages);
   const t = (key: KnownWindow) => translate(`window.${key}`);
@@ -124,6 +141,11 @@ function QuotaGroupView({
   for (let index = 0; index < group.buckets.length; index += 2) {
     rows.push([group.buckets[index]!, group.buckets[index + 1] ?? null]);
   }
+  const estimateFor = (bucket: QuotaBucket | null): WeeklyPoolEstimate | null => {
+    if (!bucket || !weeklyEstimates || !isWeeklyQuotaBucket(bucket.window, bucket.id)) return null;
+    const pool = resolveWeeklyBucketPoolKey(group.name, bucket.id);
+    return weeklyEstimates.find((item) => item.pool === pool) ?? null;
+  };
   return (
     <View style={{ gap: space.sm }}>
       <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted }}>
@@ -131,8 +153,8 @@ function QuotaGroupView({
       </Text>
       {rows.map(([left, right]) => (
         <View key={left.id} style={{ flexDirection: "row", gap: compact ? space.lg : space.xl }}>
-          <Meter colors={colors} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} />
-          <Meter colors={colors} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} />
+          <Meter colors={colors} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />
+          <Meter colors={colors} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} estimate={estimateFor(right)} />
         </View>
       ))}
     </View>
@@ -225,6 +247,7 @@ export const AccountCard = memo(function AccountCard({
   canMoveUp,
   canMoveDown,
   menuOpen,
+  weeklyEstimates,
   onToggleMenu,
   onAction,
 }: {
@@ -237,6 +260,7 @@ export const AccountCard = memo(function AccountCard({
   canMoveUp: boolean;
   canMoveDown: boolean;
   menuOpen: boolean;
+  weeklyEstimates?: readonly WeeklyPoolEstimate[];
   onToggleMenu(accountId: string): void;
   onAction(account: AccountSummary, action: CardAction): void;
 }) {
@@ -416,7 +440,7 @@ export const AccountCard = memo(function AccountCard({
             ) : (
               <View style={{ gap: space.lg }}>
                 {account.quota.map((group) => (
-                  <QuotaGroupView key={group.name} colors={colors} group={group} now={now} locale={locale} compact={compact} />
+                  <QuotaGroupView key={group.name} colors={colors} group={group} now={now} locale={locale} compact={compact} weeklyEstimates={weeklyEstimates} />
                 ))}
               </View>
             )}
