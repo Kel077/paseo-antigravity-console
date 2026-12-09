@@ -1172,6 +1172,7 @@ export class AccountService {
       fallback: { ...data.fallback },
       backgroundRefresh: data.backgroundRefresh,
       consoleTheme: data.consoleTheme,
+      hiddenPills: { ...data.hiddenPills },
       workspaceDefaults: { ...data.workspaceDefaults },
       refreshing: this.isRefreshing(),
       recentRecoveries: this.prunedRecoveries(),
@@ -1244,6 +1245,15 @@ export class AccountService {
     });
     if (switched) this.changed();
     return switched;
+  }
+
+  async setHiddenPills(patch: Partial<{ account: boolean; context: boolean }>): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
+    await this.store.update((data) => {
+      data.hiddenPills = { ...data.hiddenPills, ...patch };
+    });
+    this.changed();
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {

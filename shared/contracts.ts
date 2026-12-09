@@ -330,6 +330,9 @@ export type BackgroundRefreshMode = z.infer<typeof backgroundRefreshModeSchema>;
 
 /** Visual theme of the console screen only; Paseo's own appearance is never changed. */
 export const CONSOLE_THEME_IDS = ["host", "obsidian", "slate", "graphite-teal", "daylight"] as const;
+export const hiddenPillsSchema = z.object({ account: z.boolean(), context: z.boolean() }).strict();
+export type HiddenPills = z.infer<typeof hiddenPillsSchema>;
+
 export const consoleThemeIdSchema = z.enum(CONSOLE_THEME_IDS);
 export type ConsoleThemeId = z.infer<typeof consoleThemeIdSchema>;
 export const DEFAULT_CONSOLE_THEME: ConsoleThemeId = "host";
@@ -372,6 +375,8 @@ export const accountsStateSchema = z.object({
   backgroundRefresh: backgroundRefreshModeSchema,
   /** Console screen theme, persisted by the daemon so every client shows the same look. */
   consoleTheme: consoleThemeIdSchema.default(DEFAULT_CONSOLE_THEME),
+  /** Composer pills the user chose to hide. Missing means both are shown. */
+  hiddenPills: hiddenPillsSchema.optional(),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).optional(),
   /** True while a background refreshAll run is currently in flight. */
@@ -1029,6 +1034,12 @@ export const setBackgroundRefreshRpc = defineRpc({
 export const setConsoleThemeRpc = defineRpc({
   name: "accounts.set-console-theme",
   input: z.object({ theme: consoleThemeIdSchema }).strict(),
+  output: accountsStateSchema,
+});
+
+export const setHiddenPillsRpc = defineRpc({
+  name: "accounts.set-hidden-pills",
+  input: hiddenPillsSchema.partial().strict(),
   output: accountsStateSchema,
 });
 

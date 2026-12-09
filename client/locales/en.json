@@ -641,6 +641,8 @@
   "console": {
     "theme": "Console theme",
     "themeHint": "Applies to this console view only",
+    "hidePill": { "account": "Hide account pill", "context": "Hide context/session pill" },
+    "hidePillHint": "Hides it above the chat box",
     "themes": {
       "obsidian": {
         "name": "Obsidian",

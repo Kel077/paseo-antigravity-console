@@ -16,6 +16,7 @@ import {
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
   setConsoleThemeRpc,
+  setHiddenPillsRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
@@ -317,6 +318,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const setFallback = useRpc(setFallbackRpc);
   const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
   const saveConsoleTheme = useRpc(setConsoleThemeRpc);
+  const saveHiddenPills = useRpc(setHiddenPillsRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -785,6 +787,20 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                     {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
                   </Text>
                 </ConsoleSettingsRow>
+                {(["account", "context"] as const).map((pill) => (
+                  <ConsoleSettingsRow key={pill} visual={visual} label={t(`console.hidePill.${pill}`)} hint={t("console.hidePillHint")}>
+                    <ConsoleSwitch
+                      visual={visual}
+                      label={t(`console.hidePill.${pill}`)}
+                      value={data.hiddenPills?.[pill] === true}
+                      onValueChange={(hidden) => {
+                        void saveHiddenPills({ [pill]: hidden })
+                          .then(accept)
+                          .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                      }}
+                    />
+                  </ConsoleSettingsRow>
+                ))}
                 <ConsoleSettingsRow visual={visual} label={t("console.theme")} hint={t("console.themeHint")}>
                   <ConsoleSelect<ConsoleThemeId>
                     colors={canvas}

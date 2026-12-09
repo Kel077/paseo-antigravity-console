@@ -253,6 +253,12 @@ export function observeAgents(
 
   function renderAccountPill(agent: ObservedAgent) {
     if (!agent.workspace) return;
+    if (accounts?.hiddenPills?.account) {
+      accountPills.get(agent.id)?.remove();
+      accountPills.delete(agent.id);
+      accountPillSigs.delete(agent.id);
+      return;
+    }
     const list = accounts?.accounts ?? [];
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
@@ -390,7 +396,7 @@ export function observeAgents(
     const isNative = nativeContext.has(agent.id);
     const usage = contextStore.get(agent.id);
     const label = agent.workspace ? contextLabel(usage, isNative) : null;
-    if (!agent.workspace || label === null) {
+    if (!agent.workspace || label === null || accounts?.hiddenPills?.context) {
       contextPills.get(agent.id)?.remove();
       contextPills.delete(agent.id);
       contextPillSigs.delete(agent.id);
@@ -900,7 +906,14 @@ export function observeAgents(
 
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
+    const prevHidden = accounts?.hiddenPills;
     accounts = next;
+    if (prevHidden?.account !== next.hiddenPills?.account || prevHidden?.context !== next.hiddenPills?.context) {
+      agents.forEach((agent) => {
+        renderAccountPill(agent);
+        renderContextPill(agent);
+      });
+    }
     for (const [agentId, targetId] of scheduledSwitches.entries()) {
       const target = next.accounts.find((entry) => entry.id === targetId);
       if (!target || !target.usable || target.status === "signed-out") scheduledSwitches.delete(agentId);
