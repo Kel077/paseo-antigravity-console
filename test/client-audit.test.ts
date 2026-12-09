@@ -111,10 +111,10 @@ test("popover contract: popovers own padding and scrolling", () => {
   }
 });
 
-test("manifest requirements match the raw canvas popover contract", () => {
+test("manifest requirements match the plugin registry schema", () => {
   const manifest = JSON.parse(fs.readFileSync(path.resolve("paseo-plugin.json"), "utf8"));
-  assert.equal(manifest.requirements.paseo, ">=0.19.0");
-  assert.equal(manifest.requirements.app, ">=0.20.0");
+  // getpaseo/plugins validate.ts rejects any key under requirements other than "paseo".
+  assert.deepEqual(manifest.requirements, { paseo: ">=0.19.0" });
 });
 
 function localeKeys(value: unknown, prefix = ""): string[] {

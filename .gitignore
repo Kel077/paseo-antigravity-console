@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 .paseo/
+/.claude/
+/AGENTS.md
+/CLAUDE.md
