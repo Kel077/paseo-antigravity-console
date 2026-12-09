@@ -16,7 +16,7 @@ import {
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
   setConsoleThemeRpc,
-  setHiddenPillsRpc,
+  setHiddenUiRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
@@ -318,7 +318,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const setFallback = useRpc(setFallbackRpc);
   const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
   const saveConsoleTheme = useRpc(setConsoleThemeRpc);
-  const saveHiddenPills = useRpc(setHiddenPillsRpc);
+  const saveHiddenUi = useRpc(setHiddenUiRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -787,14 +787,14 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                     {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
                   </Text>
                 </ConsoleSettingsRow>
-                {(["account", "context"] as const).map((pill) => (
-                  <ConsoleSettingsRow key={pill} visual={visual} label={t(`console.hidePill.${pill}`)} hint={t("console.hidePillHint")}>
+                {(["account", "context", "sidebarUsage"] as const).map((pill) => (
+                  <ConsoleSettingsRow key={pill} visual={visual} label={t(`console.hideUi.${pill}`)} hint={t("console.hideUiHint")}>
                     <ConsoleSwitch
                       visual={visual}
-                      label={t(`console.hidePill.${pill}`)}
-                      value={data.hiddenPills?.[pill] === true}
+                      label={t(`console.hideUi.${pill}`)}
+                      value={pill === "sidebarUsage" ? data.hiddenUi?.sidebarUsage !== false : data.hiddenUi?.[pill] === true}
                       onValueChange={(hidden) => {
-                        void saveHiddenPills({ [pill]: hidden })
+                        void saveHiddenUi({ [pill]: hidden })
                           .then(accept)
                           .catch((reason: unknown) => toast.error(errorMessage(reason)));
                       }}

@@ -641,8 +641,8 @@
   "console": {
     "theme": "控制台主题",
     "themeHint": "仅作用于控制台页面外观",
-    "hidePill": { "account": "隐藏账号标签", "context": "隐藏上下文/会话标签" },
-    "hidePillHint": "在输入框上方隐藏",
+    "hideUi": { "account": "隐藏账号标签", "context": "隐藏上下文/会话标签", "sidebarUsage": "隐藏侧边栏用量行" },
+    "hideUiHint": "标签位于输入框上方，用量行位于侧边栏底部",
     "themes": {
       "obsidian": {
         "name": "曜石暗夜",

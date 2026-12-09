@@ -561,6 +561,8 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
           ? "—"
           : percent(bucket.remainingFraction, locale);
 
+  if (data?.hiddenUi?.sidebarUsage !== false) return null;
+
   return (
     <>
       <Pressable

@@ -30,7 +30,7 @@ import {
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
   setConsoleThemeRpc,
-  setHiddenPillsRpc,
+  setHiddenUiRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
@@ -277,9 +277,9 @@ export default function contribute(server: PluginServerContext) {
     return state;
   });
 
-  server.handle(setHiddenPillsRpc, async (patch) => {
+  server.handle(setHiddenUiRpc, async (patch) => {
     await ready;
-    await service.setHiddenPills(patch);
+    await service.setHiddenUi(patch);
     return accountState();
   });
 

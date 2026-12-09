@@ -53,7 +53,7 @@ const storeSchema = z.object({
   /** Console screen theme; the plugin's own look, independent of Paseo's appearance. */
   consoleTheme: consoleThemeIdSchema.default(DEFAULT_CONSOLE_THEME),
   /** Composer pills hidden by the user. */
-  hiddenPills: z.object({ account: z.boolean().default(false), context: z.boolean().default(false) }).default({ account: false, context: false }),
+  hiddenUi: z.object({ account: z.boolean().default(false), context: z.boolean().default(false), sidebarUsage: z.boolean().default(true) }).default({ account: false, context: false, sidebarUsage: true }),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
 });
@@ -224,9 +224,10 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     },
     backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
     consoleTheme: consoleThemeResult.success ? consoleThemeResult.data : DEFAULT_CONSOLE_THEME,
-    hiddenPills: {
-      account: (src.hiddenPills as { account?: unknown } | undefined)?.account === true,
-      context: (src.hiddenPills as { context?: unknown } | undefined)?.context === true,
+    hiddenUi: {
+      account: (src.hiddenUi as { account?: unknown } | undefined)?.account === true,
+      context: (src.hiddenUi as { context?: unknown } | undefined)?.context === true,
+      sidebarUsage: (src.hiddenUi as { sidebarUsage?: unknown } | undefined)?.sidebarUsage !== false,
     },
     workspaceDefaults,
   });

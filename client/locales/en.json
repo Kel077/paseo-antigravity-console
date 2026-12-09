@@ -641,8 +641,8 @@
   "console": {
     "theme": "Console theme",
     "themeHint": "Applies to this console view only",
-    "hidePill": { "account": "Hide account pill", "context": "Hide context/session pill" },
-    "hidePillHint": "Hides it above the chat box",
+    "hideUi": { "account": "Hide account pill", "context": "Hide context/session pill", "sidebarUsage": "Hide sidebar usage row" },
+    "hideUiHint": "Pills sit above the chat box; the usage row sits in the sidebar footer",
     "themes": {
       "obsidian": {
         "name": "Obsidian",

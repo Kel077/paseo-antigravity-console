@@ -253,7 +253,7 @@ export function observeAgents(
 
   function renderAccountPill(agent: ObservedAgent) {
     if (!agent.workspace) return;
-    if (accounts?.hiddenPills?.account) {
+    if (accounts?.hiddenUi?.account) {
       accountPills.get(agent.id)?.remove();
       accountPills.delete(agent.id);
       accountPillSigs.delete(agent.id);
@@ -396,7 +396,7 @@ export function observeAgents(
     const isNative = nativeContext.has(agent.id);
     const usage = contextStore.get(agent.id);
     const label = agent.workspace ? contextLabel(usage, isNative) : null;
-    if (!agent.workspace || label === null || accounts?.hiddenPills?.context) {
+    if (!agent.workspace || label === null || accounts?.hiddenUi?.context) {
       contextPills.get(agent.id)?.remove();
       contextPills.delete(agent.id);
       contextPillSigs.delete(agent.id);
@@ -906,9 +906,9 @@ export function observeAgents(
 
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
-    const prevHidden = accounts?.hiddenPills;
+    const prevHidden = accounts?.hiddenUi;
     accounts = next;
-    if (prevHidden?.account !== next.hiddenPills?.account || prevHidden?.context !== next.hiddenPills?.context) {
+    if (prevHidden?.account !== next.hiddenUi?.account || prevHidden?.context !== next.hiddenUi?.context) {
       agents.forEach((agent) => {
         renderAccountPill(agent);
         renderContextPill(agent);
