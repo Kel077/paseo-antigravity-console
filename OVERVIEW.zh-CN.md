@@ -15,10 +15,11 @@
 - **提问摘要与原生工具卡片**：在 Paseo 0.18.2 及以上版本中，Antigravity 的 `ask_question` 由 Paseo 自带的问题卡片作答，插件只在时间线里保留问题与回答的简洁摘要；在更早的 Paseo 版本中，`agy` 会把选项打印成纯文本列表，插件改为显示交互式选项卡片（支持单选、多选、多题切换、自定义输入与一键跳过），隐藏重复的列表，并提供侧边栏待答问题徽章与 Command Center 一键跳转；将 `update_steps` 的每次调用显示为一行任务进度，点击可展开当时的清单。输入框上方的任务胶囊展示最近一次已确认的清单。插件还会将 `schedule`、`run_workflow` 和 `send_message` 折叠为清爽的可展开摘要行。
 - **Orchestrator**：支持在控制台（含快捷预设）、按附加账号单独覆写（支持单角色继承全局与生效范围预览）、在 Orchestrator agent 输入框胶囊或通过 `/orchestrator` 设置 planner 和 executor 模型及推理强度。全局设置保存在 CLI 自己的 `/model` 保存的位置。
 - **上下文与单对话累计**：输入框上方的胶囊显示 agent 的上下文窗口用量，弹层内同步展示当前对话累计请求数、总 token、缓存命中率和预估费用。
+- **控制台主题**：控制台默认跟随 Paseo 自身配色。「设置」最后一行提供五款内置主题：跟随 Paseo（默认，使用 Paseo 当前配色）、曜石暗夜（中性深色，靛蓝强调色）、深海板岩（蓝灰深色，蓝色强调色）、石墨青翠（石墨深色，翡翠绿强调色）和极简冷白（简洁浅色，蓝色强调色）。主题选择保存在 daemon 端，仅作用于控制台页面外观。
 
 ## 准备
 
-需要在 daemon 所在的机器上安装 Antigravity CLI（`agy` 1.5.13 或更高；设置 planner 和 executor 需要 1.5.14），并使用 Paseo 0.17.1 或更高版本。已在 macOS 上测试，Linux 未测试，不支持 Windows。
+需要在 daemon 所在的机器上安装 Antigravity CLI（`agy` 1.5.13 或更高；设置 planner 和 executor 需要 1.5.14），并使用 Paseo daemon 0.19.0 或更高版本、Paseo 客户端 0.20.0 或更高版本。已在 macOS 上测试，Linux 未测试，不支持 Windows。
 
 添加账号：从 Command Center 或侧边栏底部打开 Antigravity 控制台，选择添加账号，打开 Google 登录链接，把 Google 显示的授权码粘贴回来。
 

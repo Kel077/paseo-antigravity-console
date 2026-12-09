@@ -3,10 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usageDailyRpc, type StatsScope, type UsageDaily } from "../shared/contracts";
+import type { ConsoleVisualTheme } from "./consoleThemes";
 import { dayLabel, integer, longDate, monthShort, percent, shortDate, tokens, usd, usdFixed, weekdayShort, weekStartsOn } from "./format";
 import { messages } from "./messages";
-import { font, radius, space, tabular, tint, type Colors } from "./theme";
-import { Card } from "./ui";
+import { font, radius, space, tabular } from "./theme";
+import { ConsoleCard } from "./ui";
 
 const DAY_MS = 86_400_000;
 const MAX_WEEKS = 53;
@@ -16,8 +17,6 @@ const MONTH_ROW = 20;
 const MAX_PITCH = 17;
 const MIN_PITCH = 12;
 const TOOLTIP_WIDTH = 210;
-/** Accent opacity per level: one hue, light to dark, so the scale reads the same in light and dark themes. */
-const LEVEL_ALPHA = [0, 0.24, 0.46, 0.7, 1] as const;
 const LEVELS = [0, 1, 2, 3, 4] as const;
 
 type Level = (typeof LEVELS)[number];
@@ -239,28 +238,51 @@ const CalendarCell = memo(function CalendarCell({
       }}
       style={{ width: pitch, height: pitch }}
     >
-      <View style={{ width: size, height: size, borderRadius: corner, backgroundColor: color }} />
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: corner,
+          backgroundColor: color,
+        }}
+      />
     </Pressable>
   );
 });
 
+/** A summary cell: caption, figure and a muted detail line on the theme's inset surface. */
 function Figure({
-  colors,
+  visual,
   label,
   value,
   detail,
   compact,
   wide = false,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   label: string;
   value: string;
   detail?: string;
   compact: boolean;
   wide?: boolean;
 }) {
+  const { colors } = visual;
   return (
-    <View style={{ gap: 2, minWidth: wide ? (compact ? 128 : 156) : compact ? 92 : 108, flexShrink: 1 }}>
+    <View
+      style={{
+        flexGrow: 1,
+        flexShrink: 1,
+        flexBasis: wide ? (compact ? 150 : 176) : compact ? 112 : 132,
+        minWidth: 0,
+        gap: 2,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: visual.subtleSurface,
+      }}
+    >
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
         {label}
       </Text>
@@ -286,14 +308,14 @@ function Figure({
 }
 
 export const ActivityCalendar = memo(function ActivityCalendar({
-  colors,
+  visual,
   width,
   compact,
   scope,
   accountId,
   model,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   width: number;
   compact: boolean;
   scope: StatsScope;
@@ -301,6 +323,7 @@ export const ActivityCalendar = memo(function ActivityCalendar({
   model: string | null;
 }) {
   const { t, locale } = useTranslation(messages);
+  const { colors, heatmapScale: levelColors } = visual;
   const read = useRpc(usageDailyRpc);
   const query = useQuery({
     // Under the "stats" prefix, so a pricing change refreshes the calendar's costs with the rest.
@@ -350,17 +373,6 @@ export const ActivityCalendar = memo(function ActivityCalendar({
   }, []);
   // A cell index means a different day once the number of weeks changes.
   useEffect(() => setActive(null), [weeks]);
-  const levelColors = useMemo(
-    () =>
-      [
-        tint(colors.foreground, 0.07),
-        tint(colors.accent, LEVEL_ALPHA[1]),
-        tint(colors.accent, LEVEL_ALPHA[2]),
-        tint(colors.accent, LEVEL_ALPHA[3]),
-        tint(colors.accent, LEVEL_ALPHA[4]),
-      ] as const,
-    [colors.foreground, colors.accent],
-  );
   const monthLabels = useMemo(() => {
     const placed: Array<{ key: string; left: number; label: string }> = [];
     const maxLeft = Math.max(0, gridWidth - 28);
@@ -421,14 +433,22 @@ export const ActivityCalendar = memo(function ActivityCalendar({
     <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }} accessibilityLabel={t("stats.calendar.legend")}>
       <Text style={{ ...font.caption, color: colors.foregroundMuted, marginRight: 3 }}>{t("stats.calendar.less")}</Text>
       {LEVELS.map((level) => (
-        <View key={level} style={{ width: cell, height: cell, borderRadius: corner, backgroundColor: levelColors[level] }} />
+        <View
+          key={level}
+          style={{
+            width: cell,
+            height: cell,
+            borderRadius: corner,
+            backgroundColor: levelColors[level],
+          }}
+        />
       ))}
       <Text style={{ ...font.caption, color: colors.foregroundMuted, marginLeft: 3 }}>{t("stats.calendar.more")}</Text>
     </View>
   );
 
   return (
-    <Card colors={colors} style={{ padding, gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
+    <ConsoleCard visual={visual} style={{ padding, gap: space.md, opacity: query.isPlaceholderData ? 0.6 : 1 }}>
       <View
         style={{
           flexDirection: "row",
@@ -453,16 +473,9 @@ export const ActivityCalendar = memo(function ActivityCalendar({
         <Text style={{ ...font.small, color: colors.statusDanger }}>{(query.error as Error).message}</Text>
       ) : null}
 
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          columnGap: compact ? space.lg : space.xxl,
-          rowGap: space.sm,
-        }}
-      >
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
         <Figure
-          colors={colors}
+          visual={visual}
           compact={compact}
           wide
           label={t("stats.calendar.totalTokens")}
@@ -470,28 +483,28 @@ export const ActivityCalendar = memo(function ActivityCalendar({
           detail={totalDetail}
         />
         <Figure
-          colors={colors}
+          visual={visual}
           compact={compact}
           label={t("stats.calendar.activeDays")}
           value={query.data ? t("stats.calendar.days", { count: calendar.activeDays }) : "—"}
           detail={activeShareDetail}
         />
         <Figure
-          colors={colors}
+          visual={visual}
           compact={compact}
           label={t("stats.calendar.average")}
           value={calendar.activeDays > 0 ? tokens(Math.round(calendar.average)) : "—"}
           detail={calendar.averageCost !== null ? t("stats.calendar.avgCostPerDay", { value: usd(calendar.averageCost, locale) }) : undefined}
         />
         <Figure
-          colors={colors}
+          visual={visual}
           compact={compact}
           label={t("stats.calendar.busiest")}
           value={calendar.busiest ? tokens(calendar.busiest.tokens) : "—"}
           detail={calendar.busiest ? dayLabel(localDate(calendar.busiest.day), locale) : undefined}
         />
         <Figure
-          colors={colors}
+          visual={visual}
           compact={compact}
           label={t("stats.calendar.streak")}
           value={query.data ? t("stats.calendar.days", { count: calendar.streak }) : "—"}
@@ -604,10 +617,10 @@ export const ActivityCalendar = memo(function ActivityCalendar({
               paddingVertical: space.xs + 2,
               borderRadius: radius.md,
               borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface0,
-              shadowColor: colors.foreground,
-              shadowOpacity: 0.12,
+              borderColor: visual.borderStrong,
+              backgroundColor: colors.surface2,
+              shadowColor: "#000000",
+              shadowOpacity: visual.isDark ? 0.35 : 0.08,
               shadowRadius: 10,
               shadowOffset: { width: 0, height: 4 },
               elevation: 4,
@@ -641,6 +654,6 @@ export const ActivityCalendar = memo(function ActivityCalendar({
           {legend}
         </View>
       ) : null}
-    </Card>
+    </ConsoleCard>
   );
 });

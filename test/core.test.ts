@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  accountsStateSchema,
   groupForPool,
   isOrchestratorModel,
   quotaPoolForModel,
+  setConsoleThemeRpc,
   type QuotaGroup,
 } from "../shared/contracts";
 import { probeAccountIdentity, probeLogFile, redactDetail, selectRecentLogNames } from "../server/agy";
@@ -185,6 +187,100 @@ test("server/store: AccountStore rotates .bak, recovers corrupt JSON, and refuse
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("server/store: consoleTheme defaults to host, persists across reloads, migrates preview names, and heals invalid values", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-store-theme-test-"));
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    const file = path.join(dir, "accounts.json");
+    const store = new AccountStore(() => file);
+    assert.equal((await store.load()).consoleTheme, "host");
+
+    await store.update((data) => {
+      data.consoleTheme = "graphite-teal";
+      data.defaultAccountId = "a1234abcd";
+      data.workspaceDefaults["wks_theme"] = "auto";
+      data.accounts.push({
+        id: "a1234abcd",
+        label: "Work",
+        createdAt: new Date().toISOString(),
+        email: "work@example.com",
+        unsafeDetail: null,
+        orchestrator: null,
+        note: "Main",
+        fallbackEnabled: true,
+        credentialFiles: [],
+      });
+    });
+    assert.equal((await new AccountStore(() => file).load()).consoleTheme, "graphite-teal");
+
+    await store.update((data) => {
+      data.consoleTheme = "host";
+    });
+    assert.equal((await new AccountStore(() => file).load()).consoleTheme, "host");
+
+    // An accounts.json written before console themes existed loads the default quietly.
+    const legacy = JSON.parse(await fs.readFile(file, "utf8")) as Record<string, unknown>;
+    delete legacy.consoleTheme;
+    await fs.writeFile(file, JSON.stringify(legacy), "utf8");
+    warnings.length = 0;
+    assert.equal((await new AccountStore(() => file).load()).consoleTheme, "host");
+    assert.equal(warnings.length, 0, warnings.join("\n"));
+
+    // Theme names from the preview builds map to their successors without a warning.
+    for (const [previous, current] of [
+      ["prism-daylight", "daylight"],
+      ["quantum-hud", "graphite-teal"],
+      ["deep-space", "obsidian"],
+    ] as const) {
+      await fs.writeFile(file, JSON.stringify({ ...legacy, consoleTheme: previous }), "utf8");
+      const migrated = await new AccountStore(() => file).load();
+      assert.equal(migrated.consoleTheme, current, previous);
+      assert.deepEqual(migrated.accounts.map((account) => account.id), ["a1234abcd"]);
+    }
+    assert.equal(warnings.length, 0, warnings.join("\n"));
+
+    // An unknown theme is reset without touching anything else in the index.
+    await fs.writeFile(file, JSON.stringify({ ...legacy, consoleTheme: "neon-noir" }), "utf8");
+    const healed = new AccountStore(() => file);
+    const data = await healed.load();
+    assert.equal(data.consoleTheme, "host");
+    assert.equal(healed.readOnlyReason(), null);
+    assert.deepEqual(data.accounts.map((account) => [account.id, account.email, account.note]), [["a1234abcd", "work@example.com", "Main"]]);
+    assert.equal(data.defaultAccountId, "a1234abcd");
+    assert.equal(data.workspaceDefaults["wks_theme"], "auto");
+    assert.ok(warnings.some((line) => line.includes("consoleTheme was invalid and reset")));
+  } finally {
+    console.warn = originalWarn;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared/contracts: console theme state defaults and RPC input validation", () => {
+  const state = accountsStateSchema.parse({
+    accounts: [],
+    defaultAccountId: "default",
+    resolvedDefaultAccountId: null,
+    agyPath: null,
+    agyVersion: null,
+    problems: [],
+    fallback: { enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 },
+    backgroundRefresh: "all",
+    revision: 0,
+  });
+  assert.equal(state.consoleTheme, "host");
+  for (const theme of ["host", "obsidian", "slate", "graphite-teal", "daylight"] as const) {
+    assert.equal(setConsoleThemeRpc.input.parse({ theme }).theme, theme);
+  }
+  // Preview names are only migrated on disk; clients must send a current id.
+  assert.equal(setConsoleThemeRpc.input.safeParse({ theme: "deep-space" }).success, false);
+  assert.equal(setConsoleThemeRpc.input.safeParse({ theme: "neon-noir" }).success, false);
+  assert.equal(setConsoleThemeRpc.input.safeParse({ theme: "daylight", extra: true }).success, false);
 });
 
 test("server/pricing: PricingStore serializes writes, recovers from .bak across restarts, and locks higher schema versions read-only", async () => {
@@ -1263,6 +1359,35 @@ test("server/accounts: failed credential/isolation write retains in-memory prote
     assert.equal(service.isUnsafe("a70000001"), false);
     assert.equal(isolatedStore.get("a70000001")?.unsafeDetail, null);
     assert.deepEqual(isolatedStore.get("a70000001")?.credentialFiles, []);
+  } finally {
+    await service.dispose();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts: rapid console theme switches A -> B -> A commit in call order, in memory and on disk", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-theme-race-test-"));
+  const storeFile = path.join(dir, "accounts.json");
+  const service = new AccountService();
+  try {
+    const isolatedStore = new AccountStore(() => storeFile);
+    await isolatedStore.load();
+    (service as unknown as { store: AccountStore }).store = isolatedStore;
+    assert.equal(service.consoleTheme(), "host");
+    const revisionBefore = service.currentRevision();
+
+    // The second call arrives while the first is still writing: it must queue behind it, not compare
+    // against the not-yet-committed value and return early.
+    const p1 = service.setConsoleTheme("slate");
+    const p2 = service.setConsoleTheme("host");
+    assert.deepEqual(await Promise.all([p1, p2]), [true, true]);
+    assert.equal(service.currentRevision(), revisionBefore + 2);
+    assert.equal(service.consoleTheme(), "host");
+    assert.equal((await new AccountStore(() => storeFile).load()).consoleTheme, "host");
+
+    // Once committed, choosing the same theme again changes nothing.
+    assert.equal(await service.setConsoleTheme("host"), false);
+    assert.equal(service.currentRevision(), revisionBefore + 2);
   } finally {
     await service.dispose();
     await fs.rm(dir, { recursive: true, force: true });

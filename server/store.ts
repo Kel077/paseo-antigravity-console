@@ -4,10 +4,13 @@ import path from "node:path";
 import { z } from "zod";
 import {
   SYSTEM_ACCOUNT_ID,
+  DEFAULT_CONSOLE_THEME,
   backgroundRefreshModeSchema,
+  consoleThemeIdSchema,
   defaultAccountIdSchema,
   fallbackStrategySchema,
   orchestratorChoiceSchema,
+  type ConsoleThemeId,
 } from "../shared/contracts";
 import { storeFile } from "./paths";
 
@@ -47,6 +50,8 @@ const storeSchema = z.object({
     })
     .default({ enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 }),
   backgroundRefresh: backgroundRefreshModeSchema.default("all"),
+  /** Console screen theme; the plugin's own look, independent of Paseo's appearance. */
+  consoleTheme: consoleThemeIdSchema.default(DEFAULT_CONSOLE_THEME),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
 });
@@ -77,6 +82,13 @@ export function orderedAccountIds(data: Readonly<StoreData>): string[] {
   }
   return result;
 }
+
+/** Console themes from the 0.5 preview builds, renamed to the shipped theme closest to each. */
+const LEGACY_CONSOLE_THEMES: Readonly<Record<string, ConsoleThemeId>> = {
+  "deep-space": "obsidian",
+  "quantum-hud": "graphite-teal",
+  "prism-daylight": "daylight",
+};
 
 /** Sanitizes parsed disk JSON field-by-field so one invalid optional field never discards the whole account list. */
 function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionError: Error | null } {
@@ -173,6 +185,15 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     warnings.push("backgroundRefresh was invalid and reset");
   }
 
+  const legacyConsoleTheme =
+    typeof src.consoleTheme === "string" && Object.hasOwn(LEGACY_CONSOLE_THEMES, src.consoleTheme)
+      ? LEGACY_CONSOLE_THEMES[src.consoleTheme]
+      : undefined;
+  const consoleThemeResult = consoleThemeIdSchema.safeParse(legacyConsoleTheme ?? src.consoleTheme);
+  if (src.consoleTheme !== undefined && !consoleThemeResult.success) {
+    warnings.push("consoleTheme was invalid and reset");
+  }
+
   const workspaceDefaults: Record<string, z.infer<typeof defaultAccountIdSchema>> = {};
   if (src.workspaceDefaults && typeof src.workspaceDefaults === "object" && !Array.isArray(src.workspaceDefaults)) {
     for (const [wsId, val] of Object.entries(src.workspaceDefaults as Record<string, unknown>)) {
@@ -200,6 +221,7 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       preemptiveThreshold,
     },
     backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
+    consoleTheme: consoleThemeResult.success ? consoleThemeResult.data : DEFAULT_CONSOLE_THEME,
     workspaceDefaults,
   });
 

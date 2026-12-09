@@ -265,7 +265,7 @@ export function TasksPopover(props: PluginButtonContentProps) {
 
   if (!steps || steps.length === 0) {
     return (
-      <View style={{ width: layout.compact ? "100%" : 320, gap: space.sm }}>
+      <View style={{ width: layout.compact ? "100%" : 320, padding: space.md, gap: space.sm }}>
         <Text style={{ ...font.heading, color: colors.foreground }}>{t("tasks.title")}</Text>
         <Text style={{ ...font.small, color: colors.foregroundMuted }}>{t("tasks.empty")}</Text>
       </View>
@@ -276,7 +276,7 @@ export function TasksPopover(props: PluginButtonContentProps) {
   const barTone: Tone = failed > 0 ? "danger" : done === total ? "success" : "accent";
 
   return (
-    <View style={{ width: layout.compact ? "100%" : 340, gap: space.md }}>
+    <View style={{ width: layout.compact ? "100%" : 340, flex: 1, minHeight: 0, padding: space.md, gap: space.md }}>
       <View style={{ gap: space.xs + 2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
           <Icon name="ListChecks" size={16} color={toneColor(colors, barTone)} />
@@ -287,7 +287,7 @@ export function TasksPopover(props: PluginButtonContentProps) {
         </View>
         <Bar colors={colors} fraction={total > 0 ? done / total : 0} tone={barTone} height={5} />
       </View>
-      <ScrollView style={{ maxHeight: layout.compact ? 360 : 300 }} contentContainerStyle={{ gap: space.sm }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: space.sm }}>
         {steps.map((step, index) => (
           <StepLine key={`${index}:${step.title}`} colors={colors} step={step} />
         ))}

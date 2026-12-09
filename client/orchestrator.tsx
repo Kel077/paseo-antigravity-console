@@ -1,5 +1,5 @@
 import { useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Modal, SettingsRow, SettingsSelect, useToast } from "@getpaseo/plugin/client/ui";
+import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -11,9 +11,10 @@ import {
   type OrchestratorState,
 } from "../shared/contracts";
 import { displayLabel, joinList } from "./labels";
+import type { ConsoleVisualTheme } from "./consoleThemes";
 import { errorMessage, messages } from "./messages";
 import { font, space, type Colors } from "./theme";
-import { Button, Callout, Muted } from "./ui";
+import { Button, Callout, ConsoleSelect, ConsoleSettingsRow, Muted } from "./ui";
 
 const DEFAULT_VALUE = "__default__";
 const INHERIT_VALUE = "__inherit__";
@@ -124,14 +125,18 @@ function missingOn(
 
 /** Planner and executor rows for the console's settings card. */
 export const OrchestratorRows = memo(function OrchestratorRows({
-  colors,
+  visual,
+  modalColors,
   accounts,
   onChange,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
+  /** The host's colors, for option lists shown in its Modal. */
+  modalColors: Colors;
   accounts: readonly AccountSummary[];
   onChange(state: OrchestratorState): void;
 }) {
+  const colors = visual.colors;
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const cache = useQueryClient();
@@ -151,7 +156,7 @@ export const OrchestratorRows = memo(function OrchestratorRows({
 
   if (query.isError && !state) {
     return (
-      <SettingsRow label={t("orchestrator.settingsPlanner")} hint={errorMessage(query.error)}>
+      <ConsoleSettingsRow visual={visual} label={t("orchestrator.settingsPlanner")} hint={errorMessage(query.error)}>
         <Button
           colors={colors}
           size="sm"
@@ -160,14 +165,14 @@ export const OrchestratorRows = memo(function OrchestratorRows({
           loading={query.isFetching}
           onPress={() => void query.refetch()}
         />
-      </SettingsRow>
+      </ConsoleSettingsRow>
     );
   }
   if (!state) return null;
   if (!state.planners.length && !state.executors.length) {
     if (!state.error) return null;
     return (
-      <SettingsRow label={t("orchestrator.settingsPlanner")} hint={state.error}>
+      <ConsoleSettingsRow visual={visual} label={t("orchestrator.settingsPlanner")} hint={state.error}>
         <Button
           colors={colors}
           size="sm"
@@ -189,7 +194,7 @@ export const OrchestratorRows = memo(function OrchestratorRows({
               .finally(() => setRetrying(false));
           }}
         />
-      </SettingsRow>
+      </ConsoleSettingsRow>
     );
   }
 
@@ -213,33 +218,47 @@ export const OrchestratorRows = memo(function OrchestratorRows({
   return (
     <>
       {state.planners.length ? (
-        <SettingsSelect
+        <ConsoleSettingsRow
+          visual={visual}
           label={t("orchestrator.settingsPlanner")}
           hint={
             plannerMissing.length
               ? t("orchestrator.missingOn", { accounts: joinList(plannerMissing, locale) })
               : undefined
           }
-          value={state.planner ?? DEFAULT_VALUE}
-          options={options(state.planners, t("orchestrator.default"))}
-          onValueChange={(value) => change({ planner: value === DEFAULT_VALUE ? null : value })}
-        />
+        >
+          <ConsoleSelect
+            colors={colors}
+            modalColors={modalColors}
+            title={t("orchestrator.settingsPlanner")}
+            value={state.planner ?? DEFAULT_VALUE}
+            options={options(state.planners, t("orchestrator.default"))}
+            onValueChange={(value) => change({ planner: value === DEFAULT_VALUE ? null : value })}
+          />
+        </ConsoleSettingsRow>
       ) : null}
       {state.executors.length ? (
-        <SettingsSelect
+        <ConsoleSettingsRow
+          visual={visual}
           label={t("orchestrator.settingsExecutor")}
           hint={
             executorMissing.length
               ? t("orchestrator.missingOn", { accounts: joinList(executorMissing, locale) })
               : undefined
           }
-          value={state.executor ?? DEFAULT_VALUE}
-          options={options(state.executors, t("orchestrator.default"))}
-          onValueChange={(value) => change({ executor: value === DEFAULT_VALUE ? null : value })}
-        />
+        >
+          <ConsoleSelect
+            colors={colors}
+            modalColors={modalColors}
+            title={t("orchestrator.settingsExecutor")}
+            value={state.executor ?? DEFAULT_VALUE}
+            options={options(state.executors, t("orchestrator.default"))}
+            onValueChange={(value) => change({ executor: value === DEFAULT_VALUE ? null : value })}
+          />
+        </ConsoleSettingsRow>
       ) : null}
       {presets.length > 1 ? (
-        <SettingsRow label={t("orchestrator.presets")}>
+        <ConsoleSettingsRow visual={visual} label={t("orchestrator.presets")}>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
             {presets.map((preset) => {
               const active = state.planner === preset.planner && state.executor === preset.executor;
@@ -261,7 +280,7 @@ export const OrchestratorRows = memo(function OrchestratorRows({
               );
             })}
           </View>
-        </SettingsRow>
+        </ConsoleSettingsRow>
       ) : null}
     </>
   );
@@ -400,30 +419,42 @@ export function AccountOrchestratorDialog({
           plannerList.length || executorList.length ? (
             <View style={{ gap: space.sm }}>
               {plannerList.length ? (
-                <SettingsSelect
-                  label={t("orchestrator.planner")}
-                  value={planner}
-                  options={options(
-                    plannerList,
-                    t("orchestrator.default"),
-                    t("orchestrator.inheritRole", { model: state.planner ?? t("orchestrator.default") }),
-                  )}
-                  onValueChange={setPlanner}
-                  disabled={busy}
-                />
+                <View style={{ gap: space.xs }}>
+                  <Text style={{ ...font.small, fontWeight: "500", color: colors.foreground }}>{t("orchestrator.planner")}</Text>
+                  <ConsoleSelect
+                    inline
+                    colors={colors}
+                    modalColors={colors}
+                    title={t("orchestrator.planner")}
+                    value={planner}
+                    options={options(
+                      plannerList,
+                      t("orchestrator.default"),
+                      t("orchestrator.inheritRole", { model: state.planner ?? t("orchestrator.default") }),
+                    )}
+                    onValueChange={setPlanner}
+                    disabled={busy}
+                  />
+                </View>
               ) : null}
               {executorList.length ? (
-                <SettingsSelect
-                  label={t("orchestrator.executor")}
-                  value={executor}
-                  options={options(
-                    executorList,
-                    t("orchestrator.default"),
-                    t("orchestrator.inheritRole", { model: state.executor ?? t("orchestrator.default") }),
-                  )}
-                  onValueChange={setExecutor}
-                  disabled={busy}
-                />
+                <View style={{ gap: space.xs }}>
+                  <Text style={{ ...font.small, fontWeight: "500", color: colors.foreground }}>{t("orchestrator.executor")}</Text>
+                  <ConsoleSelect
+                    inline
+                    colors={colors}
+                    modalColors={colors}
+                    title={t("orchestrator.executor")}
+                    value={executor}
+                    options={options(
+                      executorList,
+                      t("orchestrator.default"),
+                      t("orchestrator.inheritRole", { model: state.executor ?? t("orchestrator.default") }),
+                    )}
+                    onValueChange={setExecutor}
+                    disabled={busy}
+                  />
+                </View>
               ) : null}
             </View>
           ) : (

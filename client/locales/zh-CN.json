@@ -637,5 +637,39 @@
     "workflowNamed": "工作流 · {{name}}",
     "message": "发送消息",
     "messageTo": "发消息 → {{target}}"
+  },
+  "console": {
+    "theme": "控制台主题",
+    "themeHint": "仅作用于控制台页面外观",
+    "themes": {
+      "obsidian": {
+        "name": "曜石暗夜",
+        "description": "中性深色，靛蓝强调色"
+      },
+      "slate": {
+        "name": "深海板岩",
+        "description": "蓝灰深色，蓝色强调色"
+      },
+      "graphite-teal": {
+        "name": "石墨青翠",
+        "description": "石墨深色，翡翠绿强调色"
+      },
+      "daylight": {
+        "name": "极简冷白",
+        "description": "简洁浅色，蓝色强调色"
+      },
+      "host": {
+        "name": "跟随 Paseo",
+        "description": "使用 Paseo 当前的配色"
+      }
+    },
+    "signedIn": "{{online}}/{{total}} 个账号已登录",
+    "routeAuto": "自动路由 · {{strategy}}",
+    "routeFixed": "默认 · {{label}}",
+    "strategy": {
+      "order": "优先级",
+      "quota": "最多额度",
+      "reset": "最早重置"
+    }
   }
 }

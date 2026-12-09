@@ -4,13 +4,17 @@
 
 # Antigravity Console for Paseo
 
-Multi-account management with smart auto-routing, model-aware fallback and proactive low-quota switching, quick sidebar quota popover, API cost & per-conversation analytics, artifacts browser & attachments, subagent inspection, interactive question and task cards, and Orchestrator model control for [Paseo](https://paseo.sh)'s built-in Antigravity provider.
+![Antigravity Console for Paseo](assets/hero.png)
+
+Multi-account management with smart auto-routing, model-aware fallback and proactive low-quota switching, quick sidebar quota popover, API cost & per-conversation analytics, artifacts browser & attachments, subagent inspection, interactive question and task cards, Orchestrator model control, and built-in console themes for [Paseo](https://paseo.sh)'s built-in Antigravity provider.
 
 Works across Paseo desktop, web, and mobile (iOS & Android), with English and Simplified Chinese (`zh-CN`) localization.
 
-![Usage in Antigravity Console](assets/console.png)
+![Usage dashboard in the default Follow Paseo theme](assets/console.png)
 
-![Accounts and settings](assets/accounts.png)
+![Accounts and settings, with Console theme set to Follow Paseo](assets/accounts.png)
+
+![The five console themes: Follow Paseo (default), Obsidian, Midnight Slate, Graphite Teal, and Daylight Slate](assets/themes.png)
 
 ![Artifacts browser panel](assets/artifacts.png)
 
@@ -77,6 +81,10 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 - **Context window meter & current conversation totals**
   - Shows a composer pill (`used / window · %`) and detailed popover (`Cache reads`, `New input`, `Output`, window size source, and last update time) plus **cumulative totals for the current conversation** (requests, total tokens, cache share, and estimated API cost).
 
+- **Built-in console themes**
+  - The console follows Paseo's own palette by default (**Follow Paseo**). The last row of **Settings** offers five themes: **Follow Paseo** (default, uses Paseo's active palette), **Obsidian** (neutral dark, indigo accent), **Midnight Slate** (blue-gray dark, blue accent), **Graphite Teal** (graphite dark, emerald accent), and **Daylight Slate** (clean light, blue accent).
+  - Persisted on the daemon and scoped strictly to Antigravity Console without changing Paseo's global appearance theme.
+
 ## Where to Find Everything in Paseo
 
 | Surface | Entry / Action | Purpose |
@@ -95,7 +103,7 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 
 ## Install
 
-Requires **Paseo `>=0.17.1`** and the **Antigravity CLI** (`agy` `1.5.13` or later; Orchestrator planner/executor settings require `1.5.14`) on the daemon host. Tested on macOS daemon hosts; client UI runs on macOS, web, iOS, and Android.
+Requires **Paseo daemon `>=0.19.0`** (**Paseo app `>=0.20.0`**) and the **Antigravity CLI** (`agy` `1.5.13` or later; Orchestrator planner/executor settings require `1.5.14`) on the daemon host. Tested on macOS daemon hosts; client UI runs on macOS, web, iOS, and Android.
 
 From the Paseo plugin registry (or **Settings → Plugins** inside Paseo):
 

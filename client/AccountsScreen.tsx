@@ -1,10 +1,12 @@
 import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SettingsCard, SettingsRow, SettingsSelect, SettingsSwitch, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
+  CONSOLE_THEME_IDS,
+  DEFAULT_CONSOLE_THEME,
   clearCooldownRpc,
   createAccountRpc,
   moveAccountRpc,
@@ -13,11 +15,13 @@ import {
   renameAccountRpc,
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
+  setConsoleThemeRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   signOutAccountRpc,
   type AccountSummary,
   type BackgroundRefreshMode,
+  type ConsoleThemeId,
   type DefaultAccountId,
   type FallbackStrategy,
   type OrchestratorState,
@@ -25,6 +29,7 @@ import {
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
+import { resolveConsoleTheme, type ConsoleVisualTheme } from "./consoleThemes";
 import {
   AccountAgentsDialog,
   ConfirmRemove,
@@ -41,8 +46,18 @@ import { errorMessage, messages } from "./messages";
 import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
 import { SignIn } from "./signIn";
 import { UsageSection } from "./stats";
-import { font, radius, space, tint, type Colors } from "./theme";
-import { Avatar, Button, Callout, Muted } from "./ui";
+import { font, mono, radius, space, tint, type Colors } from "./theme";
+import {
+  Avatar,
+  Button,
+  Callout,
+  ConsoleSectionHeader,
+  ConsoleSelect,
+  ConsoleSettingsCard,
+  ConsoleSettingsRow,
+  ConsoleSwitch,
+  Muted,
+} from "./ui";
 import { useAccounts } from "./useAccounts";
 
 const EMPTY_ACCOUNTS: readonly AccountSummary[] = [];
@@ -60,17 +75,65 @@ type Dialog =
   | { kind: "routingPreview" }
   | { kind: "workspaceDefaults" };
 
-function SectionTitle({ colors, title, count }: { colors: Colors; title: string; count?: number }) {
+/** One compact row: logo, title with a muted status line, then Refresh and Add. */
+function ConsoleHeader({
+  visual,
+  compact,
+  summary,
+  refreshing,
+  onRefresh,
+  onAdd,
+}: {
+  visual: ConsoleVisualTheme;
+  compact: boolean;
+  summary: string | null;
+  refreshing: boolean;
+  onRefresh(): void;
+  onAdd(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const { colors } = visual;
   return (
-    <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-      <Text style={{ ...font.heading, color: colors.foreground }}>{title}</Text>
-      {count !== undefined ? <Text style={{ ...font.small, color: colors.foregroundMuted }}>{count}</Text> : null}
+    <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? space.md : space.lg }}>
+      <Avatar colors={colors} label="A" logo={antigravityLogoSvg("header")} size={compact ? 36 : 42} />
+      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+        <Text
+          accessibilityRole="header"
+          numberOfLines={1}
+          style={{ fontSize: compact ? 18 : 20, lineHeight: compact ? 24 : 26, fontWeight: "600", color: colors.foreground }}
+        >
+          {t("title")}
+        </Text>
+        {summary ? (
+          <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
+            {summary}
+          </Text>
+        ) : null}
+      </View>
+      <Button
+        colors={colors}
+        variant="secondary"
+        icon="RefreshCw"
+        label={compact ? "" : t("refreshAll")}
+        accessibilityLabel={t("refreshAll")}
+        loading={refreshing}
+        onPress={onRefresh}
+      />
+      <Button
+        colors={colors}
+        variant="primary"
+        icon="Plus"
+        label={compact ? "" : t("add")}
+        accessibilityLabel={t("add")}
+        onPress={onAdd}
+      />
     </View>
   );
 }
 
-function AddAccountCard({ colors, onAdd }: { colors: Colors; onAdd(): void }) {
+function AddAccountCard({ visual, onAdd }: { visual: ConsoleVisualTheme; onAdd(): void }) {
   const { t } = useTranslation(messages);
+  const { colors } = visual;
   return (
     <View
       style={{
@@ -78,7 +141,7 @@ function AddAccountCard({ colors, onAdd }: { colors: Colors; onAdd(): void }) {
         minHeight: 160,
         borderWidth: 1,
         borderStyle: "dashed",
-        borderColor: colors.border,
+        borderColor: visual.borderStrong,
         borderRadius: radius.lg,
         padding: space.xl,
         alignItems: "center",
@@ -88,15 +151,15 @@ function AddAccountCard({ colors, onAdd }: { colors: Colors; onAdd(): void }) {
     >
       <View
         style={{
-          width: 44,
-          height: 44,
-          borderRadius: 22,
+          width: 40,
+          height: 40,
+          borderRadius: 20,
           alignItems: "center",
           justifyContent: "center",
-          backgroundColor: tint(colors.accent, 0.14),
+          backgroundColor: tint(colors.foreground, 0.06),
         }}
       >
-        <Icon name="UserPlus" size={20} color={colors.accent} />
+        <Icon name="UserPlus" size={18} color={colors.foregroundMuted} />
       </View>
       <Text style={{ ...font.heading, color: colors.foreground, textAlign: "center" }}>{t("empty.title")}</Text>
       <Button colors={colors} variant="primary" icon="Plus" label={t("add")} onPress={onAdd} />
@@ -106,7 +169,8 @@ function AddAccountCard({ colors, onAdd }: { colors: Colors; onAdd(): void }) {
 
 function AccountsGrid({
   accounts,
-  colors,
+  visual,
+  modalColors,
   counts,
   busy,
   compact,
@@ -122,7 +186,8 @@ function AccountsGrid({
   onAdd,
 }: {
   accounts: readonly AccountSummary[];
-  colors: Colors;
+  visual: ConsoleVisualTheme;
+  modalColors: Colors;
   counts: ReadonlyMap<string, number> | null;
   busy: Readonly<Record<string, CardAction | null>>;
   compact: boolean;
@@ -166,7 +231,8 @@ function AccountsGrid({
           >
             <AccountCard
               account={account}
-              colors={colors}
+              visual={visual}
+              modalColors={modalColors}
               count={counts ? (counts.get(account.id) ?? 0) : undefined}
               now={now}
               busy={busy[account.id] ?? null}
@@ -187,7 +253,7 @@ function AccountsGrid({
       })}
       {showAddTile ? (
         <View style={{ width: cardWidth || "100%", alignSelf: "stretch" }}>
-          <AddAccountCard colors={colors} onAdd={onAdd} />
+          <AddAccountCard visual={visual} onAdd={onAdd} />
         </View>
       ) : null}
     </View>
@@ -250,6 +316,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const setDefault = useRpc(setDefaultAccountRpc);
   const setFallback = useRpc(setFallbackRpc);
   const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
+  const saveConsoleTheme = useRpc(setConsoleThemeRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -260,6 +327,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   >({});
   const [width, setWidth] = useState(0);
   const dialogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The picked theme paints at once; the daemon's copy catches up, and a failed save falls back to it.
+  const [optimisticTheme, setOptimisticTheme] = useState<ConsoleThemeId | null>(null);
+  const themeRequest = useRef(0);
+  const visual = resolveConsoleTheme(optimisticTheme ?? data?.consoleTheme ?? DEFAULT_CONSOLE_THEME, colors);
+  const canvas = visual.colors;
 
   useEffect(() => {
     return () => {
@@ -276,6 +348,22 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
     setOpenMenuId((current) => (current === accountId ? null : accountId));
   }, []);
   const handleAddDialog = useCallback(() => setDialog({ kind: "add" }), []);
+  const changeTheme = useCallback(
+    (theme: ConsoleThemeId) => {
+      const request = ++themeRequest.current;
+      setOptimisticTheme(theme);
+      void saveConsoleTheme({ theme })
+        .then((state) => {
+          accept(state);
+          if (themeRequest.current === request) setOptimisticTheme(null);
+        })
+        .catch((reason: unknown) => {
+          if (themeRequest.current === request) setOptimisticTheme(null);
+          toast.error(errorMessage(reason));
+        });
+    },
+    [saveConsoleTheme, accept, toast],
+  );
 
   const compact = layout.compact || (width > 0 && width < 560);
   const useModalMenu = compact || Platform.OS !== "web";
@@ -388,10 +476,25 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   );
   // An odd number of cards leaves room for the add tile beside the last one.
   const showAddTile = data !== undefined && (profiles.length === 0 || (columns === 2 && data.accounts.length % 2 === 1));
+  const online = data?.accounts.filter((account) => account.usable && account.status === "signed-in").length ?? 0;
+  const route = data
+    ? data.defaultAccountId === AUTO_ACCOUNT_ID
+      ? t("console.routeAuto", { strategy: t(`console.strategy.${data.fallback.strategy}`) })
+      : fallback
+        ? t("console.routeFixed", { label: displayLabel(fallback.label, t, fallback.kind) })
+        : null
+    : null;
+  const summary = data
+    ? [t("console.signedIn", { online, total: data.accounts.length }), route].filter(Boolean).join(" · ")
+    : null;
 
   return (
-    <View style={{ flex: 1, backgroundColor: colors.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
-      <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding, alignItems: "center" }}>
+    <View style={{ flex: 1, backgroundColor: canvas.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
+      <ScrollView
+        keyboardShouldPersistTaps="handled"
+        indicatorStyle={visual.isDark ? "white" : "black"}
+        contentContainerStyle={{ padding, alignItems: "center" }}
+      >
         {openMenuId && !useModalMenu ? (
           <Pressable
             accessibilityRole="button"
@@ -419,58 +522,39 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 15 }}
             />
           ) : null}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? space.md : space.lg }}>
-            <Avatar colors={colors} label="A" logo={antigravityLogoSvg("header")} size={compact ? 38 : 48} />
-            <Text
-              accessibilityRole="header"
-              numberOfLines={1}
-              style={{ ...font.title, fontSize: compact ? 19 : font.title.fontSize, color: colors.foreground, flex: 1 }}
-            >
-              {t("title")}
-            </Text>
-            <Button
-              colors={colors}
-              variant="secondary"
-              icon="RefreshCw"
-              label={compact ? "" : t("refreshAll")}
-              accessibilityLabel={t("refreshAll")}
-              loading={refreshingAll || Boolean(data?.refreshing)}
-              onPress={() => {
-                setOpenMenuId(null);
-                setRefreshingAll(true);
-                void cache.invalidateQueries({ queryKey: ["antigravity-accounts", "stats"] });
-                void refresh({ async: true })
-                  .then(accept)
-                  .catch((reason: unknown) => toast.error(errorMessage(reason)))
-                  .finally(() => setRefreshingAll(false));
-              }}
-            />
-            <Button
-              colors={colors}
-              variant="primary"
-              icon="Plus"
-              label={compact ? "" : t("add")}
-              accessibilityLabel={t("add")}
-              onPress={() => {
-                setOpenMenuId(null);
-                setDialog({ kind: "add" });
-              }}
-            />
-          </View>
+          <ConsoleHeader
+            visual={visual}
+            compact={compact}
+            summary={summary}
+            refreshing={refreshingAll || Boolean(data?.refreshing)}
+            onRefresh={() => {
+              setOpenMenuId(null);
+              setRefreshingAll(true);
+              void cache.invalidateQueries({ queryKey: ["antigravity-accounts", "stats"] });
+              void refresh({ async: true })
+                .then(accept)
+                .catch((reason: unknown) => toast.error(errorMessage(reason)))
+                .finally(() => setRefreshingAll(false));
+            }}
+            onAdd={() => {
+              setOpenMenuId(null);
+              setDialog({ kind: "add" });
+            }}
+          />
 
           {error ? (
             <Callout
-              colors={colors}
+              colors={canvas}
               tone="danger"
               icon="CircleAlert"
               title={error.message}
-              action={<Button colors={colors} size="sm" label={t("retry")} onPress={() => void refetch()} />}
+              action={<Button colors={canvas} size="sm" label={t("retry")} onPress={() => void refetch()} />}
             />
           ) : null}
           {data && data.problems.length > 0 ? (
-            <Callout colors={colors} tone="warning" icon="TriangleAlert" title={t("hostProblems")}>
+            <Callout colors={canvas} tone="warning" icon="TriangleAlert" title={t("hostProblems")}>
               {data.problems.map((problem) => (
-                <Muted key={problem} colors={colors}>
+                <Muted key={problem} colors={canvas}>
                   {problem}
                 </Muted>
               ))}
@@ -479,7 +563,8 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
 
           {contentWidth > 0 ? (
             <UsageSection
-              colors={colors}
+              visual={visual}
+              modalColors={colors}
               width={contentWidth}
               compact={compact}
               accounts={data?.accounts ?? EMPTY_ACCOUNTS}
@@ -490,8 +575,8 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
 
           {!data && !error ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingVertical: space.xl, alignSelf: "center" }}>
-              <ActivityIndicator color={colors.accent} />
-              <Muted colors={colors}>{t("loading")}</Muted>
+              <ActivityIndicator color={canvas.accent} />
+              <Muted colors={canvas}>{t("loading")}</Muted>
             </View>
           ) : null}
 
@@ -505,10 +590,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 50 }}
                 />
               ) : null}
-              <SectionTitle colors={colors} title={t("accountsHeading")} count={data.accounts.length} />
+              <ConsoleSectionHeader visual={visual} title={t("accountsHeading")} count={data.accounts.length} />
               <AccountsGrid
                 accounts={data.accounts}
-                colors={colors}
+                visual={visual}
+                modalColors={colors}
                 counts={counts}
                 busy={busy}
                 compact={compact}
@@ -528,9 +614,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
 
           {data ? (
             <View style={{ gap: space.md }}>
-              <SectionTitle colors={colors} title={t("settingsHeading")} />
-              <SettingsCard>
-                <SettingsSelect
+              <ConsoleSectionHeader visual={visual} title={t("settingsHeading")} />
+              <ConsoleSettingsCard visual={visual}>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  first
                   label={t("overview.default")}
                   hint={
                     data.defaultAccountId === AUTO_ACCOUNT_ID
@@ -541,91 +629,128 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                         : t("auto.noEligible")
                       : undefined
                   }
-                  value={data.defaultAccountId}
-                  options={[
-                    { value: AUTO_ACCOUNT_ID, label: t("auto.option") },
-                    ...data.accounts
-                      .filter((account) => account.usable || account.id === data.defaultAccountId)
-                      .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) })),
-                  ]}
-                  onValueChange={(accountId) => {
-                    void setDefault({ accountId: accountId as DefaultAccountId })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsSwitch
-                  label={t("settings.fallback")}
-                  value={data.fallback.enabled}
-                  onValueChange={(enabled) => {
-                    void setFallback({ enabled })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsSelect
-                  label={t("settings.retries")}
-                  disabled={!data.fallback.enabled}
-                  value={String(data.fallback.retries)}
-                  options={[0, 1, 2, 3].map((count) => ({
-                    value: String(count),
-                    label: count === 0 ? t("settings.retryNone") : t("settings.retryCount", { count }),
-                  }))}
-                  onValueChange={(value) => {
-                    void setFallback({ retries: Number(value) })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsSelect
+                >
+                  <ConsoleSelect<string>
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("overview.default")}
+                    value={data.defaultAccountId}
+                    options={[
+                      { value: AUTO_ACCOUNT_ID, label: t("auto.option") },
+                      ...data.accounts
+                        .filter((account) => account.usable || account.id === data.defaultAccountId)
+                        .map((account) => ({ value: account.id, label: displayLabel(account.label, t, account.kind) })),
+                    ]}
+                    onValueChange={(accountId) => {
+                      void setDefault({ accountId: accountId as DefaultAccountId })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow visual={visual} label={t("settings.fallback")}>
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.fallback")}
+                    value={data.fallback.enabled}
+                    onValueChange={(enabled) => {
+                      void setFallback({ enabled })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow visual={visual} label={t("settings.retries")} disabled={!data.fallback.enabled}>
+                  <ConsoleSelect
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("settings.retries")}
+                    disabled={!data.fallback.enabled}
+                    value={String(data.fallback.retries)}
+                    options={[0, 1, 2, 3].map((count) => ({
+                      value: String(count),
+                      label: count === 0 ? t("settings.retryNone") : t("settings.retryCount", { count }),
+                    }))}
+                    onValueChange={(value) => {
+                      void setFallback({ retries: Number(value) })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
                   label={t("settings.strategy")}
                   disabled={!data.fallback.enabled && data.defaultAccountId !== AUTO_ACCOUNT_ID}
-                  value={data.fallback.strategy}
-                  options={[
-                    { value: "order", label: t("settings.strategyOrder") },
-                    { value: "quota", label: t("settings.strategyQuota") },
-                    { value: "reset", label: t("settings.strategyReset") },
-                  ]}
-                  onValueChange={(value) => {
-                    void setFallback({ strategy: value as FallbackStrategy })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsSelect
+                >
+                  <ConsoleSelect<FallbackStrategy>
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("settings.strategy")}
+                    disabled={!data.fallback.enabled && data.defaultAccountId !== AUTO_ACCOUNT_ID}
+                    value={data.fallback.strategy}
+                    options={[
+                      { value: "order", label: t("settings.strategyOrder") },
+                      { value: "quota", label: t("settings.strategyQuota") },
+                      { value: "reset", label: t("settings.strategyReset") },
+                    ]}
+                    onValueChange={(strategy) => {
+                      void setFallback({ strategy })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
                   label={t("settings.preemptive")}
                   hint={t("settings.preemptiveHint")}
                   disabled={!data.fallback.enabled}
-                  value={String(data.fallback.preemptiveThreshold)}
-                  options={[
-                    { value: "0", label: t("settings.preemptiveOff") },
-                    { value: "0.05", label: t("settings.preemptivePct", { pct: 5 }) },
-                    { value: "0.1", label: t("settings.preemptivePct", { pct: 10 }) },
-                    { value: "0.15", label: t("settings.preemptivePct", { pct: 15 }) },
-                    { value: "0.2", label: t("settings.preemptivePct", { pct: 20 }) },
-                  ]}
-                  onValueChange={(value) => {
-                    void setFallback({ preemptiveThreshold: Number(value) })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsSelect
+                >
+                  <ConsoleSelect
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("settings.preemptive")}
+                    disabled={!data.fallback.enabled}
+                    value={String(data.fallback.preemptiveThreshold)}
+                    options={[
+                      { value: "0", label: t("settings.preemptiveOff") },
+                      { value: "0.05", label: t("settings.preemptivePct", { pct: 5 }) },
+                      { value: "0.1", label: t("settings.preemptivePct", { pct: 10 }) },
+                      { value: "0.15", label: t("settings.preemptivePct", { pct: 15 }) },
+                      { value: "0.2", label: t("settings.preemptivePct", { pct: 20 }) },
+                    ]}
+                    onValueChange={(value) => {
+                      void setFallback({ preemptiveThreshold: Number(value) })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
                   label={t("settings.backgroundRefresh")}
                   hint={t("settings.backgroundRefreshHint")}
-                  value={data.backgroundRefresh}
-                  options={[
-                    { value: "all", label: t("settings.backgroundRefreshAll") },
-                    { value: "active", label: t("settings.backgroundRefreshActive") },
-                    { value: "manual", label: t("settings.backgroundRefreshManual") },
-                  ]}
-                  onValueChange={(value) => {
-                    void setBackgroundRefresh({ mode: value as BackgroundRefreshMode })
-                      .then(accept)
-                      .catch((reason: unknown) => toast.error(errorMessage(reason)));
-                  }}
-                />
-                <SettingsRow
+                >
+                  <ConsoleSelect<BackgroundRefreshMode>
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("settings.backgroundRefresh")}
+                    value={data.backgroundRefresh}
+                    options={[
+                      { value: "all", label: t("settings.backgroundRefreshAll") },
+                      { value: "active", label: t("settings.backgroundRefreshActive") },
+                      { value: "manual", label: t("settings.backgroundRefreshManual") },
+                    ]}
+                    onValueChange={(mode) => {
+                      void setBackgroundRefresh({ mode })
+                        .then(accept)
+                        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
                   label={t("workspaceDefaults.row")}
                   hint={
                     Object.keys(data.workspaceDefaults ?? {}).length > 0
@@ -636,34 +761,48 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   }
                 >
                   <Button
-                    colors={colors}
+                    colors={canvas}
                     size="sm"
                     variant="secondary"
                     icon="FolderCog"
                     label={t("workspaceDefaults.manage")}
                     onPress={() => setDialog({ kind: "workspaceDefaults" })}
                   />
-                </SettingsRow>
-                <SettingsRow label={t("routing.previewRow")} hint={t("routing.previewRowHint")}>
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow visual={visual} label={t("routing.previewRow")} hint={t("routing.previewRowHint")}>
                   <Button
-                    colors={colors}
+                    colors={canvas}
                     size="sm"
                     variant="secondary"
                     icon="GitBranch"
                     label={t("routing.previewButton")}
                     onPress={() => setDialog({ kind: "routingPreview" })}
                   />
-                </SettingsRow>
-                <OrchestratorRows colors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
-                <SettingsRow label={t("overview.cli")} hint={data.agyPath ?? undefined}>
-                  <Text style={{ ...font.small, color: data.agyPath ? colors.foreground : colors.statusWarning }}>
+                </ConsoleSettingsRow>
+                <OrchestratorRows visual={visual} modalColors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
+                <ConsoleSettingsRow visual={visual} label={t("overview.cli")} hint={data.agyPath ?? undefined}>
+                  <Text style={{ ...font.small, fontFamily: mono, color: data.agyPath ? canvas.foreground : canvas.statusWarning }}>
                     {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
                   </Text>
-                </SettingsRow>
-              </SettingsCard>
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow visual={visual} label={t("console.theme")} hint={t("console.themeHint")}>
+                  <ConsoleSelect<ConsoleThemeId>
+                    colors={canvas}
+                    modalColors={colors}
+                    title={t("console.theme")}
+                    value={visual.id}
+                    options={CONSOLE_THEME_IDS.map((id) => ({
+                      value: id,
+                      label: t(`console.themes.${id}.name`),
+                      description: t(`console.themes.${id}.description`),
+                    }))}
+                    onValueChange={changeTheme}
+                  />
+                </ConsoleSettingsRow>
+              </ConsoleSettingsCard>
               {defaultUnavailable && fallback ? (
                 <Callout
-                  colors={colors}
+                  colors={canvas}
                   tone="warning"
                   icon="TriangleAlert"
                   title={t("overview.defaultUnavailable", { label: displayLabel(fallback.label, t, fallback.kind) })}

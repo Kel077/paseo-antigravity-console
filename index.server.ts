@@ -29,6 +29,7 @@ import {
   searchArtifactsAttachmentRpc,
   setAccountOptionsRpc,
   setBackgroundRefreshRpc,
+  setConsoleThemeRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
   setOrchestratorRpc,
@@ -273,6 +274,12 @@ export default function contribute(server: PluginServerContext) {
       }
     }
     return state;
+  });
+
+  server.handle(setConsoleThemeRpc, async ({ theme }) => {
+    await ready;
+    await service.setConsoleTheme(theme);
+    return accountState();
   });
 
   server.handle(setDefaultAccountRpc, async ({ accountId }) => {

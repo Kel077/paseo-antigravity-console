@@ -637,5 +637,39 @@
     "workflowNamed": "Workflow · {{name}}",
     "message": "Send message",
     "messageTo": "Message → {{target}}"
+  },
+  "console": {
+    "theme": "Console theme",
+    "themeHint": "Applies to this console view only",
+    "themes": {
+      "obsidian": {
+        "name": "Obsidian",
+        "description": "Neutral dark, indigo accent"
+      },
+      "slate": {
+        "name": "Midnight Slate",
+        "description": "Blue-gray dark, blue accent"
+      },
+      "graphite-teal": {
+        "name": "Graphite Teal",
+        "description": "Graphite dark, emerald accent"
+      },
+      "daylight": {
+        "name": "Daylight Slate",
+        "description": "Clean light, blue accent"
+      },
+      "host": {
+        "name": "Follow Paseo",
+        "description": "Uses Paseo's current colors"
+      }
+    },
+    "signedIn": "{{online}} of {{total}} signed in",
+    "routeAuto": "Auto routing · {{strategy}}",
+    "routeFixed": "Default · {{label}}",
+    "strategy": {
+      "order": "Priority",
+      "quota": "Most quota",
+      "reset": "Soonest reset"
+    }
   }
 }

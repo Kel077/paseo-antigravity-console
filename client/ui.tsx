@@ -1,8 +1,9 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
-import type { ReactNode } from "react";
+import { Icon, Modal } from "@getpaseo/plugin/client/ui";
+import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import type { ConsoleVisualTheme } from "./consoleThemes";
 import { upper } from "./format";
-import { font, radius, space, tint, toneColor, type Colors, type Tone } from "./theme";
+import { font, radius, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 
@@ -351,4 +352,330 @@ export function Divider({ colors }: { colors: Colors }) {
 
 export function Muted({ colors, children, small = false }: { colors: Colors; children: ReactNode; small?: boolean }) {
   return <Text style={{ ...(small ? font.caption : font.small), color: colors.foregroundMuted }}>{children}</Text>;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Console canvas primitives. Everything below paints with a ConsoleVisualTheme: flat surfaces,
+// hairline borders, one accent; light themes add a faint physical shadow under cards.
+
+/** The theme's card shadow, or nothing on dark themes. */
+export function consoleShadow(visual: ConsoleVisualTheme): ViewStyle | null {
+  const shadow = visual.cardShadow;
+  return shadow
+    ? { shadowColor: shadow.color, shadowOpacity: shadow.opacity, shadowRadius: shadow.radius, shadowOffset: { width: 0, height: shadow.offsetY } }
+    : null;
+}
+
+/** A console panel: raised surface, 1px hairline, 12px corners. */
+export function ConsoleCard({
+  visual,
+  children,
+  style,
+}: {
+  visual: ConsoleVisualTheme;
+  children: ReactNode;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const { colors } = visual;
+  return (
+    <View
+      style={[
+        {
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderRadius: radius.lg,
+          backgroundColor: colors.surface1,
+          ...consoleShadow(visual),
+        },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
+}
+
+/** A plain rounded meter; the tone carries severity (accent, warning, danger) over a faint neutral track. */
+export function ConsoleBar({
+  visual,
+  fraction,
+  tone,
+  height = 6,
+}: {
+  visual: ConsoleVisualTheme;
+  fraction: number;
+  tone: Tone;
+  height?: number;
+}) {
+  const { colors } = visual;
+  const width = `${Math.max(0, Math.min(1, fraction)) * 100}%` as const;
+  return (
+    <View style={{ height, borderRadius: height / 2, backgroundColor: tint(colors.foreground, 0.08), overflow: "hidden" }}>
+      <View style={{ height, width, borderRadius: height / 2, backgroundColor: toneColor(colors, tone) }} />
+    </View>
+  );
+}
+
+/** Section heading: the title, an optional muted count, and an optional control on the right. */
+export function ConsoleSectionHeader({
+  visual,
+  title,
+  count,
+  right,
+}: {
+  visual: ConsoleVisualTheme;
+  title: string;
+  count?: number;
+  right?: ReactNode;
+}) {
+  const { colors } = visual;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: space.md, rowGap: space.sm }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexGrow: 1, flexShrink: 1 }}>
+        <Text accessibilityRole="header" numberOfLines={1} style={{ ...font.heading, color: colors.foreground, flexShrink: 1 }}>
+          {title}
+        </Text>
+        {count !== undefined ? (
+          <View
+            style={{
+              minWidth: 20,
+              height: 20,
+              paddingHorizontal: 6,
+              borderRadius: radius.pill,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: tint(colors.foreground, 0.07),
+            }}
+          >
+            <Text style={{ ...font.caption, ...tabular, fontWeight: "500", color: colors.foregroundMuted }}>{count}</Text>
+          </View>
+        ) : null}
+      </View>
+      {right}
+    </View>
+  );
+}
+
+/** The console's own settings panel; the host's settings card follows Paseo's theme, not the console's. */
+export function ConsoleSettingsCard({ visual, children }: { visual: ConsoleVisualTheme; children: ReactNode }) {
+  return <ConsoleCard visual={visual}>{children}</ConsoleCard>;
+}
+
+export function ConsoleSettingsRow({
+  visual,
+  label,
+  hint,
+  first = false,
+  disabled = false,
+  children,
+}: {
+  visual: ConsoleVisualTheme;
+  label: string;
+  hint?: string;
+  /** The first row draws no separator above it. */
+  first?: boolean;
+  disabled?: boolean;
+  children?: ReactNode;
+}) {
+  const { colors } = visual;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        columnGap: space.lg,
+        rowGap: space.sm,
+        minHeight: 56,
+        paddingHorizontal: space.lg,
+        paddingVertical: space.md,
+        borderTopWidth: first ? 0 : 1,
+        borderTopColor: colors.border,
+      }}
+    >
+      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 220, minWidth: 0, gap: 2, opacity: disabled ? 0.5 : 1 }}>
+        <Text style={{ ...font.body, fontWeight: "500", color: colors.foreground }}>{label}</Text>
+        {hint ? (
+          <Text selectable style={{ ...font.caption, color: colors.foregroundMuted }}>
+            {hint}
+          </Text>
+        ) : null}
+      </View>
+      {children ? <View style={{ marginLeft: "auto", maxWidth: "100%", flexShrink: 1, alignItems: "flex-end" }}>{children}</View> : null}
+    </View>
+  );
+}
+
+export function ConsoleSwitch({
+  visual,
+  label,
+  value,
+  disabled = false,
+  onValueChange,
+}: {
+  visual: ConsoleVisualTheme;
+  /** Accessible name; the visible label sits in the row. */
+  label: string;
+  value: boolean;
+  disabled?: boolean;
+  onValueChange(next: boolean): void;
+}) {
+  const { colors } = visual;
+  const knob = 16;
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      hitSlop={8}
+      onPress={() => onValueChange(!value)}
+      style={(state) => ({
+        width: 36,
+        height: 20,
+        padding: 2,
+        justifyContent: "center",
+        borderRadius: 10,
+        backgroundColor: value ? colors.accent : visual.borderStrong,
+        opacity: disabled ? 0.45 : (state as PressState).hovered ? 0.88 : 1,
+      })}
+    >
+      <View
+        style={{
+          alignSelf: value ? "flex-end" : "flex-start",
+          width: knob,
+          height: knob,
+          borderRadius: knob / 2,
+          backgroundColor: value ? colors.accentForeground : "#FFFFFF",
+          ...(visual.isDark ? null : { shadowColor: "#0F172A", shadowOpacity: 0.18, shadowRadius: 2, shadowOffset: { width: 0, height: 1 } }),
+        }}
+      />
+    </Pressable>
+  );
+}
+
+export interface ConsoleSelectOption<Value extends string> {
+  value: Value;
+  label: string;
+  description?: string;
+}
+
+/**
+ * A compact dropdown. The trigger paints with `colors`; the option list opens in the host's Modal and
+ * paints with `modalColors`, so it stays readable whatever theme Paseo uses. `inline` lists the
+ * options under the trigger instead, for pickers that already live inside a Modal.
+ */
+export function ConsoleSelect<Value extends string>({
+  colors,
+  modalColors,
+  title,
+  value,
+  options,
+  disabled = false,
+  inline = false,
+  onValueChange,
+}: {
+  colors: Colors;
+  modalColors: Colors;
+  /** Modal title and accessible name. */
+  title: string;
+  value: Value;
+  options: ReadonlyArray<ConsoleSelectOption<Value>>;
+  disabled?: boolean;
+  inline?: boolean;
+  onValueChange(next: Value): void;
+}) {
+  const [open, setOpen] = useState(false);
+  // A value the options no longer offer (a model that left the catalog) still shows as itself.
+  const current = options.find((option) => option.value === value)?.label ?? value;
+  const pick = (next: Value) => {
+    setOpen(false);
+    if (next !== value) onValueChange(next);
+  };
+  const list = (palette: Colors) =>
+    options.map((option) => {
+      const selected = option.value === value;
+      return (
+        <Pressable
+          key={option.value}
+          accessibilityRole="button"
+          accessibilityState={{ selected }}
+          onPress={() => pick(option.value)}
+          style={(state) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: space.sm,
+            minHeight: 44,
+            paddingHorizontal: space.md,
+            paddingVertical: space.xs,
+            borderRadius: radius.md,
+            backgroundColor: selected
+              ? tint(palette.accent, 0.12)
+              : state.pressed || (state as PressState).hovered
+                ? tint(palette.foreground, 0.06)
+                : "transparent",
+          })}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text style={{ ...font.body, fontWeight: selected ? "600" : "400", color: palette.foreground }}>{option.label}</Text>
+            {option.description ? (
+              <Text style={{ ...font.caption, color: palette.foregroundMuted }}>{option.description}</Text>
+            ) : null}
+          </View>
+          {selected ? <Icon name="Check" size={16} color={palette.accent} /> : null}
+        </Pressable>
+      );
+    });
+  return (
+    <View style={{ maxWidth: "100%" }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${title}: ${current}`}
+        accessibilityState={{ expanded: open, disabled }}
+        disabled={disabled}
+        onPress={() => setOpen((shown) => !shown)}
+        style={(state) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: space.sm,
+          minHeight: 32,
+          maxWidth: "100%",
+          paddingHorizontal: space.md,
+          borderRadius: radius.md,
+          borderWidth: 1,
+          borderColor: open || (state as PressState).hovered ? tint(colors.foreground, 0.22) : colors.border,
+          backgroundColor: colors.surface2,
+          opacity: disabled ? 0.45 : 1,
+        })}
+      >
+        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "500", color: colors.foreground, flexShrink: 1 }}>
+          {current}
+        </Text>
+        <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
+      </Pressable>
+      {open && inline ? (
+        <View
+          style={{
+            marginTop: space.xs,
+            padding: space.xs,
+            gap: 2,
+            borderRadius: radius.md,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+          }}
+        >
+          {list(colors)}
+        </View>
+      ) : null}
+      {open && !inline ? (
+        <Modal open title={title} onOpenChange={setOpen}>
+          <Modal.Content>
+            <View style={{ gap: 2 }}>{list(modalColors)}</View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </View>
+  );
 }

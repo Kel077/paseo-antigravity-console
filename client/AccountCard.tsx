@@ -10,13 +10,14 @@ import {
   type QuotaGroup,
   type WeeklyPoolEstimate,
 } from "../shared/contracts";
+import type { ConsoleVisualTheme } from "./consoleThemes";
 import { approxUsd, percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityBrandLogoSvg } from "./logo";
 import { messages } from "./messages";
 import { isBucketResetExpired } from "./quota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
-import { Avatar, Badge, Bar, Button, Callout, Card, Divider, hueFor, IconButton, Muted } from "./ui";
+import { Avatar, Badge, Button, Callout, Card, ConsoleBar, ConsoleCard, Divider, hueFor, IconButton, Muted } from "./ui";
 
 export type CardAction =
   | "refresh"
@@ -58,14 +59,14 @@ function windowName(bucket: QuotaBucket, siblings: readonly QuotaBucket[], named
 }
 
 function Meter({
-  colors,
+  visual,
   bucket,
   label,
   now,
   locale,
   estimate,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   bucket: QuotaBucket | null;
   label: string;
   now: number;
@@ -73,6 +74,7 @@ function Meter({
   estimate?: WeeklyPoolEstimate | null;
 }) {
   const { t } = useTranslation(messages);
+  const colors = visual.colors;
   // An empty slot keeps a lone meter at half width, so groups line up across cards.
   if (!bucket) return <View style={{ flex: 1 }} />;
   const expired = isBucketResetExpired(bucket, now);
@@ -110,9 +112,9 @@ function Meter({
           {bucket.disabled ? t("off") : expired ? t("resetting") : fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
+      <ConsoleBar visual={visual} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
       {/* Always one line tall, so cards with and without reset times line up. */}
-      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
         {valueText ? (resetText ? t("resetWithValue", { reset: resetText, value: valueText }) : valueText) : (resetText ?? "\u00a0")}
       </Text>
     </View>
@@ -120,14 +122,14 @@ function Meter({
 }
 
 function QuotaGroupView({
-  colors,
+  visual,
   group,
   now,
   locale,
   compact,
   weeklyEstimates,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   group: QuotaGroup;
   now: number;
   locale: string;
@@ -148,13 +150,13 @@ function QuotaGroupView({
   };
   return (
     <View style={{ gap: space.sm }}>
-      <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted }}>
+      <Text numberOfLines={1} style={{ ...font.overline, color: visual.colors.foregroundMuted }}>
         {upper(group.name, locale)}
       </Text>
       {rows.map(([left, right]) => (
         <View key={left.id} style={{ flexDirection: "row", gap: compact ? space.lg : space.xl }}>
-          <Meter colors={colors} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />
-          <Meter colors={colors} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} estimate={estimateFor(right)} />
+          <Meter visual={visual} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />
+          <Meter visual={visual} bucket={right} label={right ? windowName(right, group.buckets, t) : ""} now={now} locale={locale} estimate={estimateFor(right)} />
         </View>
       ))}
     </View>
@@ -162,14 +164,16 @@ function QuotaGroupView({
 }
 
 function Menu({
-  colors,
+  visual,
+  modalColors,
   title,
   useModal,
   items,
   onClose,
   onSelect,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
+  modalColors: Colors;
   title: string;
   useModal: boolean;
   items: Array<{ id: CardAction; label: string; icon: string; danger?: boolean }>;
@@ -177,6 +181,7 @@ function Menu({
   onSelect(action: CardAction): void;
 }) {
   if (useModal) {
+    const colors = modalColors;
     return (
       <Modal open title={title} onOpenChange={(open) => { if (!open) onClose(); }}>
         <Modal.Content>
@@ -207,11 +212,24 @@ function Menu({
       </Modal>
     );
   }
+  const colors = visual.colors;
   return (
     <Card
       colors={colors}
       elevated
-      style={{ position: "absolute", top: 44, right: space.md, minWidth: 220, padding: space.xs, zIndex: 20, backgroundColor: colors.surface0 }}
+      style={{
+        position: "absolute",
+        top: 44,
+        right: space.md,
+        minWidth: 220,
+        padding: space.xs,
+        zIndex: 20,
+        borderRadius: radius.md + 2,
+        borderColor: visual.borderStrong,
+        backgroundColor: colors.surface2,
+        shadowColor: "#000000",
+        shadowOpacity: visual.isDark ? 0.4 : 0.1,
+      }}
     >
       {items.map((item) => (
         <Pressable
@@ -239,7 +257,8 @@ function Menu({
 
 export const AccountCard = memo(function AccountCard({
   account,
-  colors,
+  visual,
+  modalColors,
   count,
   now,
   busy,
@@ -252,7 +271,9 @@ export const AccountCard = memo(function AccountCard({
   onAction,
 }: {
   account: AccountSummary;
-  colors: Colors;
+  visual: ConsoleVisualTheme;
+  /** The host's colors, for the menu shown in its Modal. */
+  modalColors: Colors;
   count: number | undefined;
   now: number;
   busy: CardAction | null;
@@ -265,6 +286,7 @@ export const AccountCard = memo(function AccountCard({
   onAction(account: AccountSummary, action: CardAction): void;
 }) {
   const { t, locale } = useTranslation(messages);
+  const colors = visual.colors;
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
   const tone = statusTone(account);
@@ -313,7 +335,15 @@ export const AccountCard = memo(function AccountCard({
 
   const useModalMenu = compact || Platform.OS !== "web";
   return (
-    <Card colors={colors} style={{ flexGrow: 1, zIndex: menuOpen && !useModalMenu ? 30 : 0, overflow: "visible" }}>
+    <ConsoleCard
+      visual={visual}
+      style={{
+        flexGrow: 1,
+        zIndex: menuOpen && !useModalMenu ? 30 : 0,
+        overflow: "visible",
+        ...(account.isDefaultForNewAgents ? { borderColor: tint(colors.accent, 0.35) } : null),
+      }}
+    >
       <View style={{ flexGrow: 1, padding: space.lg, gap: space.md }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
           <Avatar
@@ -440,7 +470,15 @@ export const AccountCard = memo(function AccountCard({
             ) : (
               <View style={{ gap: space.lg }}>
                 {account.quota.map((group) => (
-                  <QuotaGroupView key={group.name} colors={colors} group={group} now={now} locale={locale} compact={compact} weeklyEstimates={weeklyEstimates} />
+                  <QuotaGroupView
+                    key={group.name}
+                    visual={visual}
+                    group={group}
+                    now={now}
+                    locale={locale}
+                    compact={compact}
+                    weeklyEstimates={weeklyEstimates}
+                  />
                 ))}
               </View>
             )}
@@ -478,7 +516,8 @@ export const AccountCard = memo(function AccountCard({
       ) : null}
       {menuOpen ? (
         <Menu
-          colors={colors}
+          visual={visual}
+          modalColors={modalColors}
           title={name}
           useModal={useModalMenu}
           items={menuItems}
@@ -486,6 +525,6 @@ export const AccountCard = memo(function AccountCard({
           onSelect={triggerAction}
         />
       ) : null}
-    </Card>
+    </ConsoleCard>
   );
 });

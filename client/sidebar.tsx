@@ -30,11 +30,17 @@ const FONT_SIZE = 12;
 const ICON_SIZE = 14;
 const SIDEBAR_LOGO = { svg: antigravityBrandMark };
 
-// Host PluginPopoverSurface adds 24px horizontal padding + 2px border and clamps outer width to [280, 420].
-const POPOVER_CHROME_X = 26;
-const POPOVER_MIN_INNER = 254;
-const POPOVER_MAX_INNER = 394;
-const POPOVER_FALLBACK_INNER = 310;
+// Host PluginPopoverSurface is a raw canvas: 0px outer padding + 2px border, outer width clamped to [280, 420].
+const POPOVER_CHROME_X = 2;
+const POPOVER_MIN_INNER = 278;
+const POPOVER_MAX_INNER = 418;
+const POPOVER_FALLBACK_INNER = 334;
+
+export function quotaPopoverWidth(rowWidth: number): number {
+  return rowWidth > 0
+    ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
+    : POPOVER_FALLBACK_INNER;
+}
 
 let measuredRowWidth = 0;
 const rowWidthListeners = new Set<() => void>();
@@ -355,8 +361,16 @@ function QuotaOverview({
     />
   ));
 
+  const scrollable = !sheet && !(error && accounts.length === 0) && accounts.length > 0;
   return (
-    <View style={{ width, gap: space.sm }}>
+    <View
+      style={{
+        width,
+        gap: space.sm,
+        ...(sheet ? {} : { padding: space.md }),
+        ...(scrollable ? { flex: 1, minHeight: 0 } : {}),
+      }}
+    >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs + 2 }}>
         {sheet ? null : (
           <>
@@ -445,7 +459,7 @@ function QuotaOverview({
       ) : sheet ? (
         <View style={{ gap: singleAccount ? 0 : 4 }}>{rows}</View>
       ) : (
-        <ScrollView style={{ maxHeight: 320 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
           {rows}
         </ScrollView>
       )}
@@ -500,10 +514,7 @@ function QuotaOverview({
 /** Wide layouts: anchored popover sized to the sidebar row. */
 function QuotaPopover({ theme, close, openScreen }: PluginPopoverProps) {
   const rowWidth = useSyncExternalStore(subscribeSidebarRowWidth, getSidebarRowWidth);
-  const width =
-    rowWidth > 0
-      ? Math.max(POPOVER_MIN_INNER, Math.min(POPOVER_MAX_INNER, rowWidth - POPOVER_CHROME_X))
-      : POPOVER_FALLBACK_INNER;
+  const width = quotaPopoverWidth(rowWidth);
   return <QuotaOverview colors={theme.colors} sheet={false} width={width} close={close} openScreen={openScreen} />;
 }
 

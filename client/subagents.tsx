@@ -670,8 +670,17 @@ export function createSubagentViews(client: PluginClientContext) {
       if (agentId) open(agentId, workspaceId, subagentId);
     };
 
+    const hasList = !(query.isLoading && list.length === 0) && !(query.isError && list.length === 0) && list.length > 0;
+
     return (
-      <View style={{ width: layout.compact ? "100%" : 360, gap: space.sm }}>
+      <View
+        style={{
+          width: layout.compact ? "100%" : 360,
+          padding: space.md,
+          gap: space.sm,
+          ...(hasList ? { flex: 1, minHeight: 0 } : {}),
+        }}
+      >
         <View
           style={{
             flexDirection: "row",
@@ -732,7 +741,7 @@ export function createSubagentViews(client: PluginClientContext) {
             {t("subagents.empty")}
           </Text>
         ) : (
-          <ScrollView style={{ maxHeight: layout.compact ? 360 : 320 }} contentContainerStyle={{ gap: 2 }}>
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: 2 }}>
             {list.map((subagent) => {
               const color = toneColor(colors, STATE_TONE[subagent.state]);
               const activity = activityLine(subagent, t);

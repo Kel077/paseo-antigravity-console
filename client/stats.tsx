@@ -15,13 +15,14 @@ import {
   type UsageTotals,
   type WeeklyPoolEstimate,
 } from "../shared/contracts";
+import type { ConsoleVisualTheme } from "./consoleThemes";
 import { approxUsd, buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
 import { font, mono, radius, remainingTone, space, tabular, tint, type Colors } from "./theme";
-import { Badge, Bar, Button, Callout, Card, Divider, Muted } from "./ui";
+import { Badge, Button, Callout, ConsoleBar, ConsoleCard, ConsoleSectionHeader, consoleShadow, Divider, Muted } from "./ui";
 
 type PressState = { pressed: boolean; hovered?: boolean };
 type ChartMetric = "tokens" | "cost" | "requests" | "tps" | "cache" | "firstToken";
@@ -40,7 +41,11 @@ const METRIC_LABEL = {
   firstToken: "stats.firstToken",
 } as const;
 
-/** Derived figures; null where the sums cannot support them. */
+/** A plain legend swatch for one series. */
+function SeriesDot({ color, size = 8 }: { color: string; size?: number }) {
+  return <View style={{ width: size, height: size, borderRadius: size / 2, backgroundColor: color }} />;
+}
+
 function derive(totals: UsageTotals) {
   const prompt = totals.input + totals.cached;
   return {
@@ -170,21 +175,32 @@ function metricText(bin: UsageTotals, metric: ChartMetric, locale: string, t: Tr
   }
 }
 
+/** Tabs in a recessed well; the selected one sits raised on it. */
 function SegmentedControl<T extends string>({
-  colors,
+  visual,
   value,
   options,
   onChange,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   value: T;
   options: ReadonlyArray<{ value: T; label: string }>;
   onChange(next: T): void;
 }) {
+  const { colors } = visual;
   return (
     <View
       accessibilityRole="tablist"
-      style={{ flexDirection: "row", flexWrap: "wrap", padding: 2, borderRadius: radius.md, backgroundColor: tint(colors.foreground, 0.06) }}
+      style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        padding: 2,
+        gap: 2,
+        borderRadius: radius.md,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: visual.isDark ? visual.subtleSurface : colors.surface2,
+      }}
     >
       {options.map((option) => {
         const selected = option.value === value;
@@ -196,16 +212,19 @@ function SegmentedControl<T extends string>({
             onPress={() => onChange(option.value)}
             style={(state) => ({
               paddingHorizontal: space.md,
-              height: 28,
+              height: 26,
               justifyContent: "center",
               borderRadius: radius.sm,
+              borderWidth: 1,
+              borderColor: selected ? colors.border : "transparent",
               backgroundColor: selected
-                ? colors.surface0
+                ? visual.isDark
+                  ? tint(colors.foreground, 0.08)
+                  : colors.surface1
                 : (state as PressState).hovered
                   ? tint(colors.foreground, 0.05)
                   : "transparent",
-              borderWidth: selected ? 1 : 0,
-              borderColor: colors.border,
+              ...(selected ? consoleShadow(visual) : null),
             })}
           >
             <Text style={{ ...font.small, fontWeight: selected ? "600" : "400", color: selected ? colors.foreground : colors.foregroundMuted }}>
@@ -218,10 +237,21 @@ function SegmentedControl<T extends string>({
   );
 }
 
-/** Columns in the de-emphasis gray with the current bin in the accent. Zero draws nothing. */
-const MiniColumns = memo(function MiniColumns({ colors, values }: { colors: Colors; values: ReadonlyArray<number | null> }) {
+/** Neutral columns with the latest bin in the accent; the selected tile's columns all take the accent. Zero draws nothing. */
+const MiniColumns = memo(function MiniColumns({
+  visual,
+  selected,
+  values,
+}: {
+  visual: ConsoleVisualTheme;
+  selected: boolean;
+  values: ReadonlyArray<number | null>;
+}) {
+  const { colors } = visual;
   const peak = Math.max(0, ...values.map((value) => value ?? 0));
   const last = values.length - 1;
+  const column = selected ? tint(colors.accent, 0.42) : tint(colors.foreground, 0.18);
+  const latest = selected ? colors.accent : tint(colors.accent, 0.7);
   return (
     <View style={{ height: 26, flexDirection: "row", alignItems: "flex-end", gap: 2, borderBottomWidth: 1, borderBottomColor: tint(colors.foreground, 0.1) }}>
       {values.map((value, index) => (
@@ -232,7 +262,7 @@ const MiniColumns = memo(function MiniColumns({ colors, values }: { colors: Colo
                 height: Math.max(2, (value / peak) * 24),
                 borderTopLeftRadius: 2,
                 borderTopRightRadius: 2,
-                backgroundColor: index === last ? colors.accent : tint(colors.foreground, 0.2),
+                backgroundColor: index === last ? latest : column,
               }}
             />
           ) : null}
@@ -242,9 +272,9 @@ const MiniColumns = memo(function MiniColumns({ colors, values }: { colors: Colo
   );
 });
 
-/** A figure that also selects the chart's series; the selected tile carries a heavier accent edge. */
+/** A figure that also selects the chart's series; the selected tile carries an accent edge and wash. */
 const StatTile = memo(function StatTile({
-  colors,
+  visual,
   label,
   value,
   unit,
@@ -255,7 +285,7 @@ const StatTile = memo(function StatTile({
   onPress,
   children,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   label: string;
   value: string;
   unit?: string;
@@ -266,7 +296,8 @@ const StatTile = memo(function StatTile({
   onPress(): void;
   children: ReactNode;
 }) {
-  const edge = selected ? 2 : 1;
+  const { colors } = visual;
+  const edge = selected ? 1.5 : 1;
   const pad = (compact ? space.md : space.lg) - edge + 1;
   return (
     <Pressable
@@ -280,14 +311,25 @@ const StatTile = memo(function StatTile({
         gap: space.xs,
         borderRadius: radius.lg,
         borderWidth: edge,
-        borderColor: selected
-          ? colors.accent
-          : (state as PressState).hovered
-            ? tint(colors.foreground, 0.24)
-            : colors.border,
+        borderColor: selected ? colors.accent : (state as PressState).hovered ? visual.borderStrong : colors.border,
         backgroundColor: colors.surface1,
+        ...consoleShadow(visual),
       })}
     >
+      {selected ? (
+        <View
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            borderRadius: radius.lg - edge,
+            backgroundColor: tint(colors.accent, visual.isDark ? 0.06 : 0.04),
+          }}
+        />
+      ) : null}
       <Text numberOfLines={1} style={{ ...font.small, color: selected ? colors.foreground : colors.foregroundMuted }}>
         {label}
       </Text>
@@ -385,19 +427,21 @@ function windowText(stats: UsageStats, locale: string, t: Translate): string {
 }
 
 const MetricChart = memo(function MetricChart({
-  colors,
+  visual,
   stats,
   metric,
   locale,
   compact,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   stats: UsageStats;
   metric: ChartMetric;
   locale: string;
   compact: boolean;
 }) {
   const { t } = useTranslation(messages);
+  const { colors } = visual;
+  const bar = tint(colors.accent, visual.isDark ? 0.45 : 0.38);
   const [hovered, setHovered] = useState<number | null>(null);
   const [pointer, setPointer] = useState<number | null>(null);
   const [plotWidth, setPlotWidth] = useState(0);
@@ -465,7 +509,7 @@ const MetricChart = memo(function MetricChart({
           : centered;
 
   return (
-    <Card colors={colors} style={{ padding: space.lg }}>
+    <ConsoleCard visual={visual} style={{ padding: space.lg }}>
       <Pressable
         accessible={false}
         focusable={false}
@@ -523,9 +567,9 @@ const MetricChart = memo(function MetricChart({
         </View>
         <View style={{ flex: 1 }} onLayout={(event) => setPlotWidth(event.nativeEvent.layout.width)}>
           <View style={{ height: chartHeight }}>
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop, height: 1, backgroundColor: tint(colors.foreground, 0.07) }} />
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight / 2, height: 1, backgroundColor: tint(colors.foreground, 0.07) }} />
-            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight, height: 1, backgroundColor: tint(colors.foreground, 0.18) }} />
+            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
+            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight / 2, height: 1, backgroundColor: tint(colors.foreground, 0.05) }} />
+            <View style={{ position: "absolute", left: 0, right: 0, top: plotTop + plotHeight, height: 1, backgroundColor: tint(colors.foreground, 0.12) }} />
             <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: chartHeight - plotTop - plotHeight, flexDirection: "row" }}>
               {bins.map((entry, index) => {
                 const active = index === selected;
@@ -561,7 +605,11 @@ const MetricChart = memo(function MetricChart({
                       height: "100%",
                       alignItems: "center",
                       justifyContent: "flex-end",
-                      backgroundColor: (state as PressState).hovered ? tint(colors.foreground, 0.04) : "transparent",
+                      backgroundColor: active
+                        ? tint(colors.foreground, 0.04)
+                        : (state as PressState).hovered
+                          ? tint(colors.foreground, 0.03)
+                          : "transparent",
                     })}
                   >
                     {height > 0 ? (
@@ -570,9 +618,9 @@ const MetricChart = memo(function MetricChart({
                           width: "62%",
                           maxWidth: 24,
                           height,
-                          borderTopLeftRadius: 4,
-                          borderTopRightRadius: 4,
-                          backgroundColor: active ? colors.accent : tint(colors.accent, 0.35),
+                          borderTopLeftRadius: 3,
+                          borderTopRightRadius: 3,
+                          backgroundColor: active ? colors.accent : bar,
                         }}
                       />
                     ) : null}
@@ -616,10 +664,10 @@ const MetricChart = memo(function MetricChart({
                   gap: 3,
                   borderRadius: radius.md,
                   borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface0,
-                  shadowColor: colors.foreground,
-                  shadowOpacity: 0.12,
+                  borderColor: visual.borderStrong,
+                  backgroundColor: colors.surface2,
+                  shadowColor: "#000000",
+                  shadowOpacity: visual.isDark ? 0.35 : 0.08,
                   shadowRadius: 10,
                   shadowOffset: { width: 0, height: 4 },
                   elevation: 4,
@@ -632,8 +680,8 @@ const MetricChart = memo(function MetricChart({
                   <Text style={{ ...font.small, color: colors.foreground }}>{t("stats.noRequests")}</Text>
                 ) : (
                   METRICS.map((item) => (
-                    <View key={item} style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-                      <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
+                    <View key={item} style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                      <Text numberOfLines={1} style={{ ...font.caption, color: item === metric ? colors.foreground : colors.foregroundMuted, flex: 1 }}>
                         {t(METRIC_LABEL[item])}
                       </Text>
                       <Text
@@ -642,7 +690,7 @@ const MetricChart = memo(function MetricChart({
                           ...font.caption,
                           ...tabular,
                           color: colors.foreground,
-                          fontWeight: item === metric ? "700" : "500",
+                          fontWeight: item === metric ? "600" : "400",
                         }}
                       >
                         {item === "requests"
@@ -659,7 +707,7 @@ const MetricChart = memo(function MetricChart({
         </View>
       </View>
       </Pressable>
-    </Card>
+    </ConsoleCard>
   );
 });
 
@@ -693,8 +741,54 @@ function shareValue(figures: ReturnType<typeof derive>, key: ShareKey): number {
   return figures.totalTokens;
 }
 
+/**
+ * A row's name behind its series dot, with a thin bar of its share in the same color laid under it.
+ * The bar sits outside the layout, so the row stays one line and every figure shares the name's baseline.
+ */
+function SeriesNameCell({
+  visual,
+  color,
+  label,
+  share,
+  locale,
+}: {
+  visual: ConsoleVisualTheme;
+  color: string;
+  label: string;
+  share: number | null;
+  locale: string;
+}) {
+  const { colors } = visual;
+  return (
+    <View style={{ flex: 1, minWidth: 0, alignSelf: "stretch", justifyContent: "center", marginRight: space.lg }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+        <SeriesDot color={color} size={7} />
+        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "500", color: colors.foreground, flexShrink: 1 }}>
+          {label}
+        </Text>
+        <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+          {share === null ? "—" : share > 0 && share < 0.001 ? `<${percent(0.001, locale)}` : percent(share, locale)}
+        </Text>
+      </View>
+      {/* Below one percent the bar would be a stray speck; the figure beside the name carries it. */}
+      {share !== null && share >= 0.01 ? (
+        <View style={{ position: "absolute", left: 15, right: 0, bottom: 6, height: 2.5 }}>
+          <View
+            style={{
+              width: `${Math.min(1, share) * 100}%`,
+              height: 2.5,
+              borderRadius: 1.25,
+              backgroundColor: tint(color, visual.isDark ? 0.75 : 0.85),
+            }}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 const ModelTable = memo(function ModelTable({
-  colors,
+  visual,
   stats,
   locale,
   wide,
@@ -702,7 +796,7 @@ const ModelTable = memo(function ModelTable({
   onSelectModel,
   onEditPricing,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   stats: UsageStats;
   locale: string;
   wide: boolean;
@@ -711,6 +805,7 @@ const ModelTable = memo(function ModelTable({
   onEditPricing(pricingKey: string): void;
 }) {
   const { t } = useTranslation(messages);
+  const { colors, seriesPalette } = visual;
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "tokens", descending: true });
   // The share bar shows whichever additive column the table is sorted by; tokens otherwise.
   const shareKey: ShareKey = sort.key === "requests" || sort.key === "cost" ? sort.key : "tokens";
@@ -759,34 +854,8 @@ const ModelTable = memo(function ModelTable({
     borderRadius: radius.md,
   } as const;
 
-  /**
-   * The model's name with a thin bar of its share laid under it. The bar sits outside the layout, so
-   * the row stays one line and every figure shares the name's baseline.
-   */
-  const nameCell = (label: string, share: number | null) => (
-    <View style={{ flex: 1, minWidth: 0, alignSelf: "stretch", justifyContent: "center", marginRight: space.lg }}>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-          {label}
-        </Text>
-        <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-          {share === null ? "—" : share > 0 && share < 0.001 ? `<${percent(0.001, locale)}` : percent(share, locale)}
-        </Text>
-      </View>
-      {/* Below one percent the bar would be a stray speck; the figure beside the name carries it. */}
-      {share !== null && share >= 0.01 ? (
-        <View style={{ position: "absolute", left: 0, right: 0, bottom: 6, height: 3 }}>
-          <View
-            style={{
-              width: `${Math.min(1, share) * 100}%`,
-              height: 3,
-              borderRadius: 1.5,
-              backgroundColor: colors.accent,
-            }}
-          />
-        </View>
-      ) : null}
-    </View>
+  const nameCell = (label: string, share: number | null, color: string) => (
+    <SeriesNameCell visual={visual} color={color} label={label} share={share} locale={locale} />
   );
 
   const costCell = (pricingKey: string, model: string, text: string, unpriced: boolean, width?: number) => (
@@ -808,7 +877,7 @@ const ModelTable = memo(function ModelTable({
   );
 
   return (
-    <Card colors={colors} style={{ padding: space.lg, gap: space.sm }}>
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.sm }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: space.sm, rowGap: 2, marginBottom: space.xs }}>
         <Text style={{ ...font.heading, color: colors.foreground, flexGrow: 1 }}>{t("stats.models")}</Text>
         <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("stats.modelsHint")}</Text>
@@ -865,6 +934,7 @@ const ModelTable = memo(function ModelTable({
           const active = selectedModel === model.label;
           const dimmed = selectedModel !== null && !active;
           const cells = cellsOf(figures);
+          const series = seriesPalette[index % seriesPalette.length]!;
           return (
             <Pressable
               key={model.label}
@@ -879,18 +949,18 @@ const ModelTable = memo(function ModelTable({
                 alignItems: wide ? "center" : "stretch",
                 gap: wide ? 0 : space.xs,
                 borderTopWidth: index === 0 ? 0 : 1,
-                borderTopColor: tint(colors.foreground, 0.06),
+                borderTopColor: colors.border,
                 opacity: dimmed ? 0.5 : 1,
                 backgroundColor: active
-                  ? tint(colors.accent, 0.08)
+                  ? tint(colors.foreground, 0.05)
                   : (state as PressState).hovered
-                    ? tint(colors.foreground, 0.04)
+                    ? tint(colors.foreground, 0.03)
                     : "transparent",
               })}
             >
               {wide ? (
                 <>
-                  {nameCell(model.label, share)}
+                  {nameCell(model.label, share, series)}
                   {columns.map((column) =>
                     column.key === "cost" ? (
                       costCell(model.pricingKey, model.label, cells.cost, figures.cost === null, column.width)
@@ -908,7 +978,7 @@ const ModelTable = memo(function ModelTable({
               ) : (
                 <>
                   <View style={{ flexDirection: "row", alignItems: "center", minHeight: 42 }}>
-                    {nameCell(model.label, share)}
+                    {nameCell(model.label, share, series)}
                     <Text style={{ ...font.small, ...tabular, fontWeight: "600", color: colors.foreground }}>
                       {t("stats.readoutTokens", { value: cells.tokens })}
                     </Text>
@@ -1000,7 +1070,7 @@ const ModelTable = memo(function ModelTable({
           </View>
         ) : null}
       </View>
-    </Card>
+    </ConsoleCard>
   );
 });
 
@@ -1022,14 +1092,14 @@ const ZERO_TOTALS: UsageTotals = {
 };
 
 const AccountTable = memo(function AccountTable({
-  colors,
+  visual,
   rowsData,
   locale,
   wide,
   selectedAccountId,
   onSelectAccount,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   rowsData: readonly AccountBreakdownRow[];
   locale: string;
   wide: boolean;
@@ -1037,6 +1107,7 @@ const AccountTable = memo(function AccountTable({
   onSelectAccount(accountId: string | null): void;
 }) {
   const { t } = useTranslation(messages);
+  const { colors, seriesPalette } = visual;
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "tokens", descending: true });
   const shareKey: ShareKey = sort.key === "requests" || sort.key === "cost" ? sort.key : "tokens";
   const rows = useMemo(() => {
@@ -1086,33 +1157,12 @@ const AccountTable = memo(function AccountTable({
     borderRadius: radius.md,
   } as const;
 
-  const nameCell = (label: string, share: number | null) => (
-    <View style={{ flex: 1, minWidth: 0, alignSelf: "stretch", justifyContent: "center", marginRight: space.lg }}>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
-        <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-          {label}
-        </Text>
-        <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-          {share === null ? "—" : share > 0 && share < 0.001 ? `<${percent(0.001, locale)}` : percent(share, locale)}
-        </Text>
-      </View>
-      {share !== null && share >= 0.01 ? (
-        <View style={{ position: "absolute", left: 0, right: 0, bottom: 6, height: 3 }}>
-          <View
-            style={{
-              width: `${Math.min(1, share) * 100}%`,
-              height: 3,
-              borderRadius: 1.5,
-              backgroundColor: colors.accent,
-            }}
-          />
-        </View>
-      ) : null}
-    </View>
+  const nameCell = (label: string, share: number | null, color: string) => (
+    <SeriesNameCell visual={visual} color={color} label={label} share={share} locale={locale} />
   );
 
   return (
-    <Card colors={colors} style={{ padding: space.lg, gap: space.sm }}>
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.sm }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: space.sm, rowGap: 2, marginBottom: space.xs }}>
         <Text style={{ ...font.heading, color: colors.foreground, flexGrow: 1 }}>{t("stats.accountsTable")}</Text>
         <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("stats.accountsHint")}</Text>
@@ -1169,6 +1219,7 @@ const AccountTable = memo(function AccountTable({
           const active = selectedAccountId === account.accountId;
           const dimmed = selectedAccountId !== null && !active;
           const cells = cellsOf(figures);
+          const series = seriesPalette[index % seriesPalette.length]!;
           return (
             <Pressable
               key={account.accountId}
@@ -1183,18 +1234,18 @@ const AccountTable = memo(function AccountTable({
                 alignItems: wide ? "center" : "stretch",
                 gap: wide ? 0 : space.xs,
                 borderTopWidth: index === 0 ? 0 : 1,
-                borderTopColor: tint(colors.foreground, 0.06),
+                borderTopColor: colors.border,
                 opacity: dimmed ? 0.5 : 1,
                 backgroundColor: active
-                  ? tint(colors.accent, 0.08)
+                  ? tint(colors.foreground, 0.05)
                   : (state as PressState).hovered
-                    ? tint(colors.foreground, 0.04)
+                    ? tint(colors.foreground, 0.03)
                     : "transparent",
               })}
             >
               {wide ? (
                 <>
-                  {nameCell(account.label, share)}
+                  {nameCell(account.label, share, series)}
                   {columns.map((column) => (
                     <Text
                       key={column.key}
@@ -1208,7 +1259,7 @@ const AccountTable = memo(function AccountTable({
               ) : (
                 <>
                   <View style={{ flexDirection: "row", alignItems: "center", minHeight: 42 }}>
-                    {nameCell(account.label, share)}
+                    {nameCell(account.label, share, series)}
                     <Text style={{ ...font.small, ...tabular, fontWeight: "600", color: colors.foreground }}>
                       {t("stats.readoutTokens", { value: cells.tokens })}
                     </Text>
@@ -1293,7 +1344,7 @@ const AccountTable = memo(function AccountTable({
           </View>
         ) : null}
       </View>
-    </Card>
+    </ConsoleCard>
   );
 });
 
@@ -1462,7 +1513,7 @@ function ConversationAuditDialog({
 }
 
 const TopConversationsCard = memo(function TopConversationsCard({
-  colors,
+  visual,
   conversations,
   accountLabels,
   locale,
@@ -1470,7 +1521,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
   onOpenAgent,
   onInspectConversation,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
   conversations: readonly TopConversation[];
   accountLabels: ReadonlyMap<string, string>;
   locale: string;
@@ -1479,6 +1530,7 @@ const TopConversationsCard = memo(function TopConversationsCard({
   onInspectConversation(conv: TopConversation): void;
 }) {
   const { t } = useTranslation(messages);
+  const { colors } = visual;
   const [sortBy, setSortBy] = useState<TopConvSort>("cost");
   const [expanded, setExpanded] = useState(false);
 
@@ -1500,13 +1552,13 @@ const TopConversationsCard = memo(function TopConversationsCard({
   const hasMore = sorted.length > 5;
 
   return (
-    <Card colors={colors} style={{ padding: space.lg, gap: space.sm }}>
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.sm }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm, marginBottom: space.xs }}>
         <Text style={{ ...font.heading, color: colors.foreground, flex: 1, minWidth: 120 }}>
           {t("stats.topConversations")}
         </Text>
         <SegmentedControl<TopConvSort>
-          colors={colors}
+          visual={visual}
           value={sortBy}
           options={[
             { value: "cost", label: t("stats.col.cost") },
@@ -1543,12 +1595,12 @@ const TopConversationsCard = memo(function TopConversationsCard({
                 marginHorizontal: -space.xs,
                 borderRadius: radius.md,
                 borderTopWidth: index === 0 ? 0 : 1,
-                borderTopColor: tint(colors.foreground, 0.06),
-                backgroundColor: (state as PressState).hovered ? tint(colors.foreground, 0.04) : "transparent",
+                borderTopColor: colors.border,
+                backgroundColor: (state as PressState).hovered ? tint(colors.foreground, 0.03) : "transparent",
               })}
             >
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
                   <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
                     {title}
                   </Text>
@@ -1580,16 +1632,22 @@ const TopConversationsCard = memo(function TopConversationsCard({
                       onOpenAgent?.(conv.agentId!);
                     }}
                     style={(state) => ({
-                      paddingHorizontal: space.sm,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingLeft: space.sm + 2,
+                      paddingRight: space.sm,
                       height: 26,
                       borderRadius: radius.sm,
-                      justifyContent: "center",
-                      backgroundColor: (state as PressState).hovered ? tint(colors.accent, 0.14) : tint(colors.accent, 0.08),
+                      borderWidth: 1,
+                      borderColor: (state as PressState).hovered ? visual.borderStrong : colors.border,
+                      backgroundColor: (state as PressState).hovered ? tint(colors.foreground, 0.05) : "transparent",
                     })}
                   >
-                    <Text style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
+                    <Text style={{ ...font.caption, fontWeight: "500", color: colors.foreground }}>
                       {t("dialog.agentsOpen")}
                     </Text>
+                    <Icon name="ArrowUpRight" size={12} color={colors.foregroundMuted} />
                   </Pressable>
                 ) : null}
               </View>
@@ -1609,16 +1667,20 @@ const TopConversationsCard = memo(function TopConversationsCard({
           </Text>
         </Pressable>
       ) : null}
-    </Card>
+    </ConsoleCard>
   );
 });
 
 type AccountChoice = { accountId: string; label: string; description?: string };
 
-function AccountSelect({ colors, choices, value, onChange }: {
-  colors: Colors; choices: readonly AccountChoice[]; value: string | null; onChange(id: string | null): void;
+function AccountSelect({ visual, modalColors, choices, value, onChange }: {
+  visual: ConsoleVisualTheme;
+  /** The host's colors: the account list opens in its Modal. */
+  modalColors: Colors;
+  choices: readonly AccountChoice[]; value: string | null; onChange(id: string | null): void;
 }) {
   const { t } = useTranslation(messages);
+  const { colors } = visual;
   const [open, setOpen] = useState(false);
   const all = t("stats.accountAll");
   const label = choices.find(item => item.accountId === value)?.label ?? value ?? all;
@@ -1626,8 +1688,9 @@ function AccountSelect({ colors, choices, value, onChange }: {
     <View style={{ maxWidth: "100%", flexShrink: 1 }}>
       <Pressable accessibilityRole="button" accessibilityLabel={t("stats.selectAccount", { account: label })}
         accessibilityState={{ expanded: open }} onPress={() => setOpen(true)}
-        style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md,
-          minHeight: 32, borderRadius: radius.md, backgroundColor: colors.surface1, borderColor: colors.border, borderWidth: 1 }}>
+        style={(state) => ({ flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md,
+          minHeight: 32, borderRadius: radius.md, backgroundColor: colors.surface2,
+          borderColor: open || (state as PressState).hovered ? visual.borderStrong : colors.border, borderWidth: 1 })}>
         <Icon name="UserRound" size={14} color={colors.foregroundMuted} />
         <Text numberOfLines={1} style={{ ...font.small, flexShrink: 1, color: colors.foreground }}>{label}</Text>
         <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
@@ -1635,27 +1698,37 @@ function AccountSelect({ colors, choices, value, onChange }: {
       {open ? (
         <Modal open title={t("stats.colAccount")} onOpenChange={setOpen}>
           <Modal.Content>
-            <ScrollView style={{ maxHeight: 360 }}>
-              {[{ accountId: "", label: all, description: undefined }, ...choices].map(item => {
-                const selected = item.accountId === (value ?? "");
-                return (
-                  <Pressable key={item.accountId} accessibilityRole="button" accessibilityState={{ selected }}
-                    onPress={() => { onChange(item.accountId || null); setOpen(false); }}
-                    style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 44, padding: space.sm,
-                      borderRadius: radius.md, backgroundColor: selected ? tint(colors.accent, 0.12) : colors.surface0 }}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ ...font.body, color: colors.foreground }}>{item.label}</Text>
-                      {item.description ? <Muted colors={colors} small>{item.description}</Muted> : null}
-                    </View>
-                    {selected ? <Icon name="Check" size={16} color={colors.accent} /> : null}
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+            <AccountChoiceList colors={modalColors} choices={choices} value={value} all={all}
+              onPick={(id) => { onChange(id); setOpen(false); }} />
           </Modal.Content>
         </Modal>
       ) : null}
     </View>
+  );
+}
+
+/** The account options, painted with the host's colors inside its Modal. */
+function AccountChoiceList({ colors, choices, value, all, onPick }: {
+  colors: Colors; choices: readonly AccountChoice[]; value: string | null; all: string; onPick(id: string | null): void;
+}) {
+  return (
+    <ScrollView style={{ maxHeight: 360 }}>
+      {[{ accountId: "", label: all, description: undefined }, ...choices].map(item => {
+        const selected = item.accountId === (value ?? "");
+        return (
+          <Pressable key={item.accountId} accessibilityRole="button" accessibilityState={{ selected }}
+            onPress={() => onPick(item.accountId || null)}
+            style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minHeight: 44, padding: space.sm,
+              borderRadius: radius.md, backgroundColor: selected ? tint(colors.accent, 0.12) : colors.surface0 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ ...font.body, color: colors.foreground }}>{item.label}</Text>
+              {item.description ? <Muted colors={colors} small>{item.description}</Muted> : null}
+            </View>
+            {selected ? <Icon name="Check" size={16} color={colors.accent} /> : null}
+          </Pressable>
+        );
+      })}
+    </ScrollView>
   );
 }
 
@@ -1677,7 +1750,11 @@ function originsText(estimate: WeeklyPoolEstimate, locale: string, t: Translate)
   });
 }
 
-function EstimateFigure({ colors, label, value, foot }: { colors: Colors; label: string; value: string; foot: string }) {
+/** A dollar readout: caption, figure in the foreground color, and a muted foot line. */
+function EstimateFigure({ visual, label, value, foot }: {
+  visual: ConsoleVisualTheme; label: string; value: string; foot: string;
+}) {
+  const { colors } = visual;
   return (
     <View style={{ flex: 1, minWidth: 140, gap: 2 }}>
       <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>{label}</Text>
@@ -1687,9 +1764,10 @@ function EstimateFigure({ colors, label, value, foot }: { colors: Colors; label:
   );
 }
 
-function PoolEstimateView({ colors, estimate, locale, t }: {
-  colors: Colors; estimate: WeeklyPoolEstimate; locale: string; t: Translate;
+function PoolEstimateView({ visual, estimate, locale, t }: {
+  visual: ConsoleVisualTheme; estimate: WeeklyPoolEstimate; locale: string; t: Translate;
 }) {
+  const { colors } = visual;
   const badge = estimateBadge(estimate, t);
   const limit = estimate.estimatedLimitUsd ?? 0;
   const fraction = estimate.remainingFraction;
@@ -1701,7 +1779,7 @@ function PoolEstimateView({ colors, estimate, locale, t }: {
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.lg, rowGap: space.md }}>
         <EstimateFigure
-          colors={colors}
+          visual={visual}
           label={t("stats.estimate.remaining")}
           value={estimate.remainingUsd !== null ? approxUsd(estimate.remainingUsd, locale) : t("stats.estimate.pendingRefresh")}
           foot={[
@@ -1710,13 +1788,13 @@ function PoolEstimateView({ colors, estimate, locale, t }: {
           ].filter(Boolean).join(" · ")}
         />
         <EstimateFigure
-          colors={colors}
+          visual={visual}
           label={t("stats.estimate.limit")}
           value={approxUsd(limit, locale)}
           foot={estimate.estimatedLimitTokens !== null ? t("stats.estimate.tokensTotal", { value: tokens(estimate.estimatedLimitTokens) }) : ""}
         />
       </View>
-      {fraction !== null ? <Bar colors={colors} fraction={fraction} tone={remainingTone(fraction)} height={6} /> : null}
+      {fraction !== null ? <ConsoleBar visual={visual} fraction={fraction} tone={remainingTone(fraction)} height={6} /> : null}
       <Muted colors={colors} small>{originsText(estimate, locale, t)}</Muted>
       {estimate.excludedExternalFraction >= 0.015 ? (
         <Muted colors={colors} small>
@@ -1727,25 +1805,30 @@ function PoolEstimateView({ colors, estimate, locale, t }: {
   );
 }
 
-function SingleAccountEstimate({ colors, estimates, locale, t }: {
-  colors: Colors; estimates: readonly WeeklyPoolEstimate[]; locale: string; t: Translate;
+function EstimateHeading({ visual, title }: { visual: ConsoleVisualTheme; title: string }) {
+  return <Text style={{ ...font.heading, color: visual.colors.foreground }}>{title}</Text>;
+}
+
+function SingleAccountEstimate({ visual, estimates, locale, t }: {
+  visual: ConsoleVisualTheme; estimates: readonly WeeklyPoolEstimate[]; locale: string; t: Translate;
 }) {
+  const { colors } = visual;
   const ready = estimates.filter(item => item.estimatedLimitUsd !== null);
   if (ready.length > 0) {
     const waiting = estimates.filter(item => item.estimatedLimitUsd === null && item.status === "unstarted");
     return (
-      <Card colors={colors} style={{ padding: space.lg, gap: space.md }}>
-        <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.title")}</Text>
+      <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.md }}>
+        <EstimateHeading visual={visual} title={t("stats.estimate.title")} />
         {ready.map((estimate, index) => (
           <View key={estimate.pool} style={{ gap: space.md }}>
             {index > 0 ? <Divider colors={colors} /> : null}
-            <PoolEstimateView colors={colors} estimate={estimate} locale={locale} t={t} />
+            <PoolEstimateView visual={visual} estimate={estimate} locale={locale} t={t} />
           </View>
         ))}
         {waiting.length > 0 ? (
           <Muted colors={colors} small>{t("stats.estimate.unstarted", { pools: waiting.map(item => item.label).join(", ") })}</Muted>
         ) : null}
-      </Card>
+      </ConsoleCard>
     );
   }
   const blocked = estimates.some(item => item.blockedByUnpriced);
@@ -1754,16 +1837,16 @@ function SingleAccountEstimate({ colors, estimates, locale, t }: {
     return requests > 0 && (!best || requests > best.origins.cli.requests + best.origins.ide.requests) ? item : best;
   }, null);
   return (
-    <Card colors={colors} style={{ padding: space.lg, gap: space.xs }}>
-      <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.title")}</Text>
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.xs }}>
+      <EstimateHeading visual={visual} title={t("stats.estimate.title")} />
       <Muted colors={colors}>{blocked ? t("stats.estimate.blockedByUnpriced") : t("stats.estimate.gathering")}</Muted>
       {observed ? <Muted colors={colors} small>{originsText(observed, locale, t)}</Muted> : null}
-    </Card>
+    </ConsoleCard>
   );
 }
 
-function AllAccountsEstimate({ colors, choices, estimatesByEmail, locale, t, onSelectAccount }: {
-  colors: Colors;
+function AllAccountsEstimate({ visual, choices, estimatesByEmail, locale, t, onSelectAccount }: {
+  visual: ConsoleVisualTheme;
   choices: readonly AccountChoice[];
   estimatesByEmail: WeeklyEstimates;
   locale: string;
@@ -1795,27 +1878,28 @@ function AllAccountsEstimate({ colors, choices, estimatesByEmail, locale, t, onS
     }];
   });
   if (rows.length === 0) return null;
+  const { colors } = visual;
   const known = rows.filter(row => row.remainingUsd !== null);
   const totalLimit = known.reduce((acc, row) => acc + row.limitUsd, 0);
   const totalRemaining = known.reduce((acc, row) => acc + (row.remainingUsd ?? 0), 0);
   const totalLimitTokens = known.reduce((acc, row) => acc + (row.limitTokens ?? 0), 0);
   const totalRemainingTokens = known.reduce((acc, row) => acc + (row.remainingTokens ?? 0), 0);
   return (
-    <Card colors={colors} style={{ padding: space.lg, gap: space.md }}>
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.md }}>
       <View style={{ gap: 2 }}>
-        <Text style={{ ...font.heading, color: colors.foreground }}>{t("stats.estimate.allTitle")}</Text>
+        <EstimateHeading visual={visual} title={t("stats.estimate.allTitle")} />
         <Muted colors={colors} small>{t("stats.estimate.allHint", { count: rows.length })}</Muted>
       </View>
       {known.length > 0 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.lg, rowGap: space.md }}>
           <EstimateFigure
-            colors={colors}
+            visual={visual}
             label={t("stats.estimate.remaining")}
             value={approxUsd(totalRemaining, locale)}
             foot={totalRemainingTokens > 0 ? t("stats.estimate.tokensEquivalent", { value: tokens(totalRemainingTokens) }) : ""}
           />
           <EstimateFigure
-            colors={colors}
+            visual={visual}
             label={t("stats.estimate.limit")}
             value={approxUsd(totalLimit, locale)}
             foot={totalLimitTokens > 0 ? t("stats.estimate.tokensTotal", { value: tokens(totalLimitTokens) }) : ""}
@@ -1848,25 +1932,28 @@ function AllAccountsEstimate({ colors, choices, estimatesByEmail, locale, t, onS
                       : approxUsd(row.limitUsd, locale)}
                   </Text>
                 </View>
-                {fraction !== null ? <Bar colors={colors} fraction={fraction} tone={remainingTone(fraction)} height={4} /> : null}
+                {fraction !== null ? <ConsoleBar visual={visual} fraction={fraction} tone={remainingTone(fraction)} height={5} /> : null}
               </Pressable>
             </View>
           );
         })}
       </View>
-    </Card>
+    </ConsoleCard>
   );
 }
 
 export const UsageSection = memo(function UsageSection({
-  colors,
+  visual,
+  modalColors,
   width,
   compact,
   accounts,
   onOpenAgent,
   onWeeklyEstimatesChange,
 }: {
-  colors: Colors;
+  visual: ConsoleVisualTheme;
+  /** The host's colors, for everything this section opens in the host's Modal. */
+  modalColors: Colors;
   width: number;
   compact: boolean;
   accounts: readonly AccountSummary[];
@@ -1874,6 +1961,7 @@ export const UsageSection = memo(function UsageSection({
   onWeeklyEstimatesChange?: (estimates: WeeklyEstimates) => void;
 }) {
   const { t, locale } = useTranslation(messages);
+  const colors = visual.colors;
   const [range, setRange] = useState<StatsRange>("weekly");
   const [scope, setScope] = useState<StatsScope>("all");
   const [{ accountId, userPickedAccount }, dispatchAccount] = useReducer(updateAccountFilter, accounts, initialAccountFilter);
@@ -1992,7 +2080,7 @@ export const UsageSection = memo(function UsageSection({
   }, [accountWeeklyEstimates, isPlaceholder, onWeeklyEstimatesChange]);
   const unpriced = stats ? stats.totals.requests - stats.totals.pricedRequests : 0;
   const tile = (key: ChartMetric) => ({
-    colors,
+    visual,
     width: tileWidth,
     compact,
     label: t(METRIC_LABEL[key]),
@@ -2003,36 +2091,43 @@ export const UsageSection = memo(function UsageSection({
   return (
     <View style={{ gap: space.md }}>
       <View style={{ gap: space.sm }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-          <Text style={{ ...font.heading, color: colors.foreground, flex: 1, minWidth: 80 }}>{t("stats.title")}</Text>
-          <Button
-            colors={colors}
-            size="sm"
-            variant="secondary"
-            icon="DollarSign"
-            label={compact ? "" : t("pricing.button")}
-            accessibilityLabel={t("pricing.button")}
-            onPress={() => setPricingOpen({ open: true, focusKey: null })}
-          />
-          {hasSubagents || scope !== "all" ? (
-            <SegmentedControl<StatsScope>
-              colors={colors}
-              value={scope}
-              options={[
-                { value: "all", label: t("stats.scope.all") },
-                { value: "main", label: t("stats.scope.main") },
-                { value: "subagent", label: t("stats.scope.subagent") },
-              ]}
-              onChange={(next) => {
-                setScope(next);
-                setSelectedModel(null);
-              }}
-            />
-          ) : null}
-        </View>
+        <ConsoleSectionHeader
+          visual={visual}
+          title={t("stats.title")}
+          right={
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
+              <Button
+                colors={colors}
+                size="sm"
+                variant="secondary"
+                icon="DollarSign"
+                label={compact ? "" : t("pricing.button")}
+                accessibilityLabel={t("pricing.button")}
+                onPress={() => setPricingOpen({ open: true, focusKey: null })}
+              />
+              {hasSubagents || scope !== "all" ? (
+                <SegmentedControl<StatsScope>
+                  visual={visual}
+                  value={scope}
+                  options={[
+                    { value: "all", label: t("stats.scope.all") },
+                    { value: "main", label: t("stats.scope.main") },
+                    { value: "subagent", label: t("stats.scope.subagent") },
+                  ]}
+                  onChange={(next) => {
+                    setScope(next);
+                    setSelectedModel(null);
+                  }}
+                />
+              ) : null}
+            </View>
+          }
+        />
         {showAccountControls || selectedModel ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-            {showAccountControls ? <AccountSelect colors={colors} choices={choices} value={accountId} onChange={handleSelectAccount} /> : null}
+            {showAccountControls ? (
+              <AccountSelect visual={visual} modalColors={modalColors} choices={choices} value={accountId} onChange={handleSelectAccount} />
+            ) : null}
             {selectedModel ? (
               <Button colors={colors} size="sm" variant="ghost" icon="X" label={t("stats.filterModel", { model: selectedModel })}
                 onPress={() => setSelectedModel(null)} />
@@ -2041,12 +2136,12 @@ export const UsageSection = memo(function UsageSection({
         ) : null}
       </View>
 
-      <ActivityCalendar colors={colors} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
+      <ActivityCalendar visual={visual} width={width} compact={compact} scope={scope} accountId={accountId} model={selectedModel} />
 
       <View style={{ gap: space.xs }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
           <SegmentedControl<StatsRange>
-            colors={colors} value={range} onChange={setRange}
+            visual={visual} value={range} onChange={setRange}
             options={[
               { value: "weekly", label: t("stats.range.weekly") },
               { value: "24h", label: t("stats.range.24h") },
@@ -2069,7 +2164,7 @@ export const UsageSection = memo(function UsageSection({
         {showRangeText && stats && stats.range === "weekly" && accountId !== UNATTRIBUTED_ACCOUNT_ID ? (
           accountId === null && multipleAccounts ? (
             <AllAccountsEstimate
-              colors={colors}
+              visual={visual}
               choices={choices}
               estimatesByEmail={stats.accountWeeklyEstimates}
               locale={locale}
@@ -2077,7 +2172,7 @@ export const UsageSection = memo(function UsageSection({
               onSelectAccount={handleSelectAccount}
             />
           ) : stats.weeklyEstimates.length > 0 ? (
-            <SingleAccountEstimate colors={colors} estimates={stats.weeklyEstimates} locale={locale} t={t} />
+            <SingleAccountEstimate visual={visual} estimates={stats.weeklyEstimates} locale={locale} t={t} />
           ) : null
         ) : null}
         <View accessibilityRole="tablist" style={{ flexDirection: "row", flexWrap: "wrap", gap }}>
@@ -2086,7 +2181,7 @@ export const UsageSection = memo(function UsageSection({
             value={totals ? tokens(totals.totalTokens) : "—"}
             foot={totals ? t("stats.tokensSplit", { input: tokens(totals.prompt), output: tokens(stats!.totals.output) }) : " "}
           >
-            <MiniColumns colors={colors} values={sparklines.tokens} />
+            <MiniColumns visual={visual} selected={metric === "tokens"} values={sparklines.tokens} />
           </StatTile>
           <StatTile
             {...tile("cost")}
@@ -2103,7 +2198,7 @@ export const UsageSection = memo(function UsageSection({
                   : " "
             }
           >
-            <MiniColumns colors={colors} values={sparklines.cost} />
+            <MiniColumns visual={visual} selected={metric === "cost"} values={sparklines.cost} />
           </StatTile>
           <StatTile
             {...tile("requests")}
@@ -2119,7 +2214,7 @@ export const UsageSection = memo(function UsageSection({
                 : " "
             }
           >
-            <MiniColumns colors={colors} values={sparklines.requests} />
+            <MiniColumns visual={visual} selected={metric === "requests"} values={sparklines.requests} />
           </StatTile>
           <StatTile
             {...tile("tps")}
@@ -2127,7 +2222,7 @@ export const UsageSection = memo(function UsageSection({
             unit="tok/s"
             foot={totals?.output !== null && totals?.output !== undefined ? t("stats.avgOutput", { value: tokens(Math.round(totals.output)) }) : " "}
           >
-            <MiniColumns colors={colors} values={sparklines.tps} />
+            <MiniColumns visual={visual} selected={metric === "tps"} values={sparklines.tps} />
           </StatTile>
           <StatTile
             {...tile("cache")}
@@ -2135,7 +2230,12 @@ export const UsageSection = memo(function UsageSection({
             foot={stats ? t("stats.cachedTokens", { value: tokens(stats.totals.cached) }) : " "}
           >
             <View style={{ paddingBottom: 4 }}>
-              <Bar colors={colors} fraction={totals?.cacheRate ?? 0} tone={totals?.cacheRate === null ? "neutral" : "accent"} height={8} />
+              <ConsoleBar
+                visual={visual}
+                fraction={totals?.cacheRate ?? 0}
+                tone={totals?.cacheRate === null ? "neutral" : "accent"}
+                height={6}
+              />
             </View>
           </StatTile>
           <StatTile
@@ -2144,21 +2244,21 @@ export const UsageSection = memo(function UsageSection({
             unit="s"
             foot={totals?.context !== null && totals?.context !== undefined ? t("stats.avgContext", { value: tokens(Math.round(totals.context)) }) : " "}
           >
-            <MiniColumns colors={colors} values={sparklines.firstToken} />
+            <MiniColumns visual={visual} selected={metric === "firstToken"} values={sparklines.firstToken} />
           </StatTile>
         </View>
 
         {stats && stats.totals.requests === 0 ? (
-          <Card colors={colors} style={{ padding: space.xl, alignItems: "center" }}>
+          <ConsoleCard visual={visual} style={{ padding: space.xl, alignItems: "center" }}>
             <Muted colors={colors}>{t("stats.empty")}</Muted>
-          </Card>
+          </ConsoleCard>
         ) : null}
         {stats && stats.totals.requests > 0 ? (
-          <MetricChart colors={colors} stats={stats} metric={metric} locale={locale} compact={compact || width < 640} />
+          <MetricChart visual={visual} stats={stats} metric={metric} locale={locale} compact={compact || width < 640} />
         ) : null}
         {stats && showAccountControls ? (
           <AccountTable
-            colors={colors}
+            visual={visual}
             rowsData={accountEntries}
             locale={locale}
             wide={width >= 820}
@@ -2170,7 +2270,7 @@ export const UsageSection = memo(function UsageSection({
           <>
             {stats.models.length > 0 ? (
               <ModelTable
-                colors={colors}
+                visual={visual}
                 stats={stats}
                 locale={locale}
                 wide={width >= 820}
@@ -2181,7 +2281,7 @@ export const UsageSection = memo(function UsageSection({
             ) : null}
             {stats.topConversations.length > 0 ? (
               <TopConversationsCard
-                colors={colors}
+                visual={visual}
                 conversations={stats.topConversations}
                 accountLabels={accountLabels}
                 locale={locale}
@@ -2195,11 +2295,11 @@ export const UsageSection = memo(function UsageSection({
       </View>
 
       {pricingOpen.open ? (
-        <PricingDialog colors={colors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
+        <PricingDialog colors={modalColors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
       ) : null}
       {auditConv ? (
         <ConversationAuditDialog
-          colors={colors}
+          colors={modalColors}
           conversationId={auditConv.conversationId}
           fallbackTitle={auditConv.title ?? auditConv.workspaceName ?? auditConv.conversationId.slice(0, 8)}
           accountId={accountId}

@@ -10,6 +10,7 @@ import {
   type AccountSummary,
   type AccountsState,
   type BackgroundRefreshMode,
+  type ConsoleThemeId,
   type DefaultAccountId,
   type FallbackSettings,
   type FallbackStrategy,
@@ -1170,6 +1171,7 @@ export class AccountService {
       problems,
       fallback: { ...data.fallback },
       backgroundRefresh: data.backgroundRefresh,
+      consoleTheme: data.consoleTheme,
       workspaceDefaults: { ...data.workspaceDefaults },
       refreshing: this.isRefreshing(),
       recentRecoveries: this.prunedRecoveries(),
@@ -1217,12 +1219,31 @@ export class AccountService {
   async setBackgroundRefresh(mode: BackgroundRefreshMode): Promise<boolean> {
     await this.store.load();
     this.store.assertWritable();
-    if (this.store.readonlyData().backgroundRefresh === mode) return false;
-    await this.store.update((data) => {
+    const switched = await this.store.update((data) => {
+      if (data.backgroundRefresh === mode) return false;
       data.backgroundRefresh = mode;
+      return true;
     });
-    this.changed();
-    return true;
+    if (switched) this.changed();
+    return switched;
+  }
+
+  consoleTheme(): ConsoleThemeId {
+    return this.store.readonlyData().consoleTheme;
+  }
+
+  async setConsoleTheme(theme: ConsoleThemeId): Promise<boolean> {
+    await this.store.load();
+    this.store.assertWritable();
+    // Compare inside the write queue: a switch still being written is not in readonlyData() yet, so an
+    // earlier check would drop a quick switch back to the original theme.
+    const switched = await this.store.update((data) => {
+      if (data.consoleTheme === theme) return false;
+      data.consoleTheme = theme;
+      return true;
+    });
+    if (switched) this.changed();
+    return switched;
   }
 
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {
