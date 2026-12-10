@@ -294,19 +294,42 @@ test("orchestrator UI: no Paseo agent pill, slash command, or per-account overri
   }
 });
 
-test("sidebar hiddenUi: QuotaSidebarItem returns null only after all hooks", () => {
-  const file = parseClient("sidebar.tsx");
-  let body: ts.FunctionDeclaration | undefined;
-  (function find(node: ts.Node) {
-    if (ts.isFunctionDeclaration(node) && node.name?.text === "QuotaSidebarItem") body = node;
-    else ts.forEachChild(node, find);
+function findFunction(file: ts.SourceFile, name: string): ts.FunctionDeclaration {
+  let found: ts.FunctionDeclaration | undefined;
+  (function visit(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
+    else ts.forEachChild(node, visit);
   })(file);
-  assert.ok(body, "QuotaSidebarItem not found");
+  assert.ok(found, `${file.fileName} ${name} not found`);
+  return found;
+}
+
+test("sidebar hiddenUi: QuotaSidebarItem returns null before loaded and only after all hooks", () => {
+  const file = parseClient("sidebar.tsx");
+  const body = findFunction(file, "QuotaSidebarItem");
   const text = body.getText(file);
-  const earlyReturn = text.indexOf("if (data?.hiddenUi.sidebarUsage) return null;");
-  assert.ok(earlyReturn > 0, "QuotaSidebarItem must guard on hiddenUi.sidebarUsage");
+  const earlyReturn = text.indexOf("if (!data || data.hiddenUi.sidebarUsage) return null;");
+  assert.ok(earlyReturn > 0, "QuotaSidebarItem must wait for data and guard on hiddenUi.sidebarUsage");
   for (const hook of ["useTranslation", "useAccounts", "useState", "useEffect"]) {
     const lastHook = text.lastIndexOf(hook);
     assert.ok(lastHook >= 0 && lastHook < earlyReturn, `${hook} must appear before hiddenUi.sidebarUsage return`);
+  }
+});
+
+test("hiddenUi cold start: account and context pills wait for accounts state before registering", () => {
+  const file = parseClient("agents.ts");
+  for (const [fnName, flag] of [
+    ["renderAccountPill", "account"],
+    ["renderContextPill", "context"],
+  ] as const) {
+    const fn = findFunction(file, fnName);
+    const statements = fn.body?.statements ?? [];
+    assert.ok(statements.length > 0, `${fnName} must have statements`);
+    const first = statements[0]!;
+    assert.ok(ts.isIfStatement(first), `${fnName} must lead with a visibility guard`);
+    const cond = first.expression.getText(file);
+    assert.match(cond, /!accounts\b/, `${fnName} must return early while accounts state is unloaded`);
+    assert.match(cond, new RegExp(`accounts\\.hiddenUi\\.${flag}\\b`), `${fnName} must check accounts.hiddenUi.${flag}`);
+    assert.match(first.thenStatement.getText(file), /\breturn;/, `${fnName} guard must return before registering a pill`);
   }
 });

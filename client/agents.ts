@@ -242,13 +242,13 @@ export function observeAgents(
   // ---- Account pill -------------------------------------------------------------------------
 
   function renderAccountPill(agent: ObservedAgent) {
-    if (!agent.workspace || accounts?.hiddenUi.account) {
+    if (!agent.workspace || !accounts || accounts.hiddenUi.account) {
       accountPills.get(agent.id)?.remove();
       accountPills.delete(agent.id);
       accountPillSigs.delete(agent.id);
       return;
     }
-    const list = accounts?.accounts ?? [];
+    const list = accounts.accounts;
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
     const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id);
@@ -381,7 +381,7 @@ export function observeAgents(
   }
 
   function renderContextPill(agent: ObservedAgent) {
-    if (!agent.workspace || accounts?.hiddenUi.context) {
+    if (!agent.workspace || !accounts || accounts.hiddenUi.context) {
       contextPills.get(agent.id)?.remove();
       contextPills.delete(agent.id);
       contextPillSigs.delete(agent.id);
