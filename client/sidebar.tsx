@@ -9,7 +9,6 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
-  SYSTEM_ACCOUNT_ID,
   refreshAccountsRpc,
   setDefaultAccountRpc,
   type AccountSummary,
@@ -483,8 +482,9 @@ function QuotaOverview({
                 data.resolvedDefaultAccountId ??
                 accounts.find((entry) => entry.usable && entry.status === "signed-in")?.id ??
                 accounts.find((entry) => entry.usable)?.id ??
-                SYSTEM_ACCOUNT_ID;
-              void chooseDefault(isAuto ? fallbackTarget : AUTO_ACCOUNT_ID);
+                accounts[0]?.id;
+              if (isAuto && !fallbackTarget) return;
+              void chooseDefault(isAuto ? fallbackTarget! : AUTO_ACCOUNT_ID);
             }}
             style={(state) => ({
               flexDirection: "row",
@@ -535,10 +535,12 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
     return () => clearInterval(timer);
   }, []);
 
-  // Leaving the compact layout unmounts the sheet; don't reopen it when coming back.
+  // Leaving the compact layout (or hiding the row) unmounts the sheet; don't reopen it when coming back.
   useEffect(() => {
-    if (!layout.compact) setSheetOpen(false);
-  }, [layout.compact]);
+    if (!layout.compact || data?.hiddenUi.sidebarUsage) setSheetOpen(false);
+  }, [layout.compact, data?.hiddenUi.sidebarUsage]);
+
+  if (data?.hiddenUi.sidebarUsage) return null;
 
   const account = data?.resolvedDefaultAccountId
     ? data.accounts.find((entry) => entry.id === data.resolvedDefaultAccountId)

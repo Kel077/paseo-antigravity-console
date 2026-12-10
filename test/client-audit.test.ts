@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import { CONSOLE_THEMES, resolveConsoleTheme } from "../client/consoleThemes";
-import { CONSOLE_THEME_IDS, DEFAULT_CONSOLE_THEME } from "../shared/contracts";
+import { CONSOLE_THEME_IDS, DEFAULT_CONSOLE_THEME, routingExclusionReasonSchema } from "../shared/contracts";
 
 test("client platform audit: no intrinsic JSX, DOM event props or browser globals", () => {
   const client = path.resolve("client");
@@ -259,4 +259,54 @@ test("console canvas: no decorative glow primitives or hero theme switcher survi
   const lastRow = settings.slice(settings.lastIndexOf("<ConsoleSettingsRow"));
   assert.match(lastRow, /label=\{t\("console\.theme"\)\}/);
   assert.equal(screen.split('t("console.theme")').length - 1, 2, "console theme appears only in the settings row");
+});
+
+test("locales: every routing exclusion reason has en and zh-CN copy", () => {
+  const en = localeKeys(JSON.parse(fs.readFileSync(path.resolve("client/locales/en.json"), "utf8")));
+  const zh = localeKeys(JSON.parse(fs.readFileSync(path.resolve("client/locales/zh-CN.json"), "utf8")));
+  for (const reason of routingExclusionReasonSchema.options) {
+    assert.ok(en.includes(`routing.reason.${reason}`), `en.json missing routing.reason.${reason}`);
+    assert.ok(zh.includes(`routing.reason.${reason}`), `zh-CN.json missing routing.reason.${reason}`);
+  }
+});
+
+test("orchestrator UI: no Paseo agent pill, slash command, or per-account override survives", () => {
+  const removed = [
+    "AccountOrchestratorDialog",
+    "renderOrchestratorPill",
+    "orchestratorOverride",
+    "slashOrchestrator",
+    "badgeCustomOrchestrator",
+  ];
+  const clientDir = path.resolve("client");
+  const files = [
+    path.resolve("index.client.tsx"),
+    ...fs
+      .readdirSync(clientDir, { recursive: true, encoding: "utf8" })
+      .filter((name) => /\.(tsx?|json)$/.test(name))
+      .map((name) => path.join(clientDir, name)),
+  ];
+  for (const file of files) {
+    const text = fs.readFileSync(file, "utf8");
+    for (const symbol of removed) {
+      assert.doesNotMatch(text, new RegExp(`\\b${symbol}\\b`), `${path.relative(process.cwd(), file)} still contains ${symbol}`);
+    }
+  }
+});
+
+test("sidebar hiddenUi: QuotaSidebarItem returns null only after all hooks", () => {
+  const file = parseClient("sidebar.tsx");
+  let body: ts.FunctionDeclaration | undefined;
+  (function find(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "QuotaSidebarItem") body = node;
+    else ts.forEachChild(node, find);
+  })(file);
+  assert.ok(body, "QuotaSidebarItem not found");
+  const text = body.getText(file);
+  const earlyReturn = text.indexOf("if (data?.hiddenUi.sidebarUsage) return null;");
+  assert.ok(earlyReturn > 0, "QuotaSidebarItem must guard on hiddenUi.sidebarUsage");
+  for (const hook of ["useTranslation", "useAccounts", "useState", "useEffect"]) {
+    const lastHook = text.lastIndexOf(hook);
+    assert.ok(lastHook >= 0 && lastHook < earlyReturn, `${hook} must appear before hiddenUi.sidebarUsage return`);
+  }
 });

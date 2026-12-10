@@ -7,6 +7,8 @@ import {
   AUTO_ACCOUNT_ID,
   CONSOLE_THEME_IDS,
   DEFAULT_CONSOLE_THEME,
+  SYSTEM_ACCOUNT_ID,
+  accountRemovalPreviewRpc,
   clearCooldownRpc,
   createAccountRpc,
   moveAccountRpc,
@@ -18,13 +20,16 @@ import {
   setConsoleThemeRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
+  setHiddenUiRpc,
+  setSystemHiddenRpc,
   signOutAccountRpc,
+  type AccountRemovalPreview,
   type AccountSummary,
   type BackgroundRefreshMode,
   type ConsoleThemeId,
   type DefaultAccountId,
   type FallbackStrategy,
-  type OrchestratorState,
+  type HiddenUi,
   type WeeklyPoolEstimate,
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
@@ -32,6 +37,7 @@ import type { AgentObservation } from "./agents";
 import { resolveConsoleTheme, type ConsoleVisualTheme } from "./consoleThemes";
 import {
   AccountAgentsDialog,
+  ConfirmHideSystem,
   ConfirmRemove,
   ConfirmSignOut,
   NameDialog,
@@ -43,7 +49,7 @@ import {
 import { displayLabel } from "./labels";
 import { antigravityLogoSvg } from "./logo";
 import { errorMessage, messages } from "./messages";
-import { AccountOrchestratorDialog, OrchestratorRows } from "./orchestrator";
+import { OrchestratorRows } from "./orchestrator";
 import { SignIn } from "./signIn";
 import { UsageSection } from "./stats";
 import { font, mono, radius, space, tint, type Colors } from "./theme";
@@ -71,7 +77,7 @@ type Dialog =
   | { kind: "signIn"; account: AccountSummary }
   | { kind: "recoverFiles"; account: AccountSummary }
   | { kind: "manageAgents"; account: AccountSummary }
-  | { kind: "orchestratorOverride"; account: AccountSummary }
+  | { kind: "hideSystem"; preview: AccountRemovalPreview }
   | { kind: "routingPreview" }
   | { kind: "workspaceDefaults" };
 
@@ -179,6 +185,8 @@ function AccountsGrid({
   gap,
   openMenuId,
   showAddTile,
+  canHideSystem,
+  duplicateProfileLabel,
   weeklyEstimatesByEmail,
   onCloseMenu,
   onToggleMenu,
@@ -196,6 +204,8 @@ function AccountsGrid({
   gap: number;
   openMenuId: string | null;
   showAddTile: boolean;
+  canHideSystem: boolean;
+  duplicateProfileLabel: string | null;
   weeklyEstimatesByEmail: Readonly<Record<string, readonly WeeklyPoolEstimate[]>>;
   onCloseMenu(): void;
   onToggleMenu(accountId: string): void;
@@ -239,6 +249,8 @@ function AccountsGrid({
               compact={compact}
               canMoveUp={index > 0}
               canMoveDown={index < accounts.length - 1}
+              canHideSystem={account.kind === "system" ? canHideSystem : false}
+              duplicateProfileLabel={account.kind === "system" ? duplicateProfileLabel : null}
               menuOpen={isOpen}
               weeklyEstimates={
                 account.status === "signed-in" && account.email
@@ -317,10 +329,15 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const setFallback = useRpc(setFallbackRpc);
   const setBackgroundRefresh = useRpc(setBackgroundRefreshRpc);
   const saveConsoleTheme = useRpc(setConsoleThemeRpc);
+  const setHiddenUi = useRpc(setHiddenUiRpc);
+  const setSystemHidden = useRpc(setSystemHiddenRpc);
+  const removalPreview = useRpc(accountRemovalPreviewRpc);
   const signOut = useRpc(signOutAccountRpc);
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, CardAction | null>>({});
+  const [hidingSystem, setHidingSystem] = useState(false);
+  const hidingSystemRef = useRef(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [weeklyEstimatesByEmail, setWeeklyEstimatesByEmail] = useState<
     Readonly<Record<string, readonly WeeklyPoolEstimate[]>>
@@ -339,10 +356,6 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
     };
   }, []);
 
-  const handleOrchestratorChange = useCallback(
-    (state: OrchestratorState) => observation.setOrchestrator(state),
-    [observation],
-  );
   const handleCloseMenu = useCallback(() => setOpenMenuId(null), []);
   const handleToggleMenu = useCallback((accountId: string) => {
     setOpenMenuId((current) => (current === accountId ? null : accountId));
@@ -384,6 +397,39 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
     }
     setDialog(next);
   }, []);
+
+  const updateHiddenUi = useCallback(
+    (patch: Partial<HiddenUi>) => {
+      void setHiddenUi(patch)
+        .then(accept)
+        .catch((reason: unknown) => toast.error(errorMessage(reason)));
+    },
+    [setHiddenUi, accept, toast],
+  );
+
+  const startHideSystem = useCallback(
+    async (fromClosingModal = false) => {
+      if (hidingSystemRef.current) return;
+      hidingSystemRef.current = true;
+      setHidingSystem(true);
+      setBusy((current) => ({ ...current, [SYSTEM_ACCOUNT_ID]: "hideSystem" }));
+      try {
+        const preview = await removalPreview({ accountId: SYSTEM_ACCOUNT_ID });
+        if (preview.activeAgents.length === 0 && preview.pendingInboundAgents.length === 0) {
+          accept(await setSystemHidden({ hidden: true }));
+        } else {
+          openDialog({ kind: "hideSystem", preview }, fromClosingModal);
+        }
+      } catch (reason) {
+        toast.error(errorMessage(reason));
+      } finally {
+        hidingSystemRef.current = false;
+        setHidingSystem(false);
+        setBusy((current) => ({ ...current, [SYSTEM_ACCOUNT_ID]: null }));
+      }
+    },
+    [removalPreview, setSystemHidden, accept, openDialog, toast],
+  );
 
   const track = useCallback(
     async (accountId: string, action: CardAction, task: () => Promise<void>) => {
@@ -444,11 +490,11 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           return openDialog({ kind: "recoverFiles", account }, wasModalMenuOpen);
         case "manageAgents":
           return openDialog({ kind: "manageAgents", account }, wasModalMenuOpen);
-        case "orchestratorOverride":
-          return openDialog({ kind: "orchestratorOverride", account }, wasModalMenuOpen);
+        case "hideSystem":
+          return void startHideSystem(wasModalMenuOpen);
       }
     },
-    [useModalMenu, track, accept, refresh, setDefault, move, setOptions, clearCooldown, toast, t, openDialog],
+    [useModalMenu, track, accept, refresh, setDefault, move, setOptions, clearCooldown, toast, t, openDialog, startHideSystem],
   );
 
   const padding = compact ? space.lg : space.xxl;
@@ -457,6 +503,12 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
   const columns = contentWidth >= 820 ? 2 : 1;
   const cardWidth = columns === 2 ? (contentWidth - gap) / 2 : contentWidth;
   const profiles = data?.accounts.filter((account) => account.kind === "profile") ?? [];
+  const duplicateProfile = data?.systemDuplicateOf
+    ? data.accounts.find((account) => account.id === data.systemDuplicateOf)
+    : undefined;
+  const duplicateProfileLabel = duplicateProfile
+    ? displayLabel(duplicateProfile.label, t, duplicateProfile.kind)
+    : null;
   const fallback =
     data && data.defaultAccountId !== AUTO_ACCOUNT_ID
       ? data.accounts.find((account) => account.id === data.defaultAccountId)
@@ -603,6 +655,8 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                 gap={gap}
                 openMenuId={openMenuId}
                 showAddTile={showAddTile}
+                canHideSystem={data.canHideSystem}
+                duplicateProfileLabel={duplicateProfileLabel}
                 weeklyEstimatesByEmail={weeklyEstimatesByEmail}
                 onCloseMenu={handleCloseMenu}
                 onToggleMenu={handleToggleMenu}
@@ -779,7 +833,76 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                     onPress={() => setDialog({ kind: "routingPreview" })}
                   />
                 </ConsoleSettingsRow>
-                <OrchestratorRows visual={visual} modalColors={colors} accounts={data.accounts} onChange={handleOrchestratorChange} />
+                <OrchestratorRows visual={visual} modalColors={colors} accounts={data.accounts} />
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showSystemCard")}
+                  hint={
+                    !data.systemHidden && !data.canHideSystem
+                      ? t("settings.showSystemCardDisabledHint")
+                      : t("settings.showSystemCardHint")
+                  }
+                  disabled={!data.systemHidden && !data.canHideSystem}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showSystemCard")}
+                    value={!data.systemHidden}
+                    disabled={hidingSystem || (!data.systemHidden && !data.canHideSystem)}
+                    onValueChange={(shown) => {
+                      if (shown) {
+                        if (hidingSystemRef.current) return;
+                        hidingSystemRef.current = true;
+                        setHidingSystem(true);
+                        void setSystemHidden({ hidden: false })
+                          .then(accept)
+                          .catch((reason: unknown) => toast.error(errorMessage(reason)))
+                          .finally(() => {
+                            hidingSystemRef.current = false;
+                            setHidingSystem(false);
+                          });
+                      } else {
+                        void startHideSystem(false);
+                      }
+                    }}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showAccountPill")}
+                  hint={t("settings.showAccountPillHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showAccountPill")}
+                    value={!data.hiddenUi.account}
+                    onValueChange={(shown) => updateHiddenUi({ account: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showContextPill")}
+                  hint={t("settings.showContextPillHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showContextPill")}
+                    value={!data.hiddenUi.context}
+                    onValueChange={(shown) => updateHiddenUi({ context: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showSidebarUsage")}
+                  hint={t("settings.showSidebarUsageHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showSidebarUsage")}
+                    value={!data.hiddenUi.sidebarUsage}
+                    onValueChange={(shown) => updateHiddenUi({ sidebarUsage: !shown })}
+                  />
+                </ConsoleSettingsRow>
                 <ConsoleSettingsRow visual={visual} label={t("overview.cli")} hint={data.agyPath ?? undefined}>
                   <Text style={{ ...font.small, fontFamily: mono, color: data.agyPath ? canvas.foreground : canvas.statusWarning }}>
                     {data.agyPath ? t("overview.cliValue", { version: data.agyVersion ?? "?" }) : t("overview.cliMissing")}
@@ -805,7 +928,10 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                   colors={canvas}
                   tone="warning"
                   icon="TriangleAlert"
-                  title={t("overview.defaultUnavailable", { label: displayLabel(fallback.label, t, fallback.kind) })}
+                  title={t(
+                    data.systemHidden ? "overview.defaultUnavailableHidden" : "overview.defaultUnavailable",
+                    { label: displayLabel(fallback.label, t, fallback.kind) },
+                  )}
                 />
               ) : null}
             </View>
@@ -920,13 +1046,15 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
           onClose={() => setDialog(null)}
         />
       ) : null}
-      {dialog?.kind === "orchestratorOverride" ? (
-        <AccountOrchestratorDialog
+      {dialog?.kind === "hideSystem" && data ? (
+        <ConfirmHideSystem
           colors={colors}
-          account={dialog.account}
-          onSaved={(state) => {
-            observation.setOrchestrator(state);
-            void refetch();
+          preview={dialog.preview}
+          accounts={data.accounts}
+          preferredTargetId={data.systemDuplicateOf}
+          onHidden={(state) => {
+            accept(state);
+            setDialog(null);
           }}
           onClose={() => setDialog(null)}
         />
