@@ -6,7 +6,7 @@
 
 ![Antigravity Console for Paseo](assets/hero.png)
 
-Multi-account management with smart auto-routing, model-aware fallback and proactive low-quota switching, quick sidebar quota popover, API cost & per-conversation analytics, artifacts browser & attachments, subagent inspection, interactive question and task cards, Orchestrator model control, and built-in console themes for [Paseo](https://paseo.sh)'s built-in Antigravity provider.
+Multi-account management with smart auto-routing, model-aware fallback and proactive low-quota switching, quick sidebar quota popover, API cost & per-conversation analytics, artifacts browser & attachments, subagent inspection, interactive question and task cards, terminal Orchestrator settings, and built-in console themes for [Paseo](https://paseo.sh)'s built-in Antigravity provider.
 
 Works across Paseo desktop, web, and mobile (iOS & Android), with English and Simplified Chinese (`zh-CN`) localization.
 
@@ -32,6 +32,7 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
   - Switch an active agent's account mid-conversation (**immediately** or **on next session open** without interrupting a running turn, with one-click cancel for queued switches) from the composer pill or `/account`, with inline **5H/7D remaining quota** for the active model's pool, cooldown warnings, and **model compatibility indicators**.
   - Inspect all active agents running on an account (**Agents on this account…**), jump straight to any agent, or bulk-migrate agents to another signed-in account (`Switch on next session open`, `Closed agents only`, or `Switch immediately`).
   - Inspect and recover files saved inside a profile account's isolated `HOME` (**Saved home files…**) to `~/Antigravity Console/<account>` at any time without removing the account.
+  - **Hide the System sign-in card** when you manage everything through added accounts (for example, when it is signed in to the same email as one of them; the card then shows a *Same email as …* notice with a one-click **Hide card**). Hiding never signs out `agy`'s own keychain login, so the terminal `agy` CLI keeps working; agents still on it can be migrated first, and the card comes back automatically if no signed-in added account is left. Restore it anytime with **Settings → Show system sign-in card**.
 
 - **Smart auto-routing, model-aware fallback, & proactive low-quota switching**
   - **Auto default mode** automatically selects the best eligible account for each new agent based on your chosen strategy and the model's quota pool (`Gemini`, `Argon`, or `Claude / GPT`).
@@ -45,6 +46,7 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
   - Displays each account's Google AI plan (such as `Google AI Pro` or `Google AI Ultra` via `agy acp`) and remaining `5h`, `weekly`, `daily`, or `monthly` quota meters with reset countdowns.
   - Configure **Background quota refresh** in Settings (`All accounts (every 15 min)`, `Active default only`, or `Manual and on-demand only`) to avoid scheduled background polling on idle backup accounts while still probing on demand during fallback or manual refresh.
   - Adds a compact **Sidebar Footer** bar showing the active default account's `5H` and `7D` remaining quota; clicking it opens a clean, **sidebar-aligned quick popover** with every account's quota, reset timers, one-click default switch, multi-account auto-routing toggle, async refresh, and a link to the full Console. On compact and mobile layouts the same overview opens in Paseo's expandable modal sheet.
+  - Prefer Paseo's own usage bar? Turn off **Settings → Show sidebar usage row**; the account and context composer pills have their own **Show account pill** / **Show context pill** switches too (all shown by default).
   - Registers all added profile accounts as a Paseo usage source so they appear alongside the system sign-in in Paseo's built-in **Usage** view. On Paseo `0.19+` the source refreshes only when you select **Refresh** there, like Paseo's own Antigravity card, instead of running `agy -p /usage` on Paseo's timer.
 
 - **Usage analytics, per-session cost audit, & top conversations**
@@ -74,9 +76,9 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
   - Renders each `update_steps` call as a compact expandable progress row (collapsed by default to avoid timeline spam, click to inspect the snapshot) and adds a live **Tasks** composer pill (`done/total`) with the latest confirmed checklist popover.
   - Condenses `schedule`, `run_workflow`, and `send_message` tool calls into compact expandable summary rows.
 
-- **Orchestrator planner & executor control**
-  - Choose Antigravity Orchestrator's **Planner** and **Executor** models and reasoning effort globally (saved to `~/.gemini/antigravity-cli/settings.json`), apply one-click **Quick presets** (`agy default`, `Max quality`, `Balanced`), see warnings when signed-in accounts lack a selected model family, or set **Per-account Orchestrator overrides** on individual profile accounts.
-  - Adjust on the fly from the composer pill on `gemini-pro-orchestrator*` agents or with `/orchestrator`.
+- **Orchestrator planner & executor for the terminal `agy` CLI**
+  - Choose Antigravity Orchestrator's **Planner** and **Executor** models and reasoning effort (saved to `~/.gemini/antigravity-cli/settings.json`) or apply one-click **Quick presets** (`agy default`, `Max quality`, `Balanced`).
+  - These roles only apply to the terminal `agy` CLI. Paseo agents run on `agy acp`, which (verified on `agy` 1.5.27) ignores this setting and always uses the chosen Orchestrator model's built-in planner and executor; to change the pair in Paseo, pick **Orchestrator (Neon)**, **(Carbon)**, or **(Argon)** in Paseo's model picker. Fallback quota routing for Orchestrator agents follows those built-in roles as well.
 
 - **Context window meter & current conversation totals**
   - Shows a composer pill (`used / window · %`) and detailed popover (`Cache reads`, `New input`, `Output`, window size source, and last update time) plus **cumulative totals for the current conversation** (requests, total tokens, cache share, and estimated API cost).
@@ -89,21 +91,20 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 
 | Surface | Entry / Action | Purpose |
 | --- | --- | --- |
-| **Screen & Settings** | **Command Center** → `Antigravity Console`, **Settings → Antigravity Console**, or **Console** inside the **Sidebar Footer** popover | Full console: Usage, Top conversations & API pricing, Accounts grid, Fallback & Orchestrator settings |
+| **Screen & Settings** | **Command Center** → `Antigravity Console`, **Settings → Antigravity Console**, or **Console** inside the **Sidebar Footer** popover | Full console: Usage, Top conversations & API pricing, Accounts grid, Fallback, terminal Orchestrator, and visibility settings |
 | **Sidebar Footer** | Click the `5H / 7D` quota row | Quick multi-account quota popover, one-click default switch, and auto-routing toggle |
 | **Command Center** | `Refresh Antigravity quotas`, `Open Antigravity artifacts`, `Jump to pending Antigravity question` (`⌘K` / `Ctrl+K`) | Re-check sign-in/quota across accounts, open the current agent's Artifacts panel, or jump to an agent waiting on `ask_question` |
 | **Draft Composer** | **Account** selector | Pick `Auto` or a specific Google account (with live 5H/7D quota & notes) for a new agent |
 | **Composer Attachments** | **Antigravity artifact** attachment source | Search and attach recent brain artifacts or subagent reports to any prompt |
-| **Agent Composer Pills** | **Account**, **Context**, **Tasks**, **Subagents**, **Orchestrator** | Switch account (with pool quota & model compatibility), inspect context & session cost, view live task checklist, open Subagents, or tune Orchestrator models |
+| **Agent Composer Pills** | **Account**, **Context**, **Tasks**, **Subagents** | Switch account (with pool quota & model compatibility), inspect context & session cost, view live task checklist, or open Subagents (Account and Context can be hidden in Settings) |
 | **Agent Panels** | **Artifacts**, **Subagents** | Browse main & subagent Markdown/code/image artifacts, or inspect subagent runs |
 | **Slash Command** | `/account [name or number]` | List accounts with notes & remaining quota, or switch the current agent |
-| **Slash Command** | `/orchestrator [default\|quality\|balanced\|planner <model>\|executor <model>]` | Inspect or change Orchestrator planner/executor models or apply a preset |
 | **Workspace Sidebar** | Running subagents badge | Shows active subagent count per workspace |
 | **Agent Timeline** | Subagent cards, Question cards, Compact task progress rows, Compact tool rows, Fallback notes | Live subagent status, `ask_question` summaries (interactive forms on Paseo before `0.18.2`), collapsible `update_steps` progress, condensed `schedule`/`run_workflow`/`send_message`, and retry/switch audit rows |
 
 ## Install
 
-Requires **Paseo daemon `>=0.19.0`** (**Paseo app `>=0.20.0`**) and the **Antigravity CLI** (`agy` `1.5.13` or later; Orchestrator planner/executor settings require `1.5.14`) on the daemon host. Tested on macOS daemon hosts; client UI runs on macOS, web, iOS, and Android.
+Requires **Paseo daemon `>=0.19.0`** (**Paseo app `>=0.20.0`**) and the **Antigravity CLI** (`agy` `1.5.13` or later; terminal Orchestrator planner/executor settings require `1.5.14`) on the daemon host. Tested on macOS daemon hosts; client UI runs on macOS, web, iOS, and Android.
 
 From the Paseo plugin registry (or **Settings → Plugins** inside Paseo):
 
@@ -124,7 +125,7 @@ Then open **Antigravity Console** from the Command Center (or click the quota me
 Paseo launches `agy` for every Antigravity agent. This plugin hooks those launches on the daemon host:
 
 - **Profile isolation**: Each added account gets its own `HOME` under `~/.paseo/plugin-data/antigravity-accounts/profiles/<id>/`. Top-level entries symlink back to your real home folder so agents still see your files and tools, while `agy` stores only that account's file-based sign-in inside the profile instead of the system keychain. Conversation directories link back to `~/.gemini/antigravity-cli`, so all accounts share conversations and agents can switch accounts mid-thread. If credentials ever land outside a profile, the plugin disables that profile to protect the system sign-in.
-- **Settings sync & overrides**: Before launching on an added account, the plugin atomically copies `~/.gemini/antigravity-cli/settings.json` into the profile and merges any per-account Orchestrator override. Global Orchestrator choices write the `orchestrator` field of `~/.gemini/antigravity-cli/settings.json`.
+- **Settings sync**: Before launching on an added account, the plugin atomically copies `~/.gemini/antigravity-cli/settings.json` into the profile. Orchestrator choices write the `orchestrator` field of `~/.gemini/antigravity-cli/settings.json`, which only the terminal `agy` CLI reads.
 - **Safe file recovery**: Files an agent creates directly inside a profile `HOME` can be recovered anytime (or automatically during account removal) to `~/Antigravity Console/<account name>`. When the profile and recovery folders are on different filesystem volumes, recovery copies files while preserving the originals in place, and account removal cleans up verified unchanged entries without following symlinks.
 - **System sign-in detection** runs when a turn starts and when you refresh usage. The daemon checks the single active Antigravity login item read-only, using macOS Keychain (service `gemini`, account `antigravity`), Linux Secret Service (service `gemini`, username `antigravity`), or the file `~/.gemini/jetski-standalone-oauth-token`. It extracts only the email address, immediately zeroes the credential byte buffers it handles, and caches the email lookup for three seconds. The reader never enumerates keychain entries or retains, logs, or transmits OAuth tokens. If the lookup is unavailable, it falls back to agy's login logs and previously observed account information.
 - **Usage history** opens the conversation databases under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (IDE) read-only and deduplicates shared requests by conversation and response ID. When present, the reader also consults `account-timeline.json`, `accounts.json`, and `quota-samples.json` under either directory's `plugin_data/agy-powertools/`. These optional files are read-only. Turn records and parent conversations supply explicit account assignments. Other system requests use the email observed at the request time. An unidentified profile uses its own identity until its email is known. With several known emails, earlier requests without reliable evidence appear under **Unattributed history**.
