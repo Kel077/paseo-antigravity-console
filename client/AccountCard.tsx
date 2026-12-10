@@ -28,7 +28,7 @@ export type CardAction =
   | "moveDown"
   | "toggleFallback"
   | "clearCooldown"
-  | "orchestratorOverride"
+  | "hideSystem"
   | "recoverFiles"
   | "manageAgents"
   | "signIn"
@@ -265,6 +265,8 @@ export const AccountCard = memo(function AccountCard({
   compact,
   canMoveUp,
   canMoveDown,
+  canHideSystem,
+  duplicateProfileLabel,
   menuOpen,
   weeklyEstimates,
   onToggleMenu,
@@ -280,6 +282,8 @@ export const AccountCard = memo(function AccountCard({
   compact: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
+  canHideSystem?: boolean;
+  duplicateProfileLabel?: string | null;
   menuOpen: boolean;
   weeklyEstimates?: readonly WeeklyPoolEstimate[];
   onToggleMenu(accountId: string): void;
@@ -324,13 +328,14 @@ export const AccountCard = memo(function AccountCard({
     menuItems.push({ id: "manageAgents", label: t("action.manageAgents"), icon: "Bot" });
   }
   if (isProfile) {
-    menuItems.push({ id: "orchestratorOverride", label: t("action.orchestratorOverride"), icon: "Workflow" });
     menuItems.push({ id: "recoverFiles", label: t("action.recoverFiles"), icon: "FolderInput" });
     if (account.status !== "signed-out" || !account.usable) {
       menuItems.push({ id: "signIn", label: t("action.signInAgain"), icon: "LogIn" });
     }
     if (account.status !== "signed-out") menuItems.push({ id: "signOut", label: t("action.signOut"), icon: "LogOut" });
     menuItems.push({ id: "remove", label: t("action.remove"), icon: "Trash2", danger: true });
+  } else if (canHideSystem) {
+    menuItems.push({ id: "hideSystem", label: t("action.hideSystem"), icon: "EyeOff" });
   }
 
   const useModalMenu = compact || Platform.OS !== "web";
@@ -386,11 +391,6 @@ export const AccountCard = memo(function AccountCard({
           ) : null}
           <Badge colors={colors} label={t(`kind.${account.kind}`)} icon={isProfile ? "UserRound" : "KeyRound"} />
           {!account.fallbackEnabled ? <Badge colors={colors} label={t("badgeNoFallback")} icon="ShieldOff" /> : null}
-          {account.orchestratorOverride ? (
-            <Pressable accessibilityRole="button" disabled={isBusy} onPress={() => triggerAction("orchestratorOverride")}>
-              <Badge colors={colors} label={t("badgeCustomOrchestrator")} tone="accent" icon="Workflow" />
-            </Pressable>
-          ) : null}
           {count !== undefined ? (
             <Pressable
               accessibilityRole="button"
@@ -426,6 +426,29 @@ export const AccountCard = memo(function AccountCard({
                 disabled={isBusy}
                 onPress={() => triggerAction("clearCooldown")}
               />
+            }
+          />
+        ) : null}
+
+        {!isProfile && duplicateProfileLabel ? (
+          <Callout
+            colors={colors}
+            tone="neutral"
+            icon="Copy"
+            title={t("callout.systemDuplicateTitle", { label: duplicateProfileLabel })}
+            action={
+              canHideSystem ? (
+                <Button
+                  colors={colors}
+                  size="sm"
+                  variant="secondary"
+                  icon="EyeOff"
+                  label={t("action.hideCard")}
+                  loading={busy === "hideSystem"}
+                  disabled={isBusy}
+                  onPress={() => triggerAction("hideSystem")}
+                />
+              ) : undefined
             }
           />
         ) : null}

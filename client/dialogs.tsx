@@ -5,11 +5,13 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   AUTO_ACCOUNT_ID,
   RECOVERY_FOLDER_NAME,
+  SYSTEM_ACCOUNT_ID,
   accountRemovalPreviewRpc,
   migrateAccountAgentsRpc,
   recoverSavedFilesRpc,
   routingPreviewRpc,
   savedFilesRpc,
+  setSystemHiddenRpc,
   setWorkspaceDefaultAccountRpc,
   type AccountRemovalPreview,
   type AccountSummary,
@@ -362,6 +364,187 @@ export function ConfirmRemove({
               });
             }}
           />
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+/** Confirmation & migration modal before hiding the System sign-in card while agents still reference it. */
+export function ConfirmHideSystem({
+  colors,
+  preview,
+  accounts,
+  preferredTargetId,
+  onHidden,
+  onClose,
+}: {
+  colors: Colors;
+  preview: AccountRemovalPreview;
+  accounts: readonly AccountSummary[];
+  preferredTargetId: string | null;
+  onHidden(state: AccountsState): void;
+  onClose(): void;
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const migrate = useRpc(migrateAccountAgentsRpc);
+  const setSystemHidden = useRpc(setSystemHiddenRpc);
+  const activeAgents = preview.activeAgents;
+  const runningCount = activeAgents.filter((agent) => agent.running).length;
+  const pendingInbound = preview.pendingInboundAgents;
+  const targets = useMemo(
+    () =>
+      accounts.filter(
+        (entry) => entry.kind === "profile" && entry.usable && entry.status !== "signed-out",
+      ),
+    [accounts],
+  );
+  const defaultTarget =
+    (preferredTargetId && targets.some((entry) => entry.id === preferredTargetId)
+      ? preferredTargetId
+      : targets[0]?.id) ?? "";
+  const [targetId, setTargetId] = useState<string>(defaultTarget);
+  const [busy, setBusy] = useState<"migrate" | "force" | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!targets.some((entry) => entry.id === targetId)) {
+      setTargetId(defaultTarget);
+    }
+  }, [targets, targetId, defaultTarget]);
+
+  async function onMigrateAndHide() {
+    if (!targetId || busy !== null) return;
+    setBusy("migrate");
+    setError("");
+    try {
+      const result = await migrate({
+        fromAccountId: SYSTEM_ACCOUNT_ID,
+        toAccountId: targetId,
+        mode: "after-turn",
+      });
+      const targetAccount = targets.find((entry) => entry.id === targetId);
+      const summary = t("dialog.migrateDone", {
+        label: displayLabel(result.targetLabel, t, targetAccount?.kind),
+        switched: result.switched,
+        scheduled: result.scheduled,
+        skipped: result.skipped,
+      });
+      if (result.failed.length > 0) {
+        const details = result.failed
+          .slice(0, 3)
+          .map((item) => `${item.title?.trim() || item.agentId.slice(0, 12)}: ${item.error}`)
+          .join("\n");
+        const message = `${summary} ${t("dialog.migrateFailed", { count: result.failed.length })}\n${details}`;
+        toast.error(message);
+        setError(message);
+        setBusy(null);
+        return;
+      }
+      const next = await setSystemHidden({ hidden: true, force: true });
+      toast.show(summary, { variant: "success", durationMs: 6000 });
+      onHidden(next);
+    } catch (reason) {
+      const message = errorMessage(reason);
+      toast.error(message);
+      setError(message);
+      setBusy(null);
+    }
+  }
+
+  async function onHideDirectly() {
+    if (busy !== null) return;
+    setBusy("force");
+    setError("");
+    try {
+      const next = await setSystemHidden({ hidden: true, force: true });
+      onHidden(next);
+    } catch (reason) {
+      const message = errorMessage(reason);
+      toast.error(message);
+      setError(message);
+      setBusy(null);
+    }
+  }
+
+  return (
+    <Modal open title={t("dialog.hideSystemTitle")} onOpenChange={(open) => { if (!open && busy === null) onClose(); }}>
+      <Modal.Content>
+        <Muted colors={colors}>{t("dialog.hideSystemBody")}</Muted>
+
+        {activeAgents.length > 0 ? (
+          <Callout
+            colors={colors}
+            tone="warning"
+            icon="TriangleAlert"
+            title={t("dialog.removeActiveAgentsTitle", {
+              total: activeAgents.length,
+              running: runningCount,
+            })}
+          >
+            <View style={{ gap: 2 }}>
+              {activeAgents.slice(0, 4).map((agent) => (
+                <Text key={agent.id} numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                  {`${agent.title?.trim() || agent.id.slice(0, 12)} (${agent.running ? t("dialog.agentsRunning") : t("dialog.agentsIdle")})`}
+                </Text>
+              ))}
+              {activeAgents.length > 4 ? (
+                <Muted colors={colors} small>
+                  {t("dialog.removeMore", { count: activeAgents.length - 4 })}
+                </Muted>
+              ) : null}
+            </View>
+          </Callout>
+        ) : null}
+
+        {pendingInbound.length > 0 ? (
+          <Muted colors={colors} small>
+            {t("dialog.removePendingInbound", { count: pendingInbound.length })}
+          </Muted>
+        ) : null}
+
+        {activeAgents.length > 0 && targets.length > 0 ? (
+          <SettingsSelect
+            label={t("dialog.migrateTarget")}
+            value={targetId}
+            options={targets.map((entry) => {
+              const name = displayLabel(entry.label, t, entry.kind);
+              return {
+                value: entry.id,
+                label: [name, shortPlan(entry.plan, name)].filter(Boolean).join(" · "),
+              };
+            })}
+            onValueChange={setTargetId}
+            disabled={busy !== null}
+          />
+        ) : null}
+
+        <Muted colors={colors} small>{t("dialog.hideSystemForceHint")}</Muted>
+
+        {error ? <Callout colors={colors} tone="danger" icon="CircleAlert" title={error} /> : null}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.sm }}>
+          <Button colors={colors} variant="ghost" label={t("dialog.cancel")} disabled={busy !== null} onPress={onClose} />
+          <Button
+            colors={colors}
+            variant="secondary"
+            icon="EyeOff"
+            label={t("dialog.hideSystemForce")}
+            loading={busy === "force"}
+            disabled={busy !== null}
+            onPress={() => void onHideDirectly()}
+          />
+          {activeAgents.length > 0 && targets.length > 0 ? (
+            <Button
+              colors={colors}
+              variant="primary"
+              icon="ArrowLeftRight"
+              label={t("dialog.hideSystemMigrateAndHide")}
+              loading={busy === "migrate"}
+              disabled={busy !== null || !targetId}
+              onPress={() => void onMigrateAndHide()}
+            />
+          ) : null}
         </View>
       </Modal.Content>
     </Modal>
