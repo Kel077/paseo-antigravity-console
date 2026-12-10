@@ -51,7 +51,7 @@ import {
   usageStatsRpc,
   watchAccountsSubscription,
 } from "./shared/contracts";
-import { AccountService, findSystemDuplicateOf } from "./server/accounts";
+import { AccountService } from "./server/accounts";
 import { ArtifactReader } from "./server/artifacts";
 import { ContextReader } from "./server/context";
 import { FallbackController } from "./server/fallback";
@@ -77,16 +77,7 @@ export default function contribute(server: PluginServerContext) {
   const pending = new PendingSwitches(() => service.store.isWritable());
   const accountState = async () => {
     const state = await service.state();
-    const system = state.accounts.find(account => account.kind === "system");
-    const active = history.emailAt(Date.now());
-    let systemDuplicateOf = state.systemDuplicateOf;
-    if (system && system.status !== "signed-out" && active && active !== system.email?.toLowerCase()) {
-      const snapshot = history.quotaFor(active);
-      Object.assign(system, { email: active, quota: snapshot?.quota ?? null, plan: snapshot?.plan ?? null,
-        checkedAt: snapshot ? new Date(snapshot.checkedAt).toISOString() : null });
-      systemDuplicateOf = findSystemDuplicateOf(state.accounts, state.systemHidden);
-    }
-    return { ...state, systemDuplicateOf, problems: [...state.problems, ...pending.problems()] };
+    return { ...state, problems: [...state.problems, ...pending.problems()] };
   };
   const context = new ContextReader();
   const stats = new UsageStatsReader(undefined, { history, currentAccounts: at => service.currentUsageAccounts(at) });
