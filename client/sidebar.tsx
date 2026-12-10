@@ -535,14 +535,15 @@ export function QuotaSidebarItem({ theme, layout, currentScreen, openScreen, ope
     return () => clearInterval(timer);
   }, []);
 
+  const sidebarHidden = !data || data.hiddenUi.sidebarUsage;
   // Leaving the compact layout (or hiding the row) unmounts the sheet; don't reopen it when coming back.
   useEffect(() => {
-    if (!layout.compact || data?.hiddenUi.sidebarUsage) setSheetOpen(false);
-  }, [layout.compact, data?.hiddenUi.sidebarUsage]);
+    if (!layout.compact || sidebarHidden) setSheetOpen(false);
+  }, [layout.compact, sidebarHidden]);
 
-  if (data?.hiddenUi.sidebarUsage) return null;
+  if (!data || data.hiddenUi.sidebarUsage) return null;
 
-  const account = data?.resolvedDefaultAccountId
+  const account = data.resolvedDefaultAccountId
     ? data.accounts.find((entry) => entry.id === data.resolvedDefaultAccountId)
     : undefined;
   const group = account?.quota ? groupForPool(account.quota, "gemini") : null;
