@@ -1060,6 +1060,9 @@ class InvalidSwitchTarget extends Error {}
 function switchTarget(service: AccountService, id: string) {
   try {
     service.assertAccountOpenable(id);
+    if (id === SYSTEM_ACCOUNT_ID && service.isSystemHidden()) {
+      throw new Error("System sign-in is hidden. Restore it in Settings before switching to it.");
+    }
     if (service.isRemoving(id)) throw new Error("That Antigravity account is being removed.");
     const account = service.requireAccount(id);
     if (account?.unsafeDetail || service.isUnsafe(id)) {
@@ -1274,6 +1277,20 @@ export async function listAllAgents(paseo: PaseoApi) {
   return entries;
 }
 
+function isPendingInboundForAccount(
+  pending: PendingSwitches,
+  agent: { id: string; metadata?: Metadata },
+  accountId: string,
+): boolean {
+  const queued = pending.queued(agent.id, agent.metadata);
+  return Boolean(
+    queued &&
+      queued.accountId === accountId &&
+      !pending.isRequestInvalid(agent.id, queued.requestId) &&
+      runtimeAccountFromMetadata(agent.metadata)?.consumedRequestId !== queued.requestId,
+  );
+}
+
 /** Inspects unarchived Antigravity agents bound to or queued for `accountId` and files to preserve before removal. */
 export async function previewAccountRemoval(
   paseo: PaseoApi,
@@ -1287,7 +1304,9 @@ export async function previewAccountRemoval(
   const inflightBefore = pending.activeAgentIdsForAccount(accountId);
   const [entries, savedFiles] = await Promise.all([
     listAllAgents(paseo),
-    service.savedFiles(accountId, { forRemoval: true }),
+    accountId === SYSTEM_ACCOUNT_ID
+      ? Promise.resolve({ items: [], folder: "" })
+      : service.savedFiles(accountId, { forRemoval: true }),
   ]);
   const activeAgents: AccountRemovalPreview["activeAgents"] = [];
   const pendingInboundAgents: AccountRemovalPreview["pendingInboundAgents"] = [];
@@ -1307,7 +1326,7 @@ export async function previewAccountRemoval(
         title: agent.title ?? null,
         running: turnInProgress(agent),
       });
-    } else if (pendingAccountIdFromMetadata(agent.metadata) === accountId) {
+    } else if (isPendingInboundForAccount(pending, agent, accountId)) {
       pendingInboundAgents.push({
         id: agent.id,
         title: agent.title ?? null,
@@ -1328,6 +1347,7 @@ export async function countActiveAgentsOnAccount(
   paseo: PaseoApi,
   pending: PendingSwitches,
   accountId: string,
+  options?: { includePendingInbound?: boolean },
 ): Promise<number> {
   // Capture unconfirmed intents synchronously BEFORE the first await (while `removing` is already set)
   // so an agent that confirms mid-pagination is never dropped from the union.
@@ -1349,7 +1369,10 @@ export async function countActiveAgentsOnAccount(
       continue;
     }
     if (!isAntigravityProvider(agent.provider)) continue;
-    if (pending.effectiveAccountId(agent.id, agent.metadata, paseo) === accountId) {
+    if (
+      pending.effectiveAccountId(agent.id, agent.metadata, paseo) === accountId ||
+      (options?.includePendingInbound && isPendingInboundForAccount(pending, agent, accountId))
+    ) {
       activeIds.add(agent.id);
     }
   }
@@ -1468,7 +1491,10 @@ export function registerHooks(
       const model = request.config.model?.trim() || null;
       const baseMetadata = { ...request.metadata, ...(model ? { [CREATED_MODEL_METADATA_KEY]: model } : {}) };
       const selected = request.metadata?.[ACCOUNT_METADATA_KEY];
-      const explicit = typeof selected === "string" ? selected : null;
+      const explicit =
+        typeof selected === "string" && !(selected === SYSTEM_ACCOUNT_ID && service.isSystemHidden())
+          ? selected
+          : null;
       if (explicit && explicit !== AUTO_ACCOUNT_ID) {
         const hasStaleMarker = request.metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] != null;
         if (hasStaleMarker) {
@@ -1541,6 +1567,12 @@ export function registerHooks(
         service.knownStatus(account.id) === "signed-out" ||
         !(await service.hasSignInFile(account.id))
       ) {
+        if (service.isSystemHidden()) {
+          const replacement = service.firstEligibleProfileId();
+          if (replacement && replacement !== chosen) {
+            return { ...request, metadata: { ...metadata, [ACCOUNT_METADATA_KEY]: replacement } };
+          }
+        }
         // A default that cannot run would make every new agent fail; leave it on the system sign-in.
         console.warn(
           `antigravity-accounts: default account ${chosen} cannot run; new agent stays on the system sign-in`,
@@ -1654,7 +1686,24 @@ export function registerHooks(
         const origin = automaticOrigin ?? workspaceDefault ?? ((excludedReplay || excluded.has(previousAccount)) ? expectedEffective : previousAccount);
         let accountId = consumed?.accountId ?? redirect?.accountId ?? origin;
         const createdAuto = !history && request.reason === "create" && !consumed && !workspaceDefault && metadata?.[CREATED_AUTO_METADATA_KEY] === true;
-        const auto = createdAuto || workspaceDefault === AUTO_ACCOUNT_ID || (!workspaceDefault && expectedEffective === AUTO_ACCOUNT_ID);
+        let auto = createdAuto || workspaceDefault === AUTO_ACCOUNT_ID || (!workspaceDefault && expectedEffective === AUTO_ACCOUNT_ID);
+        // An agent bound to the hidden System sign-in is routed like a new agent when reopened:
+        // workspace default first, then global default / Auto.
+        const hiddenSystemReroute =
+          !history && !consumed && accountId === SYSTEM_ACCOUNT_ID && service.isSystemHidden();
+        if (hiddenSystemReroute) {
+          const state = await wait(service.state());
+          check();
+          const wsDefault = service.workspaceDefaultFor(request.workspaceId);
+          const targetDefault = wsDefault ?? state.defaultAccountId;
+          if (targetDefault === AUTO_ACCOUNT_ID || targetDefault === SYSTEM_ACCOUNT_ID) {
+            accountId = AUTO_ACCOUNT_ID;
+            auto = true;
+          } else {
+            accountId = targetDefault;
+            auto = false;
+          }
+        }
         if (!consumed && auto && (excluded.has(accountId) || (createdAuto &&
             (!fallback?.isEligible(accountId, model) || await wait(fallback.healthOf(accountId, model)))))) {
           accountId = AUTO_ACCOUNT_ID;
@@ -1662,12 +1711,15 @@ export function registerHooks(
         if (accountId === AUTO_ACCOUNT_ID) {
           const picked = fallback ? await wait(fallback.pickHealthyBest(model, excluded)) : null;
           check();
-          if (!picked && !history) throw new Error("Auto account routing found no eligible account for this agent. Select a signed-in account.");
-          accountId = picked ?? SYSTEM_ACCOUNT_ID;
+          const fallbackProfile = !picked && hiddenSystemReroute ? service.firstEligibleProfileId() : null;
+          if (!picked && !fallbackProfile && !history) {
+            throw new Error("Auto account routing found no eligible account for this agent. Select a signed-in account.");
+          }
+          accountId = picked ?? fallbackProfile ?? SYSTEM_ACCOUNT_ID;
         }
-        let redirectFrom = redirect?.redirectFrom;
-        let reason: FallbackEvent["reason"] | null = redirect?.reason ?? null;
-        const confirmedReplay = Boolean(redirect?.confirmed && redirect.accountId === accountId);
+        let redirectFrom = hiddenSystemReroute ? undefined : redirect?.redirectFrom;
+        let reason: FallbackEvent["reason"] | null = hiddenSystemReroute ? null : (redirect?.reason ?? null);
+        const confirmedReplay = !hiddenSystemReroute && Boolean(redirect?.confirmed && redirect.accountId === accountId);
         const cancelled = preparingRequest && pending.requestState(agentId, preparingRequest) === "cancelled";
         const chooseRedirect = async (from: string) => {
           if (history || !fallback || !service.fallbackSettings().enabled) return null;
@@ -1689,7 +1741,7 @@ export function registerHooks(
           }
           return next && service.fallbackSettings().enabled ? { accountId: next, reason: problem ?? "low-quota" as const } : null;
         };
-        if (!history && !consumed && !cancelled && !redirect) {
+        if (!history && !consumed && !cancelled && (hiddenSystemReroute || !redirect)) {
           const next = await chooseRedirect(accountId);
           if (next) {
             redirectFrom = accountId;
@@ -1832,7 +1884,10 @@ export function registerHooks(
           continue;
         }
         // Final synchronous check after the last await and immediately before commitOpenAccount so
-        // concurrent account removal/isolation can never slip between validation and env delivery.
+        // concurrent account removal/isolation/hiding can never slip between validation and env delivery.
+        if (!history && accountId === SYSTEM_ACCOUNT_ID && service.isSystemHidden()) {
+          continue;
+        }
         if (!history && accountId !== SYSTEM_ACCOUNT_ID) {
           const liveAccount = service.store.get(accountId);
           if (!liveAccount || service.isRemoving(accountId) || service.isUnsafe(accountId)) {
@@ -1920,7 +1975,9 @@ export function registerHooks(
       };
       const runPostTurn = async () => {
         const accountId = await recordTurn(paseo, agent, turnId, false, finishedAt, frozen);
-        if (disposed || accountId === AUTO_ACCOUNT_ID) return;
+        if (disposed || accountId === AUTO_ACCOUNT_ID || (accountId === SYSTEM_ACCOUNT_ID && service.isSystemHidden())) {
+          return;
+        }
         clearTimeout(quotaRefresh.get(accountId));
         quotaRefresh.set(
           accountId,

@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { OrchestratorChoice } from "../shared/contracts";
 import {
   REAL_CLI_DIR,
   REAL_GEMINI,
@@ -33,7 +32,6 @@ interface ProfileSyncState {
   realHomeMtimeMs: number;
   realGeminiMtimeMs: number;
   settingsMtimeMs: number;
-  orchestratorKey: string;
 }
 
 const syncedProfiles = new Map<string, ProfileSyncState>();
@@ -124,12 +122,9 @@ async function mirror(
   await pruneLinks(destinationDir, sourceDir, keep);
 }
 
-async function syncProfile(accountId: string, orchestratorOverride?: OrchestratorChoice | null): Promise<string> {
+async function syncProfile(accountId: string): Promise<string> {
   const home = profileHome(accountId);
   const cli = profileCliDir(accountId);
-  const orchestratorKey = orchestratorOverride
-    ? `${orchestratorOverride.planner === undefined ? "<inherit>" : (orchestratorOverride.planner ?? "")}\0${orchestratorOverride.executor === undefined ? "<inherit>" : (orchestratorOverride.executor ?? "")}`
-    : "";
   const [homeStat, geminiStat, settingsStat, cliStat] = await Promise.all([
     fs.stat(REAL_HOME).catch(() => null),
     fs.stat(REAL_GEMINI).catch(() => null),
@@ -148,11 +143,11 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
     cached.realHomeMtimeMs === realHomeMtimeMs &&
     cached.realGeminiMtimeMs === realGeminiMtimeMs
   ) {
-    if (cached.settingsMtimeMs === settingsMtimeMs && cached.orchestratorKey === orchestratorKey) {
+    if (cached.settingsMtimeMs === settingsMtimeMs) {
       return home;
     }
-    await syncSettings(cli, orchestratorOverride);
-    syncedProfiles.set(accountId, { realHomeMtimeMs, realGeminiMtimeMs, settingsMtimeMs, orchestratorKey });
+    await syncSettings(cli);
+    syncedProfiles.set(accountId, { realHomeMtimeMs, realGeminiMtimeMs, settingsMtimeMs });
     return home;
   }
 
@@ -176,40 +171,17 @@ async function syncProfile(accountId: string, orchestratorOverride?: Orchestrato
       await ensureLink(path.join(cli, name), target);
     }),
   );
-  await syncSettings(cli, orchestratorOverride);
-  syncedProfiles.set(accountId, { realHomeMtimeMs, realGeminiMtimeMs, settingsMtimeMs, orchestratorKey });
+  await syncSettings(cli);
+  syncedProfiles.set(accountId, { realHomeMtimeMs, realGeminiMtimeMs, settingsMtimeMs });
   return home;
 }
 
-function applyOrchestratorOverride(
-  raw: string,
-  override: OrchestratorChoice,
-): string {
-  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1).trim() : raw.trim();
-  const base: Record<string, unknown> = text ? (JSON.parse(text) as Record<string, unknown>) : {};
-  const existing =
-    base.orchestrator && typeof base.orchestrator === "object" && !Array.isArray(base.orchestrator)
-      ? { ...(base.orchestrator as Record<string, unknown>) }
-      : {};
-  if (override.planner !== undefined) {
-    if (override.planner) existing.planner = override.planner;
-    else delete existing.planner;
-  }
-  if (override.executor !== undefined) {
-    if (override.executor) existing.executor = override.executor;
-    else delete existing.executor;
-  }
-  if (Object.keys(existing).length > 0) base.orchestrator = existing;
-  else delete base.orchestrator;
-  return `${JSON.stringify(base, null, 2)}\n`;
-}
-
 /**
- * Atomically writes agy's settings.json into the profile, merging an optional per-account
- * Orchestrator override. A copy (via temp + rename), not a link: agy replaces the file when it
- * saves, and atomic replacement avoids a running agy process ever reading a truncated file.
+ * Atomically mirrors agy's settings.json into the profile. A copy (via temp + rename), not a
+ * link: agy replaces the file when it saves, and atomic replacement avoids a running agy process
+ * ever reading a truncated file.
  */
-async function syncSettings(cli: string, orchestratorOverride?: OrchestratorChoice | null): Promise<void> {
+async function syncSettings(cli: string): Promise<void> {
   const target = path.join(cli, "settings.json");
   let body: string | null = null;
   try {
@@ -217,13 +189,6 @@ async function syncSettings(cli: string, orchestratorOverride?: OrchestratorChoi
   } catch (error) {
     if (errorCode(error) !== "ENOENT") throw error;
     body = null;
-  }
-  if (orchestratorOverride) {
-    try {
-      body = applyOrchestratorOverride(body ?? "{}", orchestratorOverride);
-    } catch {
-      // Keep raw file if user's settings.json is malformed rather than breaking launch.
-    }
   }
   if (body === null) {
     // No settings of its own: a stale copy must not keep an old choice alive.
@@ -253,8 +218,8 @@ async function syncSettings(cli: string, orchestratorOverride?: OrchestratorChoi
 }
 
 /** Creates or refreshes an account's profile and returns its HOME. Safe to call concurrently. */
-export function ensureProfile(accountId: string, orchestratorOverride?: OrchestratorChoice | null): Promise<string> {
-  return withLock(accountId, () => syncProfile(accountId, orchestratorOverride));
+export function ensureProfile(accountId: string): Promise<string> {
+  return withLock(accountId, () => syncProfile(accountId));
 }
 
 /**

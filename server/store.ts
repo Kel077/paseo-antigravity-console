@@ -5,12 +5,13 @@ import { z } from "zod";
 import {
   SYSTEM_ACCOUNT_ID,
   DEFAULT_CONSOLE_THEME,
+  DEFAULT_HIDDEN_UI,
   backgroundRefreshModeSchema,
   consoleThemeIdSchema,
   defaultAccountIdSchema,
   fallbackStrategySchema,
-  orchestratorChoiceSchema,
   type ConsoleThemeId,
+  type HiddenUi,
 } from "../shared/contracts";
 import { storeFile } from "./paths";
 
@@ -25,8 +26,6 @@ const storedAccountSchema = z.object({
   unsafeDetail: z.string().nullable().default(null),
   /** Whether automatic fallback may switch turns onto this account. */
   fallbackEnabled: z.boolean().default(true),
-  /** Per-account Orchestrator override; null inherits the global settings.json choice. */
-  orchestrator: orchestratorChoiceSchema.nullable().default(null),
   /** Optional short note/tag for this account. */
   note: z.string().nullable().default(null),
 });
@@ -52,6 +51,16 @@ const storeSchema = z.object({
   backgroundRefresh: backgroundRefreshModeSchema.default("all"),
   /** Console screen theme; the plugin's own look, independent of Paseo's appearance. */
   consoleTheme: consoleThemeIdSchema.default(DEFAULT_CONSOLE_THEME),
+  /** Composer pills and sidebar row the user chose to hide. */
+  hiddenUi: z
+    .object({
+      account: z.boolean().default(false),
+      context: z.boolean().default(false),
+      sidebarUsage: z.boolean().default(false),
+    })
+    .default({ ...DEFAULT_HIDDEN_UI }),
+  /** True when the System sign-in slot is hidden from pickers, routing, and background probes. */
+  systemHidden: z.boolean().default(false),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).default({}),
 });
@@ -59,9 +68,15 @@ const storeSchema = z.object({
 export type StoredAccount = z.infer<typeof storedAccountSchema>;
 export type StoreData = z.infer<typeof storeSchema>;
 
-/** Normalizes the priority order so every existing account id appears once. */
-export function orderedAccountIds(data: Readonly<StoreData>): string[] {
-  const valid = new Set<string>([SYSTEM_ACCOUNT_ID, ...data.accounts.map((account) => account.id)]);
+/** Normalizes the priority order so every visible account id appears once. */
+export function orderedAccountIds(
+  data: Readonly<StoreData>,
+  options?: { includeHiddenSystem?: boolean },
+): string[] {
+  const includeSystem = options?.includeHiddenSystem === true || !data.systemHidden;
+  const valid = new Set<string>(
+    includeSystem ? [SYSTEM_ACCOUNT_ID, ...data.accounts.map((account) => account.id)] : data.accounts.map((account) => account.id),
+  );
   const seen = new Set<string>();
   const result: string[] = [];
   for (const id of data.order) {
@@ -70,7 +85,7 @@ export function orderedAccountIds(data: Readonly<StoreData>): string[] {
       result.push(id);
     }
   }
-  if (!seen.has(SYSTEM_ACCOUNT_ID)) {
+  if (includeSystem && !seen.has(SYSTEM_ACCOUNT_ID)) {
     seen.add(SYSTEM_ACCOUNT_ID);
     result.push(SYSTEM_ACCOUNT_ID);
   }
@@ -125,8 +140,6 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
         continue;
       }
       const item = entry as Record<string, unknown>;
-      const orch = orchestratorChoiceSchema.nullable().safeParse(item.orchestrator ?? null);
-      if (!orch.success) warnings.push(`accounts[${i}].orchestrator was invalid and reset`);
       const sanitized = {
         id: item.id,
         label: typeof item.label === "string" && item.label.trim() ? item.label : "Account",
@@ -139,7 +152,6 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
           ? item.unsafeDetail ?? null
           : "Account disabled: corrupted safety metadata in accounts.json",
         fallbackEnabled: item.fallbackEnabled === undefined || item.fallbackEnabled === true,
-        orchestrator: orch.success ? orch.data : null,
         note: sanitizeNote(item.note, `accounts[${i}].note`),
       };
       const parsed = storedAccountSchema.safeParse(sanitized);
@@ -194,6 +206,27 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     warnings.push("consoleTheme was invalid and reset");
   }
 
+  const hiddenUi: HiddenUi = { ...DEFAULT_HIDDEN_UI };
+  if (src.hiddenUi !== undefined) {
+    if (!src.hiddenUi || typeof src.hiddenUi !== "object" || Array.isArray(src.hiddenUi)) {
+      warnings.push("hiddenUi was invalid and reset");
+    } else {
+      const rawHidden = src.hiddenUi as Record<string, unknown>;
+      for (const key of ["account", "context", "sidebarUsage"] as const) {
+        const val = rawHidden[key];
+        if (val === undefined) continue;
+        if (typeof val === "boolean") hiddenUi[key] = val;
+        else warnings.push(`hiddenUi.${key} was invalid and reset`);
+      }
+    }
+  }
+
+  let systemHidden = false;
+  if (src.systemHidden !== undefined) {
+    if (typeof src.systemHidden === "boolean") systemHidden = src.systemHidden;
+    else warnings.push("systemHidden was invalid and reset");
+  }
+
   const workspaceDefaults: Record<string, z.infer<typeof defaultAccountIdSchema>> = {};
   if (src.workspaceDefaults && typeof src.workspaceDefaults === "object" && !Array.isArray(src.workspaceDefaults)) {
     for (const [wsId, val] of Object.entries(src.workspaceDefaults as Record<string, unknown>)) {
@@ -222,6 +255,8 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
     },
     backgroundRefresh: backgroundRefreshResult.success ? backgroundRefreshResult.data : "all",
     consoleTheme: consoleThemeResult.success ? consoleThemeResult.data : DEFAULT_CONSOLE_THEME,
+    hiddenUi,
+    systemHidden,
     workspaceDefaults,
   });
 
