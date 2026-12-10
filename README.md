@@ -14,6 +14,8 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 
 ![Accounts and settings, with Console theme set to Follow Paseo](assets/accounts.png)
 
+![System sign-in card flagged as the same email as an added account, with one-click Hide card](assets/system-duplicate.png)
+
 ![The five console themes: Follow Paseo (default), Obsidian, Midnight Slate, Graphite Teal, and Daylight Slate](assets/themes.png)
 
 ![Artifacts browser panel](assets/artifacts.png)
