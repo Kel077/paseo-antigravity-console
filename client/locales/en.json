@@ -10,7 +10,8 @@
     "cli": "Antigravity CLI",
     "cliMissing": "Not found",
     "cliValue": "agy {{version}}",
-    "defaultUnavailable": "“{{label}}” is not signed in; new agents use the system sign-in"
+    "defaultUnavailable": "“{{label}}” is not signed in; new agents use the system sign-in",
+    "defaultUnavailableHidden": "“{{label}}” is not signed in; new agents use another signed-in account"
   },
   "accountsHeading": "Accounts",
   "settingsHeading": "Settings",
@@ -27,7 +28,6 @@
   },
   "badgeDefault": "Default",
   "badgeNoFallback": "Manual only",
-  "badgeCustomOrchestrator": "Custom orchestrator",
   "badgeCooldown": "Cooling down ({{pool}}, {{time}})",
   "cooldownPool": {
     "unknown": "default model",
@@ -68,7 +68,8 @@
     "enableFallback": "Include in auto-switch",
     "disableFallback": "Exclude from auto-switch",
     "clearCooldown": "Clear cooldown",
-    "orchestratorOverride": "Orchestrator models…",
+    "hideSystem": "Hide system sign-in",
+    "hideCard": "Hide card",
     "recoverFiles": "Saved home files…",
     "manageAgents": "Agents on this account…",
     "signIn": "Sign in",
@@ -80,7 +81,8 @@
     "signedOutTitle": "Not signed in",
     "systemSignedOutBody": "Run agy in a terminal to sign in.",
     "errorTitle": "Check failed",
-    "unusableTitle": "Turned off to protect the system sign-in"
+    "unusableTitle": "Turned off to protect the system sign-in",
+    "systemDuplicateTitle": "Same email as “{{label}}”"
   },
   "empty": {
     "title": "Add another Google account"
@@ -143,10 +145,11 @@
     "migrateNoTarget": "No other signed-in account available.",
     "migrateDone": "Migrated to “{{label}}”: {{switched}} switched, {{scheduled}} scheduled, {{skipped}} skipped.",
     "migrateFailed": "{{count}} failed to migrate.",
-    "overrideTitle": "Orchestrator for “{{label}}”",
-    "overrideInherit": "Inherit global setting",
-    "overrideCustom": "Override for this account",
-    "overrideSaved": "Saved Orchestrator setting for “{{label}}”"
+    "hideSystemTitle": "Hide System sign-in?",
+    "hideSystemBody": "Hides the System sign-in card in Paseo without touching agy’s own keychain login, so the terminal agy CLI keeps working.",
+    "hideSystemForceHint": "Hiding directly leaves those agents running; when reopened, they will route using your default account.",
+    "hideSystemMigrateAndHide": "Migrate & hide",
+    "hideSystemForce": "Hide directly"
   },
   "signin": {
     "title": "Sign in to “{{label}}”",
@@ -240,6 +243,7 @@
       "signed-out": "Not signed in",
       "cooldown": "Cooling down",
       "unsupported-model": "Model unsupported",
+      "same-email": "Same email as the failing account",
       "exhausted": "Quota exhausted",
       "unknown-quota": "Quota unknown",
       "low-score": "Lower priority",
@@ -441,7 +445,16 @@
     "backgroundRefreshHint": "Controls scheduled background quota and model checks. Idle backup accounts still refresh on demand during fallback or when you click Refresh.",
     "backgroundRefreshAll": "All accounts (every 15 min)",
     "backgroundRefreshActive": "Active default only",
-    "backgroundRefreshManual": "Manual and on-demand only"
+    "backgroundRefreshManual": "Manual and on-demand only",
+    "showSystemCard": "Show system sign-in card",
+    "showSystemCardHint": "Hiding only removes the card from Paseo; your terminal agy CLI stays signed in",
+    "showSystemCardDisabledHint": "Sign in to at least one added account before hiding System sign-in",
+    "showAccountPill": "Show account pill",
+    "showAccountPillHint": "Show the Antigravity account switcher above the agent composer",
+    "showContextPill": "Show context pill",
+    "showContextPillHint": "Show the context window and session usage pill above the agent composer",
+    "showSidebarUsage": "Show sidebar usage row",
+    "showSidebarUsageHint": "Show Antigravity quota bars in the sidebar footer"
   },
   "fallback": {
     "switch": "{{from}}: {{reason}}. Switched to {{to}} and continued.",
@@ -542,31 +555,15 @@
     }
   },
   "orchestrator": {
-    "planner": "Planner",
-    "executor": "Executor",
     "default": "agy default",
-    "inheritRole": "Inherit global ({{model}})",
-    "effectivePreview": "Effective configuration ({{scope}})",
-    "pillTitle": "Orchestrator models",
-    "pillDefault": "Default",
-    "pillOverride": "Per-account override",
-    "missingOn": "Not available on {{accounts}}; agy's default is used there",
+    "terminalOnlyTitle": "Terminal agy CLI only",
+    "terminalOnlyBody": "These settings only affect the terminal agy CLI. Paseo agents run on agy acp and always use the built-in planner and executor of the chosen Orchestrator model. To change the combination in Paseo, pick Orchestrator (Neon), (Carbon), or (Argon) in Paseo’s model picker.",
     "presets": "Quick presets",
     "presetDefault": "agy default",
     "presetQuality": "Max quality",
     "presetBalanced": "Balanced",
-    "applied": {
-      "now": "Saved; this agent reopened with it",
-      "after-turn": "Saved; applies to this agent after this turn",
-      "none": "Saved for new sessions"
-    },
-    "manage": "Settings…",
     "settingsPlanner": "Orchestrator planner",
-    "settingsExecutor": "Orchestrator executor",
-    "slash": "Show or change Orchestrator planner/executor (e.g. default, quality, balanced)",
-    "slashHint": "[default|quality|balanced|planner <name>|executor <name>]",
-    "slashCurrent": "Orchestrator — Planner: {{planner}} · Executor: {{executor}}",
-    "slashNoMatch": "No matching Orchestrator model or preset."
+    "settingsExecutor": "Orchestrator executor"
   },
   "questions": {
     "heading": "Question",

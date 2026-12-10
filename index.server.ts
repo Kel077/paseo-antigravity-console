@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  SYSTEM_ACCOUNT_ID,
   accountRemovalPreviewRpc,
   agentTasksRpc,
   cancelPendingSwitchRpc,
@@ -32,8 +33,10 @@ import {
   setConsoleThemeRpc,
   setDefaultAccountRpc,
   setFallbackRpc,
+  setHiddenUiRpc,
   setOrchestratorRpc,
   setPricingRpc,
+  setSystemHiddenRpc,
   setWorkspaceDefaultAccountRpc,
   signOutAccountRpc,
   startSignInAsyncRpc,
@@ -74,13 +77,6 @@ export default function contribute(server: PluginServerContext) {
   const pending = new PendingSwitches(() => service.store.isWritable());
   const accountState = async () => {
     const state = await service.state();
-    const system = state.accounts.find(account => account.kind === "system");
-    const active = history.emailAt(Date.now());
-    if (system && system.status !== "signed-out" && active && active !== system.email?.toLowerCase()) {
-      const snapshot = history.quotaFor(active);
-      Object.assign(system, { email: active, quota: snapshot?.quota ?? null, plan: snapshot?.plan ?? null,
-        checkedAt: snapshot ? new Date(snapshot.checkedAt).toISOString() : null });
-    }
     return { ...state, problems: [...state.problems, ...pending.problems()] };
   };
   const context = new ContextReader();
@@ -185,7 +181,7 @@ export default function contribute(server: PluginServerContext) {
       subagents.forget(agentId);
     },
   }))];
-  removers.push(...orchestrator.register(server));
+  removers.push(...orchestrator.register());
   server.registerUsageSource(createUsageSource(service));
 
   server.handle(listAccountsRpc, async ({ refresh }) => {
@@ -235,9 +231,9 @@ export default function contribute(server: PluginServerContext) {
     return accountState();
   });
 
-  server.handle(setAccountOptionsRpc, async ({ accountId, fallbackEnabled, note, orchestratorOverride }) => {
+  server.handle(setAccountOptionsRpc, async ({ accountId, fallbackEnabled, note }) => {
     await ready;
-    await service.setAccountOptions(accountId, { fallbackEnabled, note, orchestratorOverride });
+    await service.setAccountOptions(accountId, { fallbackEnabled, note });
     return accountState();
   });
 
@@ -279,6 +275,24 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setConsoleThemeRpc, async ({ theme }) => {
     await ready;
     await service.setConsoleTheme(theme);
+    return accountState();
+  });
+
+  server.handle(setHiddenUiRpc, async (patch) => {
+    await ready;
+    await service.setHiddenUi(patch);
+    return accountState();
+  });
+
+  server.handle(setSystemHiddenRpc, async ({ hidden, force }, { paseo }) => {
+    await ready;
+    await service.setSystemHidden(hidden, {
+      force,
+      checkActiveAgents:
+        hidden && !force
+          ? () => countActiveAgentsOnAccount(paseo, pending, SYSTEM_ACCOUNT_ID, { includePendingInbound: true })
+          : undefined,
+    });
     return accountState();
   });
 
@@ -463,20 +477,15 @@ export default function contribute(server: PluginServerContext) {
     artifacts.searchAttachments(query, conversationIds),
   );
 
-  server.handle(getOrchestratorRpc, async ({ refresh, background, accountId }) => {
+  server.handle(getOrchestratorRpc, async ({ refresh, background }) => {
     await ready;
-    return orchestrator.state(refresh ?? false, { background, accountId });
+    return orchestrator.state(refresh ?? false, { background });
   });
 
-  server.handle(
-    setOrchestratorRpc,
-    async ({ planner, executor, accountId, inheritGlobal, replaceOverride, applyTo }, { paseo }) => {
-      await ready;
-      const state = await orchestrator.save({ planner, executor, accountId, inheritGlobal, replaceOverride });
-      const applied = applyTo ? await orchestrator.apply(paseo, applyTo) : "none";
-      return { state, applied };
-    },
-  );
+  server.handle(setOrchestratorRpc, async ({ planner, executor }) => {
+    await ready;
+    return orchestrator.save({ planner, executor });
+  });
 
   // Must return synchronously: a returned promise closes the subscription when it settles.
   server.handle(watchAccountsSubscription, (_input, { push, signal }) => {

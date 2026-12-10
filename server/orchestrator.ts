@@ -1,31 +1,27 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   SYSTEM_ACCOUNT_ID,
   accountSupportsModel,
-  isAntigravityProvider,
   type ModelFamily,
-  type OrchestratorChoice,
   type OrchestratorState,
 } from "../shared/contracts";
 import type { AccountService } from "./accounts";
 import { NEEDS_SIGN_IN, commandEnv, runAgy } from "./agy";
 import { REAL_CLI_DIR, REAL_SETTINGS_FILE, paseoHome, profileHome } from "./paths";
-import type { PaseoApi } from "./types";
 
 /**
- * agy 1.5.14 runs its Orchestrator models as a planner that hands the plan to an executor. Which
- * models play those roles comes from `"orchestrator": { "planner", "executor" }` in agy's
- * settings.json (values are model labels such as `Gemini 4 Carbon (High)`), not from the
- * Orchestrator model's own name. A planner the account cannot run falls back to agy's default.
+ * agy's `"orchestrator": { "planner", "executor" }` in ~/.gemini/antigravity-cli/settings.json
+ * configures the planner and executor used by the terminal `agy` CLI (interactive and `-p`).
+ * `agy acp` (which Paseo agents run on) ignores this setting and uses each Orchestrator model's
+ * built-in planner and executor.
  */
 const SETTINGS_FILE = REAL_SETTINGS_FILE;
 
 /** Model families agy accepts in each role (agy's built-in `orchestrator-model-roles`). */
-const PLANNER_FAMILIES = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"];
-const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "claude-sonnet-5-5"];
+export const PLANNER_FAMILIES = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "claude-opus-5-5"];
+export const EXECUTOR_FAMILIES = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"];
 
 const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const LABEL_EFFORT = /^(.*?)\s*\(([^()]+)\)\s*$/;
@@ -157,36 +153,11 @@ export class OrchestratorSettings {
   private readonly catalogs = new Map<string, Catalog>();
   private readonly fetching = new Map<string, Promise<CatalogModel[] | null>>();
   private readonly failures = new Map<string, number>();
-  private readonly pendingReloads = new Set<string>();
-  private readonly timers = new Set<NodeJS.Timeout>();
-  private globalSettingsCache: { planner: string | null; executor: string | null } = { planner: null, executor: null };
   private writing: Promise<unknown> = Promise.resolve();
   private writeSeq = 0;
 
   constructor(private readonly service: AccountService) {
     this.service.setModelProvider((accountId) => this.cachedModelIds(accountId));
-    // Prime global orchestrator settings cache asynchronously so synchronous routing paths stay aligned.
-    void this.refreshGlobalSettingsCache();
-  }
-
-  private async refreshGlobalSettingsCache(): Promise<{ planner: string | null; executor: string | null }> {
-    const settings = await readSettingsJson().catch((): SettingsJson => ({}));
-    const next = {
-      planner: savedRole(settings, "planner"),
-      executor: savedRole(settings, "executor"),
-    };
-    this.globalSettingsCache = next;
-    return next;
-  }
-
-  /** Synchronous view of effective planner and executor models for an account (override -> cached global). */
-  cachedEffectiveModelsForAccount(accountId: string): { planner: string | null; executor: string | null } {
-    if (accountId === SYSTEM_ACCOUNT_ID) return { ...this.globalSettingsCache };
-    const override = this.service.store.get(accountId)?.orchestrator ?? null;
-    return {
-      planner: override && override.planner !== undefined ? override.planner : this.globalSettingsCache.planner,
-      executor: override && override.executor !== undefined ? override.executor : this.globalSettingsCache.executor,
-    };
   }
 
   invalidateAccount(accountId: string): void {
@@ -251,21 +222,11 @@ export class OrchestratorSettings {
     return this.supportsModel(accountId, model);
   }
 
-  /** Resolves the effective planner and executor model labels for an account (override -> global settings). */
-  async effectiveModelsForAccount(accountId: string): Promise<{ planner: string | null; executor: string | null }> {
-    const global = await this.refreshGlobalSettingsCache();
-    if (accountId === SYSTEM_ACCOUNT_ID) {
-      return { ...global };
-    }
-    const override = this.service.store.get(accountId)?.orchestrator ?? null;
-    return {
-      planner: override && override.planner !== undefined ? override.planner : global.planner,
-      executor: override && override.executor !== undefined ? override.executor : global.executor,
-    };
-  }
-
   private catalog(accountId: string, identity: string, refresh: boolean): Promise<CatalogModel[] | null> {
-    // Never launch `agy models` against an isolated/unsafe profile account.
+    // Never probe a hidden system slot or an isolated/unsafe profile account.
+    if (accountId === SYSTEM_ACCOUNT_ID && this.service.isSystemHidden()) {
+      return Promise.resolve(null);
+    }
     if (accountId !== SYSTEM_ACCOUNT_ID && this.service.isUnsafe(accountId)) {
       return Promise.resolve(null);
     }
@@ -317,7 +278,7 @@ export class OrchestratorSettings {
 
   async state(
     refresh = false,
-    options?: { background?: boolean; accountId?: string },
+    options?: { background?: boolean },
   ): Promise<OrchestratorState> {
     await this.service.init();
     const accountState = await this.service.state();
@@ -326,12 +287,10 @@ export class OrchestratorSettings {
     const activeId =
       accounts.find((account) => account.id === accountState.resolvedDefaultAccountId)?.id ??
       accounts[0]?.id ??
-      SYSTEM_ACCOUNT_ID;
+      null;
     const background = options?.background === true;
-    const targetAccountId = options?.accountId;
 
     const shouldProbe = (id: string): boolean => {
-      if (targetAccountId) return id === targetAccountId;
       if (refresh) {
         if (!background || mode === "all") return true;
         return mode === "active" && id === activeId;
@@ -371,86 +330,40 @@ export class OrchestratorSettings {
     let settings: SettingsJson = {};
     try {
       settings = await readSettingsJson();
-      this.globalSettingsCache = {
-        planner: savedRole(settings, "planner"),
-        executor: savedRole(settings, "executor"),
-      };
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
     }
     if (!ordered.size && !error && probedAny) error = "No signed-in account could list its models.";
-    const overrides: Record<string, OrchestratorChoice> = {};
-    for (const account of accountState.accounts) {
-      if (account.kind === "profile" && account.orchestratorOverride) {
-        overrides[account.id] = account.orchestratorOverride;
-      }
-    }
-    const accountVariants: Record<string, string[]> = {};
-    for (const [id, models] of ordered) {
-      accountVariants[id] = [...new Set(models.map((m) => m.label))];
-    }
     return {
       planner: savedRole(settings, "planner"),
       executor: savedRole(settings, "executor"),
-      overrides,
       planners: familiesFor(PLANNER_FAMILIES, ordered, curated),
       executors: familiesFor(EXECUTOR_FAMILIES, ordered, curated),
-      accountVariants,
       error,
     };
   }
 
   /**
-   * Saves the planner and executor either globally (agy's settings.json) or as a per-account
-   * override for a profile account. `null` restores agy's default.
+   * Saves the terminal `agy` planner and executor into global settings.json.
+   * `null` restores agy's default; `undefined` leaves the role unchanged.
    */
   async save(update: {
     planner?: string | null;
     executor?: string | null;
-    accountId?: string;
-    inheritGlobal?: boolean;
-    replaceOverride?: boolean;
   }): Promise<OrchestratorState> {
     await this.service.store.load();
     this.service.store.assertWritable();
-    if (update.accountId === SYSTEM_ACCOUNT_ID) {
-      throw new Error("The system account uses the global Orchestrator setting.");
-    }
-    // Restoring global inheritance or resetting to agy default needs no model catalog probe first.
-    if (update.accountId && update.inheritGlobal) {
-      await this.service.patchAccountOrchestrator(update.accountId, { inheritGlobal: true });
-      return this.state(false, { background: true, accountId: update.accountId });
-    }
     const needsValidation = Boolean(update.planner || update.executor);
     if (needsValidation) {
-      const state = await this.state(false, { accountId: update.accountId });
+      const state = await this.state(false);
       const known = (families: readonly ModelFamily[], label: string) =>
         families.some((family) => family.variants.some((variant) => variant.label === label));
-      const accountAllowed = update.accountId ? state.accountVariants?.[update.accountId] : undefined;
-      if (update.planner) {
-        if (!known(state.planners, update.planner)) {
-          throw new Error(`${update.planner} is not a planner model your accounts can use.`);
-        }
-        if (accountAllowed && !accountAllowed.includes(update.planner)) {
-          throw new Error(`${update.planner} is not available on this account.`);
-        }
+      if (update.planner && !known(state.planners, update.planner)) {
+        throw new Error(`${update.planner} is not a planner model your accounts can use.`);
       }
-      if (update.executor) {
-        if (!known(state.executors, update.executor)) {
-          throw new Error(`${update.executor} is not an executor model your accounts can use.`);
-        }
-        if (accountAllowed && !accountAllowed.includes(update.executor)) {
-          throw new Error(`${update.executor} is not available on this account.`);
-        }
+      if (update.executor && !known(state.executors, update.executor)) {
+        throw new Error(`${update.executor} is not an executor model your accounts can use.`);
       }
-    }
-    if (update.accountId) {
-      await this.service.patchAccountOrchestrator(update.accountId, {
-        planner: update.planner,
-        executor: update.executor,
-        replaceOverride: update.replaceOverride,
-      });
-      return this.state(false, { background: true, accountId: update.accountId });
     }
 
     const run = this.writing.then(async () => {
@@ -468,10 +381,6 @@ export class OrchestratorSettings {
       const temp = `${SETTINGS_FILE}.paseo-${process.pid}-${Date.now()}-${++this.writeSeq}.tmp`;
       await fs.writeFile(temp, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
       await fs.rename(temp, SETTINGS_FILE);
-      this.globalSettingsCache = {
-        planner: savedRole(settings, "planner"),
-        executor: savedRole(settings, "executor"),
-      };
     });
     this.writing = run.catch(() => undefined);
     await run;
@@ -479,67 +388,11 @@ export class OrchestratorSettings {
     return this.state();
   }
 
-  /** Reopens an agent so its next turn uses the saved choice; waits for a running turn to end. */
-  async apply(paseo: PaseoApi, agentId: string): Promise<"now" | "after-turn" | "none"> {
-    const handle = paseo.agents.ref(agentId);
-    const snapshot = await handle.refresh().catch(() => null);
-    if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) return "none";
-    if (snapshot.agent.status === "running" || snapshot.agent.status === "initializing") {
-      this.pendingReloads.add(agentId);
-      // The turn may have ended while this ran; then nothing would pick the reload up.
-      const again = await handle.refresh().catch(() => null);
-      if (again && again.agent.status !== "running" && again.agent.status !== "initializing" && this.pendingReloads.delete(agentId)) {
-        return (await this.reload(paseo, agentId)) ? "now" : "none";
-      }
-      return "after-turn";
-    }
-    this.pendingReloads.delete(agentId);
-    return (await this.reload(paseo, agentId)) ? "now" : "none";
-  }
-
-  /** Reopens an idle agent. The settings are already saved, so a failure only delays them. */
-  private async reload(paseo: PaseoApi, agentId: string): Promise<boolean> {
-    try {
-      await paseo.agents.ref(agentId).reload();
-      return true;
-    } catch (error) {
-      console.error(`antigravity-accounts: could not reopen ${agentId}`, error);
-      return false;
-    }
-  }
-
-  register(server: PluginServerContext): Array<() => void> {
+  register(): Array<() => void> {
     return [
       this.service.onStatusUpdated(({ accountId, signedInChanged, identityChanged }) => {
         if (signedInChanged || identityChanged) this.invalidateAccount(accountId);
       }),
-      server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
-        if (!this.pendingReloads.has(agent.id)) return;
-        const timer = setTimeout(() => {
-          this.timers.delete(timer);
-          void (async () => {
-            if (!this.pendingReloads.has(agent.id)) return;
-            const snapshot = await paseo.agents.ref(agent.id).refresh().catch(() => null);
-            if (!snapshot || snapshot.agent.archivedAt) {
-              this.pendingReloads.delete(agent.id);
-              return;
-            }
-            // Another turn started meanwhile: wait for that one.
-            if (snapshot.agent.status === "running" || snapshot.agent.status === "initializing") return;
-            this.pendingReloads.delete(agent.id);
-            await this.reload(paseo, agent.id);
-          })();
-        }, 500);
-        this.timers.add(timer);
-      }),
-      server.addHook("agent.archive.after", async ({ agent }) => {
-        this.pendingReloads.delete(agent.id);
-      }),
-      () => {
-        for (const timer of this.timers) clearTimeout(timer);
-        this.timers.clear();
-        this.pendingReloads.clear();
-      },
     ];
   }
 }

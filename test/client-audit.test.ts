@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import { CONSOLE_THEMES, resolveConsoleTheme } from "../client/consoleThemes";
-import { CONSOLE_THEME_IDS, DEFAULT_CONSOLE_THEME } from "../shared/contracts";
+import { CONSOLE_THEME_IDS, DEFAULT_CONSOLE_THEME, routingExclusionReasonSchema } from "../shared/contracts";
 
 test("client platform audit: no intrinsic JSX, DOM event props or browser globals", () => {
   const client = path.resolve("client");
@@ -259,4 +259,77 @@ test("console canvas: no decorative glow primitives or hero theme switcher survi
   const lastRow = settings.slice(settings.lastIndexOf("<ConsoleSettingsRow"));
   assert.match(lastRow, /label=\{t\("console\.theme"\)\}/);
   assert.equal(screen.split('t("console.theme")').length - 1, 2, "console theme appears only in the settings row");
+});
+
+test("locales: every routing exclusion reason has en and zh-CN copy", () => {
+  const en = localeKeys(JSON.parse(fs.readFileSync(path.resolve("client/locales/en.json"), "utf8")));
+  const zh = localeKeys(JSON.parse(fs.readFileSync(path.resolve("client/locales/zh-CN.json"), "utf8")));
+  for (const reason of routingExclusionReasonSchema.options) {
+    assert.ok(en.includes(`routing.reason.${reason}`), `en.json missing routing.reason.${reason}`);
+    assert.ok(zh.includes(`routing.reason.${reason}`), `zh-CN.json missing routing.reason.${reason}`);
+  }
+});
+
+test("orchestrator UI: no Paseo agent pill, slash command, or per-account override survives", () => {
+  const removed = [
+    "AccountOrchestratorDialog",
+    "renderOrchestratorPill",
+    "orchestratorOverride",
+    "slashOrchestrator",
+    "badgeCustomOrchestrator",
+  ];
+  const clientDir = path.resolve("client");
+  const files = [
+    path.resolve("index.client.tsx"),
+    ...fs
+      .readdirSync(clientDir, { recursive: true, encoding: "utf8" })
+      .filter((name) => /\.(tsx?|json)$/.test(name))
+      .map((name) => path.join(clientDir, name)),
+  ];
+  for (const file of files) {
+    const text = fs.readFileSync(file, "utf8");
+    for (const symbol of removed) {
+      assert.doesNotMatch(text, new RegExp(`\\b${symbol}\\b`), `${path.relative(process.cwd(), file)} still contains ${symbol}`);
+    }
+  }
+});
+
+function findFunction(file: ts.SourceFile, name: string): ts.FunctionDeclaration {
+  let found: ts.FunctionDeclaration | undefined;
+  (function visit(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
+    else ts.forEachChild(node, visit);
+  })(file);
+  assert.ok(found, `${file.fileName} ${name} not found`);
+  return found;
+}
+
+test("sidebar hiddenUi: QuotaSidebarItem returns null before loaded and only after all hooks", () => {
+  const file = parseClient("sidebar.tsx");
+  const body = findFunction(file, "QuotaSidebarItem");
+  const text = body.getText(file);
+  const earlyReturn = text.indexOf("if (!data || data.hiddenUi.sidebarUsage) return null;");
+  assert.ok(earlyReturn > 0, "QuotaSidebarItem must wait for data and guard on hiddenUi.sidebarUsage");
+  for (const hook of ["useTranslation", "useAccounts", "useState", "useEffect"]) {
+    const lastHook = text.lastIndexOf(hook);
+    assert.ok(lastHook >= 0 && lastHook < earlyReturn, `${hook} must appear before hiddenUi.sidebarUsage return`);
+  }
+});
+
+test("hiddenUi cold start: account and context pills wait for accounts state before registering", () => {
+  const file = parseClient("agents.ts");
+  for (const [fnName, flag] of [
+    ["renderAccountPill", "account"],
+    ["renderContextPill", "context"],
+  ] as const) {
+    const fn = findFunction(file, fnName);
+    const statements = fn.body?.statements ?? [];
+    assert.ok(statements.length > 0, `${fnName} must have statements`);
+    const first = statements[0]!;
+    assert.ok(ts.isIfStatement(first), `${fnName} must lead with a visibility guard`);
+    const cond = first.expression.getText(file);
+    assert.match(cond, /!accounts\b/, `${fnName} must return early while accounts state is unloaded`);
+    assert.match(cond, new RegExp(`accounts\\.hiddenUi\\.${flag}\\b`), `${fnName} must check accounts.hiddenUi.${flag}`);
+    assert.match(first.thenStatement.getText(file), /\breturn;/, `${fnName} guard must return before registering a pill`);
+  }
 });

@@ -14,28 +14,22 @@ import {
   agentTasksRpc,
   cancelPendingSwitchRpc,
   contextUsageRpc,
-  getOrchestratorRpc,
   isAntigravityProvider,
-  isOrchestratorModel,
   isUnsupportedBackgroundFilterError,
   listAccountsRpc,
   pendingAccountIdFromMetadata,
   pendingQuestionsRpc,
-  setOrchestratorRpc,
   subagentCountsRpc,
   switchAgentAccountRpc,
   type AccountsState,
   type AccountSummary,
   type ContextUsage,
-  type ModelFamily,
-  type OrchestratorState,
   type PendingQuestionInfo,
 } from "../shared/contracts";
 import { ContextPopover, contextStore } from "./context";
 import { percent, tokens, usd } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { errorMessage, messages } from "./messages";
-import { resolvePresets, shortModelLabel } from "./orchestrator";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary } from "./quota";
 import { TasksPopover, countSteps, tasksStore } from "./tools";
 import { subscribeAccountRevisions } from "./useAccounts";
@@ -86,11 +80,6 @@ function persistenceSessionKey(persistence: unknown): string | null {
   return strings.find(value => uuid.test(value)) ?? strings.map(value => value.trim()).find(Boolean) ?? null;
 }
 
-/** An empty icon that keeps menu labels aligned with the checked one. */
-const BLANK_ICON = {
-  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path d="M0 0h24v24H0z" fill="none"/></svg>',
-};
-
 type Counts = ReadonlyMap<string, number>;
 type WorkspaceSubagents = ReadonlyMap<string, number>;
 export interface WorkspacePendingQuestionSummary {
@@ -123,12 +112,10 @@ export function observeAgents(
   const contextPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const subagentPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const tasksPills = new Map<string, PluginButtonRegistration<PluginText>>();
-  const orchestratorPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const accountPillSigs = new Map<string, string>();
   const contextPillSigs = new Map<string, string>();
   const subagentPillSigs = new Map<string, string>();
   const tasksPillSigs = new Map<string, string>();
-  const orchestratorPillSigs = new Map<string, string>();
   const subagentCounts = new Map<string, { total: number; running: number }>();
   const pendingQuestionsByAgent = new Map<string, PendingQuestionInfo>();
   const scheduledSwitches = new Map<string, string>();
@@ -138,7 +125,6 @@ export function observeAgents(
   const lastRecoveryToastByAccount = new Map<string, number>();
   let stopped = false;
   let seededRecoveries = false;
-  let orchestrator: OrchestratorState | undefined;
   const nativeContext = new Set<string>();
   const listeners = new Set<() => void>();
   const presenters = new Map<symbol, ToastApi>();
@@ -148,8 +134,6 @@ export function observeAgents(
   let workspaceSubagents: WorkspaceSubagents = new Map();
   let workspacePendingQuestions: WorkspacePendingQuestions = new Map();
   let accounts: AccountsState | undefined;
-  let accountSignature = "";
-  let modelCatalogSignature = "";
 
   // Commands have no toast API of their own; mounted plugin surfaces lend theirs.
   function notify(message: string) {
@@ -176,6 +160,12 @@ export function observeAgents(
 
   const nameOf = (label: string, kind?: AccountSummary["kind"]) =>
     displayLabel(label, (key) => client.i18n.t(messages, key), kind);
+
+  const accountNameOf = (accountId: string, list: readonly AccountSummary[]) => {
+    const found = list.find((account) => account.id === accountId);
+    if (found) return nameOf(found.label, found.kind);
+    return accountId === SYSTEM_ACCOUNT_ID ? client.i18n.t(messages, "systemName") : accountId;
+  };
 
   function emit() {
     listeners.forEach((listener) => listener());
@@ -252,12 +242,16 @@ export function observeAgents(
   // ---- Account pill -------------------------------------------------------------------------
 
   function renderAccountPill(agent: ObservedAgent) {
-    if (!agent.workspace) return;
-    const list = accounts?.accounts ?? [];
+    if (!agent.workspace || !accounts || accounts.hiddenUi.account) {
+      accountPills.get(agent.id)?.remove();
+      accountPills.delete(agent.id);
+      accountPillSigs.delete(agent.id);
+      return;
+    }
+    const list = accounts.accounts;
     const current = list.find((account) => account.id === agent.account);
     const healthy = !current || (current.usable && current.status !== "signed-out");
     const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id);
-    const scheduledAccount = scheduledTarget ? list.find((account) => account.id === scheduledTarget) : undefined;
     const labelCounts = new Map<string, number>();
     for (const account of list) {
       const display = nameOf(account.label, account.kind).toLowerCase();
@@ -320,7 +314,7 @@ export function observeAgents(
         kind: "item",
         id: "cancel-pending",
         title: messages.message("cancelPendingSwitch", {
-          label: scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget,
+          label: accountNameOf(scheduledTarget, list),
         }),
         icon: "X",
         behavior: { kind: "action", onPress: () => cancelScheduledSwitch(agent.id) },
@@ -334,10 +328,10 @@ export function observeAgents(
       icon: "Settings2",
       behavior: { kind: "action", onPress: () => client.openScreen({ screenId: "accounts" }) },
     });
-    const baseLabel = current ? nameOf(current.label, current.kind) : agent.account;
+    const baseLabel = accountNameOf(agent.account, list);
     const label =
       scheduledTarget && scheduledTarget !== agent.account
-        ? `${baseLabel} → ${scheduledAccount ? nameOf(scheduledAccount.label, scheduledAccount.kind) : scheduledTarget}`
+        ? `${baseLabel} → ${accountNameOf(scheduledTarget, list)}`
         : baseLabel;
     const choiceSig = choices
       .map((entry) =>
@@ -387,10 +381,16 @@ export function observeAgents(
   }
 
   function renderContextPill(agent: ObservedAgent) {
+    if (!agent.workspace || !accounts || accounts.hiddenUi.context) {
+      contextPills.get(agent.id)?.remove();
+      contextPills.delete(agent.id);
+      contextPillSigs.delete(agent.id);
+      return;
+    }
     const isNative = nativeContext.has(agent.id);
     const usage = contextStore.get(agent.id);
-    const label = agent.workspace ? contextLabel(usage, isNative) : null;
-    if (!agent.workspace || label === null) {
+    const label = contextLabel(usage, isNative);
+    if (label === null) {
       contextPills.get(agent.id)?.remove();
       contextPills.delete(agent.id);
       contextPillSigs.delete(agent.id);
@@ -495,210 +495,6 @@ export function observeAgents(
       }),
     );
   }
-
-  // ---- Orchestrator pill --------------------------------------------------------------------
-
-  function accountCatalogKnown(accountId: string, state: OrchestratorState): boolean {
-    if (state.accountVariants?.[accountId]) return true;
-    if (
-      state.planners.some((family) => family.accounts.includes(accountId)) ||
-      state.executors.some((family) => family.accounts.includes(accountId))
-    ) {
-      return true;
-    }
-    const summary = accounts?.accounts.find((entry) => entry.id === accountId);
-    return Boolean(summary && summary.supportedModels !== null);
-  }
-
-  function effectiveOrchestrator(agent: ObservedAgent, state: OrchestratorState) {
-    const override = agent.account !== SYSTEM_ACCOUNT_ID ? state.overrides[agent.account] : undefined;
-    const savedPlanner: string | null = override && override.planner !== undefined ? override.planner : state.planner;
-    const savedExecutor: string | null = override && override.executor !== undefined ? override.executor : state.executor;
-    const catalogKnown = accountCatalogKnown(agent.account, state);
-    const exactVariants = state.accountVariants?.[agent.account];
-    const supportsLabel = (label: string | null, families: readonly ModelFamily[]) => {
-      if (!label) return false;
-      if (!catalogKnown) return true;
-      if (exactVariants) return exactVariants.includes(label);
-      const family = families.find((entry) => entry.variants.some((variant) => variant.label === label));
-      return Boolean(family?.accounts.includes(agent.account));
-    };
-    return {
-      isOverride: Boolean(override),
-      catalogKnown,
-      exactVariants,
-      savedPlanner,
-      savedExecutor,
-      effectivePlanner: supportsLabel(savedPlanner, state.planners) ? savedPlanner : null,
-      effectiveExecutor: supportsLabel(savedExecutor, state.executors) ? savedExecutor : null,
-    };
-  }
-
-  async function chooseOrchestrator(
-    agent: ObservedAgent,
-    patch: { planner?: string | null; executor?: string | null; accountId?: string; inheritGlobal?: boolean },
-  ) {
-    try {
-      const { state, applied } = await client.rpc(setOrchestratorRpc, { ...patch, applyTo: agent.id });
-      orchestrator = state;
-      agents.forEach(renderOrchestratorPill);
-      notify(client.i18n.t(messages, `orchestrator.applied.${applied}`));
-    } catch (error) {
-      notify(errorMessage(error));
-    }
-  }
-
-  function roleMenu(
-    agent: ObservedAgent,
-    role: "planner" | "executor",
-    families: readonly ModelFamily[],
-    saved: string | null,
-    catalogKnown: boolean,
-    exactVariants: readonly string[] | undefined,
-    overrideAccountId?: string,
-  ): PluginButtonMenuEntry<PluginText>[] {
-    const scope = overrideAccountId ? { accountId: overrideAccountId } : {};
-    const entries: PluginButtonMenuEntry<PluginText>[] = families.map((family) => {
-      const choose = (label: string) => ({
-        kind: "action" as const,
-        onPress: () => chooseOrchestrator(agent, { ...scope, [role]: label }),
-      });
-      const chosen = family.variants.some((variant) => variant.label === saved);
-      const allowedVariants = exactVariants
-        ? family.variants.filter((variant) => exactVariants.includes(variant.label))
-        : family.variants;
-      const missing = catalogKnown && (!family.accounts.includes(agent.account) || allowedVariants.length === 0);
-      if (family.variants.length === 1) {
-        const only = family.variants[0]!;
-        return {
-          kind: "item",
-          id: family.id,
-          title: only.label,
-          icon: chosen ? "Check" : BLANK_ICON,
-          disabled: missing,
-          behavior: choose(only.label),
-        };
-      }
-      return {
-        kind: "item",
-        id: family.id,
-        title: family.label,
-        icon: chosen ? "Check" : BLANK_ICON,
-        disabled: missing,
-        behavior: {
-          kind: "menu",
-          items: (allowedVariants.length ? allowedVariants : family.variants).map((variant) => ({
-            kind: "item" as const,
-            id: variant.id,
-            title: variant.effort || variant.label,
-            icon: variant.label === saved ? "Check" : BLANK_ICON,
-            disabled: Boolean(exactVariants && !exactVariants.includes(variant.label)),
-            behavior: choose(variant.label),
-          })),
-        },
-      };
-    });
-    entries.push({ kind: "separator", id: `${role}-separator` });
-    entries.push({
-      kind: "item",
-      id: `${role}-default`,
-      title: messages.message("orchestrator.default"),
-      icon: saved ? BLANK_ICON : "Check",
-      behavior: { kind: "action", onPress: () => chooseOrchestrator(agent, { ...scope, [role]: null }) },
-    });
-    return entries;
-  }
-
-  function renderOrchestratorPill(agent: ObservedAgent) {
-    if (!agent.workspace || !isOrchestratorModel(agent.model) || !orchestrator) {
-      orchestratorPills.get(agent.id)?.remove();
-      orchestratorPills.delete(agent.id);
-      orchestratorPillSigs.delete(agent.id);
-      return;
-    }
-    const state = orchestrator;
-    const { isOverride, catalogKnown, exactVariants, savedPlanner, savedExecutor, effectivePlanner, effectiveExecutor } =
-      effectiveOrchestrator(agent, state);
-    const overrideAccountId = isOverride ? agent.account : undefined;
-    let label: PluginText;
-    if (effectivePlanner && effectiveExecutor) {
-      label = `${shortModelLabel(effectivePlanner)} / ${shortModelLabel(effectiveExecutor)}`;
-    } else if (effectivePlanner) {
-      label = shortModelLabel(effectivePlanner);
-    } else if (effectiveExecutor) {
-      label = `${client.i18n.t(messages, "orchestrator.pillDefault")} / ${shortModelLabel(effectiveExecutor)}`;
-    } else {
-      label = messages.message("orchestrator.pillDefault");
-    }
-
-    const familiesSig = (families: readonly ModelFamily[]) =>
-      families
-        .map(
-          (f) =>
-            `${f.id}:${!catalogKnown || f.accounts.includes(agent.account) ? 1 : 0}:${f.variants.map((v) => v.id).join(",")}`,
-        )
-        .join(";");
-    const sig = `${agent.workspace}|${agent.account}|${catalogKnown ? 1 : 0}|${exactVariants?.join(",") ?? ""}|${isOverride ? 1 : 0}|${savedPlanner ?? ""}|${savedExecutor ?? ""}|${effectivePlanner ?? ""}|${effectiveExecutor ?? ""}|${client.i18n.locale}|${familiesSig(state.planners)}|${familiesSig(state.executors)}`;
-    const pill = orchestratorPills.get(agent.id);
-    if (pill && orchestratorPillSigs.get(agent.id) === sig) return;
-    orchestratorPillSigs.set(agent.id, sig);
-
-    const menuItems: PluginButtonMenuEntry<PluginText>[] = [
-      {
-        kind: "item",
-        id: "planner",
-        title: messages.message("orchestrator.planner"),
-        icon: "Sparkles",
-        behavior: {
-          kind: "menu",
-          items: roleMenu(agent, "planner", state.planners, savedPlanner, catalogKnown, exactVariants, overrideAccountId),
-        },
-      },
-      {
-        kind: "item",
-        id: "executor",
-        title: messages.message("orchestrator.executor"),
-        icon: "Cpu",
-        behavior: {
-          kind: "menu",
-          items: roleMenu(agent, "executor", state.executors, savedExecutor, catalogKnown, exactVariants, overrideAccountId),
-        },
-      },
-      { kind: "separator", id: "separator" },
-      {
-        kind: "item",
-        id: "manage",
-        title: messages.message("orchestrator.manage"),
-        icon: "Settings2",
-        behavior: { kind: "action", onPress: () => client.openScreen({ screenId: "accounts" }) },
-      },
-    ];
-
-    const button: PluginButton<PluginText> = {
-      icon: "Workflow",
-      title: isOverride ? messages.message("orchestrator.pillOverride") : messages.message("orchestrator.pillTitle"),
-      label,
-      behavior: { kind: "menu", items: menuItems },
-    };
-    if (pill) pill.update(button);
-    else {
-      orchestratorPills.set(
-        agent.id,
-        client.addComposerPill({ id: "orchestrator", agentId: agent.id, workspaceId: agent.workspace, button }),
-      );
-    }
-  }
-
-  async function readOrchestrator(refresh = false, background = false) {
-    try {
-      orchestrator = await client.rpc(getOrchestratorRpc, { refresh, background });
-      agents.forEach(renderOrchestratorPill);
-    } catch (error) {
-      if (!lifetime.signal.aborted) console.warn("[antigravity-accounts] orchestrator settings unavailable", error);
-    }
-  }
-  void readOrchestrator(false, true);
-  const orchestratorTimer = setInterval(() => void readOrchestrator(false, true), 10 * 60_000);
 
   const pendingTaskAgents = new Set<string>();
   const readingTasks = new Map<string, number>();
@@ -900,6 +696,7 @@ export function observeAgents(
 
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
+    const prevHiddenContext = accounts?.hiddenUi.context;
     accounts = next;
     for (const [agentId, targetId] of scheduledSwitches.entries()) {
       const target = next.accounts.find((entry) => entry.id === targetId);
@@ -931,22 +728,10 @@ export function observeAgents(
       }
     }
     agents.forEach(renderAccountPill);
-    agents.forEach(renderOrchestratorPill);
-    scheduleCooldownRefresh();
-    // Refresh Orchestrator model lists whenever account membership, sign-in state, or overrides change.
-    const nextSignature = next.accounts
-      .map((a) => `${a.id}:${a.status}:${a.email ?? ""}:${JSON.stringify(a.orchestratorOverride)}`)
-      .join("|");
-    const nextModelCatalogSig = next.accounts
-      .map((a) => `${a.id}:${a.supportedModels ? a.supportedModels.length : "null"}`)
-      .join("|");
-    if (accountSignature && nextSignature !== accountSignature) {
-      void readOrchestrator(true, true);
-    } else if (modelCatalogSignature && nextModelCatalogSig !== modelCatalogSignature) {
-      void readOrchestrator(false, true);
+    if (prevHiddenContext !== next.hiddenUi.context) {
+      agents.forEach(renderContextPill);
     }
-    accountSignature = nextSignature;
-    modelCatalogSignature = nextModelCatalogSig;
+    scheduleCooldownRefresh();
   }
 
   let retry: Timer | undefined;
@@ -1003,9 +788,6 @@ export function observeAgents(
     tasksPills.get(id)?.remove();
     tasksPills.delete(id);
     tasksPillSigs.delete(id);
-    orchestratorPills.get(id)?.remove();
-    orchestratorPills.delete(id);
-    orchestratorPillSigs.delete(id);
     subagentCounts.delete(id);
     pendingQuestionsByAgent.delete(id);
     scheduledSwitches.delete(id);
@@ -1062,7 +844,6 @@ export function observeAgents(
     renderAccountPill(member);
     renderContextPill(member);
     renderSubagentPill(member);
-    renderOrchestratorPill(member);
     return true;
   }
 
@@ -1204,7 +985,7 @@ export function observeAgents(
   }
   void observe();
 
-  // ---- /account & /orchestrator -------------------------------------------------------------
+  // ---- /account -----------------------------------------------------------------------------
 
   const slashAccount = client.addSlashCommand({
     name: "account",
@@ -1219,10 +1000,9 @@ export function observeAgents(
       const current = accountIdFromMetadata(agent.metadata);
       const input = args.trim().toLowerCase();
       if (!input) {
-        const curAccount = list.find((account) => account.id === current);
         return notify(
           client.i18n.t(messages, "choices", {
-            label: curAccount ? nameOf(curAccount.label, curAccount.kind) : current,
+            label: accountNameOf(current, list),
             list: list
               .map((account, index) => {
                 const unavailable = !account.usable || account.status === "signed-out";
@@ -1246,89 +1026,6 @@ export function observeAgents(
       }
       const busy = agent.status === "running" || agent.status === "initializing";
       await switchTo(agent.id, target, busy ? "after-turn" : "now");
-    },
-  });
-
-  const slashOrchestrator = client.addSlashCommand({
-    name: "orchestrator",
-    context: "agent",
-    description: messages.message("orchestrator.slash"),
-    argumentHint: messages.message("orchestrator.slashHint"),
-    async onSubmit({ agent, args }) {
-      if (!isAntigravityProvider(agent.provider)) return notify(client.i18n.t(messages, "only"));
-      const member = agents.get(agent.id) ?? {
-        id: agent.id,
-        sessionKey: null,
-        workspace: agent.workspaceId ?? null,
-        account: accountIdFromMetadata(agent.metadata),
-        pendingAccount: pendingAccountIdFromMetadata(agent.metadata),
-        running: agent.status === "running" || agent.status === "initializing",
-        model: agent.model ?? null,
-        title: agent.title ?? null,
-      };
-      const state = await client.rpc(getOrchestratorRpc, { accountId: member.account });
-      orchestrator = state;
-      agents.forEach(renderOrchestratorPill);
-      const input = args.trim();
-      const eff = effectiveOrchestrator(member, state);
-      const scope = eff.isOverride ? { accountId: member.account } : {};
-      if (!input) {
-        return notify(
-          client.i18n.t(messages, "orchestrator.slashCurrent", {
-            planner: eff.savedPlanner ?? client.i18n.t(messages, "orchestrator.default"),
-            executor: eff.savedExecutor ?? client.i18n.t(messages, "orchestrator.default"),
-          }),
-        );
-      }
-      const lower = input.toLowerCase();
-      const presets = resolvePresets(state);
-      const preset = presets.find((p) => p.id === lower);
-      if (preset) {
-        await chooseOrchestrator(member, { ...scope, planner: preset.planner, executor: preset.executor });
-        return;
-      }
-      const [first, ...rest] = input.split(/\s+/);
-      const role = first?.toLowerCase() === "planner" || first?.toLowerCase() === "executor" ? (first.toLowerCase() as "planner" | "executor") : null;
-      const query = (role ? rest.join(" ") : input).trim().toLowerCase();
-      const findVariant = (families: readonly ModelFamily[]) => {
-        if (query === "default" || query === "reset") return null;
-        for (const family of families) {
-          for (const variant of family.variants) {
-            if (
-              variant.label.toLowerCase() === query ||
-              variant.id.toLowerCase() === query ||
-              shortModelLabel(variant.label).toLowerCase() === query
-            ) {
-              return variant.label;
-            }
-          }
-        }
-        for (const family of families) {
-          for (const variant of family.variants) {
-            if (variant.label.toLowerCase().includes(query) || variant.id.toLowerCase().includes(query)) {
-              return variant.label;
-            }
-          }
-        }
-        return undefined;
-      };
-      if (role) {
-        const picked = findVariant(role === "planner" ? state.planners : state.executors);
-        if (picked === undefined) return notify(client.i18n.t(messages, "orchestrator.slashNoMatch"));
-        await chooseOrchestrator(member, { ...scope, [role]: picked });
-        return;
-      }
-      const asPlanner = findVariant(state.planners);
-      if (asPlanner !== undefined) {
-        await chooseOrchestrator(member, { ...scope, planner: asPlanner });
-        return;
-      }
-      const asExecutor = findVariant(state.executors);
-      if (asExecutor !== undefined) {
-        await chooseOrchestrator(member, { ...scope, executor: asExecutor });
-        return;
-      }
-      notify(client.i18n.t(messages, "orchestrator.slashNoMatch"));
     },
   });
 
@@ -1359,11 +1056,6 @@ export function observeAgents(
     refreshContext: () => pollContext(true),
     /** Debounced fast sync triggered when a timeline `update_steps` call completes. */
     syncTasksSoon,
-    /** Settings changed elsewhere (the console screen): redraw the Orchestrator pills. */
-    setOrchestrator(state: OrchestratorState) {
-      orchestrator = state;
-      agents.forEach(renderOrchestratorPill);
-    },
     stop() {
       if (stopped) return;
       stopped = true;
@@ -1379,24 +1071,19 @@ export function observeAgents(
       confirmAfterSwitch.clear();
       readingTasks.clear();
       clearInterval(contextTimer);
-      clearInterval(orchestratorTimer);
       slashAccount();
-      slashOrchestrator();
       accountPills.forEach((pill) => pill.remove());
       contextPills.forEach((pill) => pill.remove());
       subagentPills.forEach((pill) => pill.remove());
       tasksPills.forEach((pill) => pill.remove());
-      orchestratorPills.forEach((pill) => pill.remove());
       accountPills.clear();
       contextPills.clear();
       subagentPills.clear();
       tasksPills.clear();
-      orchestratorPills.clear();
       accountPillSigs.clear();
       contextPillSigs.clear();
       subagentPillSigs.clear();
       tasksPillSigs.clear();
-      orchestratorPillSigs.clear();
       subagentCounts.clear();
       pendingQuestionsByAgent.clear();
       scheduledSwitches.clear();

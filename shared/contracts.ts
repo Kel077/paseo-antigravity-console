@@ -276,13 +276,6 @@ export const accountCooldownSchema = z.object({
 });
 export type AccountCooldown = z.infer<typeof accountCooldownSchema>;
 
-export const orchestratorChoiceSchema = z.object({
-  /** String sets a specific model, null restores agy's default, undefined inherits global (for per-account overrides). */
-  planner: z.string().nullable().optional(),
-  executor: z.string().nullable().optional(),
-});
-export type OrchestratorChoice = z.infer<typeof orchestratorChoiceSchema>;
-
 export const accountSummarySchema = z.object({
   id: accountIdSchema,
   label: z.string(),
@@ -308,8 +301,6 @@ export const accountSummarySchema = z.object({
   fallbackEnabled: z.boolean(),
   /** Active fallback cooldowns on this account (by quota pool or whole account). */
   cooldowns: z.array(accountCooldownSchema),
-  /** Per-account Orchestrator override for profile accounts; null inherits the global choice. */
-  orchestratorOverride: orchestratorChoiceSchema.nullable(),
   /** Optional short user note/tag (for example "Main", "Claude only", or "Backup Ultra"). */
   note: z.string().nullable(),
   /** Cached model IDs this account supports (`agy models`), or null when not yet queried. */
@@ -333,6 +324,23 @@ export const CONSOLE_THEME_IDS = ["host", "obsidian", "slate", "graphite-teal", 
 export const consoleThemeIdSchema = z.enum(CONSOLE_THEME_IDS);
 export type ConsoleThemeId = z.infer<typeof consoleThemeIdSchema>;
 export const DEFAULT_CONSOLE_THEME: ConsoleThemeId = "host";
+
+/**
+ * Plugin UI the user chose to hide. Every flag defaults to false (shown). Persisted in accounts.json;
+ * the daemon is the only writer, clients read it from AccountsState and never re-validate it.
+ */
+export const hiddenUiSchema = z
+  .object({
+    /** The account pill above the composer of Antigravity agents. */
+    account: z.boolean(),
+    /** The context / session cost pill above the composer of Antigravity agents. */
+    context: z.boolean(),
+    /** The plugin's quota row in the sidebar footer (Paseo's own usage bar is unaffected). */
+    sidebarUsage: z.boolean(),
+  })
+  .strict();
+export type HiddenUi = z.infer<typeof hiddenUiSchema>;
+export const DEFAULT_HIDDEN_UI: HiddenUi = { account: false, context: false, sidebarUsage: false };
 
 /** Automatic account fallback when an Antigravity turn fails. */
 export const fallbackSettingsSchema = z.object({
@@ -372,6 +380,25 @@ export const accountsStateSchema = z.object({
   backgroundRefresh: backgroundRefreshModeSchema,
   /** Console screen theme, persisted by the daemon so every client shows the same look. */
   consoleTheme: consoleThemeIdSchema.default(DEFAULT_CONSOLE_THEME),
+  /** Composer pills and sidebar row the user hid. Never null; see `hiddenUiSchema`. */
+  hiddenUi: hiddenUiSchema,
+  /**
+   * True when the user hid the System sign-in slot (SYSTEM_ACCOUNT_ID). `accounts` then omits it and
+   * no picker, Auto routing, fallback, pre-switch or refreshAll uses it. agy's own keychain login is
+   * never touched, so the terminal `agy` CLI keeps working.
+   */
+  systemHidden: z.boolean(),
+  /**
+   * Whether hiding the System sign-in is allowed right now: at least one profile account that is
+   * `usable` and not `signed-out`. Computed only by the daemon; clients use it as-is.
+   */
+  canHideSystem: z.boolean(),
+  /**
+   * While the System sign-in is visible and signed in: id of the first profile account (list order)
+   * whose normalized email (trimmed, lower-cased) equals the System sign-in's email and is not
+   * `signed-out`. Null otherwise (hidden, no email known, or no match).
+   */
+  systemDuplicateOf: accountIdSchema.nullable(),
   /** Optional per-workspace default account overrides keyed by workspaceId. */
   workspaceDefaults: z.record(z.string(), defaultAccountIdSchema).optional(),
   /** True while a background refreshAll run is currently in flight. */
@@ -445,7 +472,7 @@ export const moveAccountRpc = defineRpc({
   output: accountsStateSchema,
 });
 
-/** Updates per-account options: fallback eligibility, note/tag, and optional Orchestrator override. */
+/** Updates per-account options: fallback eligibility and note/tag. */
 export const setAccountOptionsRpc = defineRpc({
   name: "accounts.set-options",
   input: z
@@ -454,8 +481,6 @@ export const setAccountOptionsRpc = defineRpc({
       fallbackEnabled: z.boolean().optional(),
       /** Pass null (or empty string) to clear the account's note/tag. */
       note: accountNoteSchema.nullable().optional(),
-      /** Pass null to inherit the global Orchestrator setting, or `{ planner, executor }` to override. */
-      orchestratorOverride: orchestratorChoiceSchema.nullable().optional(),
     })
     .strict(),
   output: accountsStateSchema,
@@ -1032,6 +1057,33 @@ export const setConsoleThemeRpc = defineRpc({
   output: accountsStateSchema,
 });
 
+/**
+ * Hides (`hidden: true`) or restores the System sign-in slot; agy's keychain login is never touched.
+ * Validation owner: the daemon. Errors (thrown as Error with a user-facing message, state unchanged):
+ * - hiding while `canHideSystem` is false;
+ * - hiding while unarchived agents are bound to SYSTEM_ACCOUNT_ID, or have a queued switch onto it,
+ *   unless `force: true` (clients first read `accounts.removal-preview` for SYSTEM_ACCOUNT_ID and offer
+ *   `agents.migrate-account` to a profile; agents left on it keep running, and when one is reopened
+ *   it is routed like a new agent: workspace default, then global default / Auto).
+ * Hiding also, in the same store write: replaces `defaultAccountId === SYSTEM_ACCOUNT_ID` with the first
+ * profile account (list order) that is usable and not signed-out, and deletes `workspaceDefaults`
+ * entries equal to SYSTEM_ACCOUNT_ID. Restoring changes nothing else. Removing or losing the last such
+ * profile account (removal, sign-out, becoming unusable) restores it automatically in the same write
+ * or status update, so at least one account card stays visible.
+ */
+export const setSystemHiddenRpc = defineRpc({
+  name: "accounts.set-system-hidden",
+  input: z.object({ hidden: z.boolean(), force: z.boolean().optional() }).strict(),
+  output: accountsStateSchema,
+});
+
+/** Merges the given flags into `hiddenUi`; omitted flags keep their value. */
+export const setHiddenUiRpc = defineRpc({
+  name: "accounts.set-hidden-ui",
+  input: hiddenUiSchema.partial().strict(),
+  output: accountsStateSchema,
+});
+
 /** Timeline row the plugin appends when it retries or moves an agent to another account. */
 export const FALLBACK_TIMELINE_KIND = "antigravity-fallback";
 
@@ -1044,6 +1096,8 @@ export const routingExclusionReasonSchema = z.enum([
   "signed-out",
   "cooldown",
   "unsupported-model",
+  /** Shares a normalized Google email with the current, already-tried or failing account: same quota. */
+  "same-email",
   "exhausted",
   "unknown-quota",
   "low-score",
@@ -1130,16 +1184,18 @@ export const modelFamilySchema = z.object({
 });
 export type ModelFamily = z.infer<typeof modelFamilySchema>;
 
+/**
+ * agy's `"orchestrator": { "planner", "executor" }` in ~/.gemini/antigravity-cli/settings.json.
+ * Verified on agy 1.5.27: only the terminal CLI (interactive and `-p`) reads it. `agy acp`, which
+ * Paseo agents run on, ignores it and always uses the chosen Orchestrator model's built-in planner
+ * and executor, so nothing here may claim to change, reload or route Paseo agents.
+ */
 export const orchestratorStateSchema = z.object({
-  /** Saved global planner label, or null for agy's default. */
+  /** Saved planner label, or null for agy's default. */
   planner: z.string().nullable(),
   executor: z.string().nullable(),
-  /** Per-account overrides keyed by accountId (only profile accounts with an explicit override). */
-  overrides: z.record(z.string(), orchestratorChoiceSchema),
   planners: z.array(modelFamilySchema),
   executors: z.array(modelFamilySchema),
-  /** Exact variant labels supported by each cached account (keyed by accountId). */
-  accountVariants: z.record(z.string(), z.array(z.string())).optional(),
   /** Why the model lists could not be read, when they could not. */
   error: z.string().nullable(),
 });
@@ -1152,33 +1208,24 @@ export const getOrchestratorRpc = defineRpc({
       refresh: z.boolean().optional(),
       /** True for automatic background syncs so active/manual refresh modes avoid probing idle backups. */
       background: z.boolean().optional(),
-      /** When set, ensures this specific account's catalog is queried without sweeping unrelated backups. */
-      accountId: accountIdSchema.optional(),
     })
     .strict(),
   output: orchestratorStateSchema,
 });
 
+/**
+ * Saves the terminal agy planner/executor into settings.json (string = model label, null = agy's
+ * default, omitted = unchanged). Throws when a label is not a known variant of that role.
+ */
 export const setOrchestratorRpc = defineRpc({
   name: "orchestrator.set",
   input: z
     .object({
       planner: z.string().min(1).max(80).nullable().optional(),
       executor: z.string().min(1).max(80).nullable().optional(),
-      /** When set to a profile account id, saves an override for that account instead of global settings.json. */
-      accountId: accountIdSchema.optional(),
-      /** When true with accountId, clears that account's override so it inherits the global choice. */
-      inheritGlobal: z.boolean().optional(),
-      /** When true with accountId, replaces the full override object so omitted roles revert to inheriting global. */
-      replaceOverride: z.boolean().optional(),
-      /** Agent to reopen with the new choice: now when idle, after its turn when running. */
-      applyTo: z.string().min(1).max(200).optional(),
     })
     .strict(),
-  output: z.object({
-    state: orchestratorStateSchema,
-    applied: z.enum(["now", "after-turn", "none"]),
-  }),
+  output: orchestratorStateSchema,
 });
 
 // ---- Subagents -----------------------------------------------------------------------------

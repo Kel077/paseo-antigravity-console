@@ -10,7 +10,8 @@
     "cli": "Antigravity CLI",
     "cliMissing": "未找到",
     "cliValue": "agy {{version}}",
-    "defaultUnavailable": "「{{label}}」未登录，新 agent 暂用系统登录"
+    "defaultUnavailable": "「{{label}}」未登录，新 agent 暂用系统登录",
+    "defaultUnavailableHidden": "「{{label}}」未登录，新 agent 将改用其他已登录账号"
   },
   "accountsHeading": "账号",
   "settingsHeading": "设置",
@@ -27,7 +28,6 @@
   },
   "badgeDefault": "默认",
   "badgeNoFallback": "仅手动",
-  "badgeCustomOrchestrator": "自定义 Orchestrator",
   "badgeCooldown": "冷却中（{{pool}}，{{time}}）",
   "cooldownPool": {
     "unknown": "默认模型",
@@ -68,7 +68,8 @@
     "enableFallback": "参与自动切换",
     "disableFallback": "不参与自动切换",
     "clearCooldown": "解除冷却",
-    "orchestratorOverride": "单独设置 Orchestrator…",
+    "hideSystem": "隐藏系统登录卡片",
+    "hideCard": "隐藏卡片",
     "recoverFiles": "查看/回收主目录文件…",
     "manageAgents": "查看在用 agent…",
     "signIn": "登录",
@@ -80,7 +81,8 @@
     "signedOutTitle": "未登录",
     "systemSignedOutBody": "在终端运行 agy 登录。",
     "errorTitle": "检查失败",
-    "unusableTitle": "为保护系统登录已停用"
+    "unusableTitle": "为保护系统登录已停用",
+    "systemDuplicateTitle": "与「{{label}}」同邮箱"
   },
   "empty": {
     "title": "添加另一个 Google 账号"
@@ -143,10 +145,11 @@
     "migrateNoTarget": "没有其他已登录的可用账号。",
     "migrateDone": "已迁移至「{{label}}」：立即切换 {{switched}} 个，排队切换 {{scheduled}} 个，跳过 {{skipped}} 个。",
     "migrateFailed": "{{count}} 个迁移失败。",
-    "overrideTitle": "「{{label}}」的 Orchestrator 设置",
-    "overrideInherit": "继承全局设置",
-    "overrideCustom": "为此账号单独指定",
-    "overrideSaved": "已保存「{{label}}」的 Orchestrator 设置"
+    "hideSystemTitle": "隐藏「系统登录」卡片？",
+    "hideSystemBody": "仅在 Paseo 中隐藏「系统登录」卡片，不会退出 agy 钥匙串登录，终端里的 agy CLI 仍可正常使用。",
+    "hideSystemForceHint": "直接隐藏不会中断这些 agent，它们会继续运行；下次重新打开会话时将按默认账号路由。",
+    "hideSystemMigrateAndHide": "迁移并隐藏",
+    "hideSystemForce": "直接隐藏"
   },
   "signin": {
     "title": "登录「{{label}}」",
@@ -240,6 +243,7 @@
       "signed-out": "未登录",
       "cooldown": "冷却中",
       "unsupported-model": "不支持该模型",
+      "same-email": "与失败账号同邮箱",
       "exhausted": "额度耗尽",
       "unknown-quota": "额度未知",
       "low-score": "优先级较低",
@@ -441,7 +445,16 @@
     "backgroundRefreshHint": "控制定时后台额度与模型检查范围。空闲备用账号仍会在触发自动切换或手动点击刷新时按需查询。",
     "backgroundRefreshAll": "全部账号（每 15 分钟）",
     "backgroundRefreshActive": "仅当前默认账号",
-    "backgroundRefreshManual": "仅手动与按需刷新"
+    "backgroundRefreshManual": "仅手动与按需刷新",
+    "showSystemCard": "显示系统登录卡片",
+    "showSystemCardHint": "隐藏仅在 Paseo 中移除该卡片，不影响终端 agy CLI 的登录状态",
+    "showSystemCardDisabledHint": "至少需要有一个已登录的可用附加账号，才能隐藏系统登录卡片",
+    "showAccountPill": "显示账号标签",
+    "showAccountPillHint": "在 agent 输入框上方显示 Antigravity 账号切换标签",
+    "showContextPill": "显示上下文标签",
+    "showContextPillHint": "在 agent 输入框上方显示上下文窗口与会话用量标签",
+    "showSidebarUsage": "显示侧边栏用量行",
+    "showSidebarUsageHint": "在侧边栏底部显示 Antigravity 额度进度条"
   },
   "fallback": {
     "switch": "「{{from}}」{{reason}}，已切换到「{{to}}」继续",
@@ -542,31 +555,15 @@
     }
   },
   "orchestrator": {
-    "planner": "Planner",
-    "executor": "Executor",
     "default": "agy 默认",
-    "inheritRole": "继承全局（{{model}}）",
-    "effectivePreview": "当前生效预览（{{scope}}）",
-    "pillTitle": "Orchestrator 模型",
-    "pillDefault": "默认",
-    "pillOverride": "账号单独覆写",
-    "missingOn": "{{accounts}} 不支持，会用 agy 默认",
+    "terminalOnlyTitle": "仅作用于终端 agy CLI",
+    "terminalOnlyBody": "这里只影响终端 agy CLI。Paseo agent 运行在 agy acp 上，始终使用所选 Orchestrator 模型自带的 planner 和 executor。要在 Paseo 里更换组合，请在 Paseo 的模型选择器里选择 Orchestrator (Neon) / (Carbon) / (Argon)。",
     "presets": "快捷预设",
     "presetDefault": "agy 默认",
     "presetQuality": "高配质量",
     "presetBalanced": "均衡",
-    "applied": {
-      "now": "已保存，这个 agent 已按新设置重新打开",
-      "after-turn": "已保存，这一轮结束后对这个 agent 生效",
-      "none": "已保存，新会话生效"
-    },
-    "manage": "设置…",
     "settingsPlanner": "Orchestrator planner",
-    "settingsExecutor": "Orchestrator executor",
-    "slash": "查看或切换 Orchestrator 的 planner/executor（如 default、quality、balanced）",
-    "slashHint": "[default|quality|balanced|planner <名称>|executor <名称>]",
-    "slashCurrent": "Orchestrator — Planner：{{planner}} · Executor：{{executor}}",
-    "slashNoMatch": "没有匹配的 Orchestrator 模型或预设。"
+    "settingsExecutor": "Orchestrator executor"
   },
   "questions": {
     "heading": "请确认选项",

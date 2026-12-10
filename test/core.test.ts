@@ -5,23 +5,38 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  ACCOUNT_METADATA_KEY,
+  CREATED_REDIRECT_METADATA_KEY,
+  DEFAULT_HIDDEN_UI,
+  PENDING_ACCOUNT_METADATA_KEY,
+  SYSTEM_ACCOUNT_ID,
   accountsStateSchema,
   groupForPool,
   isOrchestratorModel,
   quotaPoolForModel,
   setConsoleThemeRpc,
+  setHiddenUiRpc,
+  setSystemHiddenRpc,
   type QuotaGroup,
 } from "../shared/contracts";
+import { AccountHistory } from "../server/accountHistory";
 import { probeAccountIdentity, probeLogFile, redactDetail, selectRecentLogNames } from "../server/agy";
-import { AccountService, evaluateSystemIdentityChange } from "../server/accounts";
+import { AccountService, evaluateSystemIdentityChange, findSystemDuplicateOf, normalizeAccountEmail } from "../server/accounts";
 import { FallbackController, classify, exhausted, resetOfExhausted } from "../server/fallback";
-import { PendingSwitches, blocksOpenWithoutHealthyAccount, countActiveAgentsOnAccount } from "../server/hooks";
+import {
+  PendingSwitches,
+  blocksOpenWithoutHealthyAccount,
+  countActiveAgentsOnAccount,
+  previewAccountRemoval,
+  registerHooks,
+} from "../server/hooks";
+import { EXECUTOR_FAMILIES } from "../server/orchestrator";
 import { PricingStore } from "../server/pricing";
 import { isSafeDeletableCredentialPath } from "../server/profile";
 import { decode, int, text } from "../server/protobuf";
 import { SignInManager } from "../server/signin";
 import { buildCalendarBins } from "../server/stats";
-import { AccountStore } from "../server/store";
+import { AccountStore, orderedAccountIds } from "../server/store";
 import { createUsageSource } from "../server/usage";
 import { hostAnswersQuestion, resolutionFromToolOutput, turnContinuedPastQuestion } from "../client/questionModel";
 import { pickBestLocal } from "../client/quota";
@@ -138,7 +153,6 @@ test("server/store: AccountStore rotates .bak, recovers corrupt JSON, and refuse
         createdAt: new Date().toISOString(),
         email: null,
         unsafeDetail: null,
-        orchestrator: null,
         note: null,
         fallbackEnabled: true,
         credentialFiles: [],
@@ -211,7 +225,6 @@ test("server/store: consoleTheme defaults to host, persists across reloads, migr
         createdAt: new Date().toISOString(),
         email: "work@example.com",
         unsafeDetail: null,
-        orchestrator: null,
         note: "Main",
         fallbackEnabled: true,
         credentialFiles: [],
@@ -271,6 +284,10 @@ test("shared/contracts: console theme state defaults and RPC input validation", 
     problems: [],
     fallback: { enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 },
     backgroundRefresh: "all",
+    hiddenUi: DEFAULT_HIDDEN_UI,
+    systemHidden: false,
+    canHideSystem: false,
+    systemDuplicateOf: null,
     revision: 0,
   });
   assert.equal(state.consoleTheme, "host");
@@ -382,7 +399,6 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
@@ -401,7 +417,6 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
@@ -420,7 +435,6 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
@@ -444,6 +458,7 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
     labelOf: (id: string) => accounts.find((a) => a.id === id)?.label ?? id,
     knownStatus: (id: string) => accounts.find((a) => a.id === id)?.status ?? "unknown",
     knownQuota: (id: string) => accounts.find((a) => a.id === id)?.quota ?? null,
+    normalizedEmailOf: (id: string) => normalizeAccountEmail(accounts.find((a) => a.id === id)?.email),
     cachedAccountsSnapshot: () => accounts,
     state: async () => ({ accounts, revision: 1 }),
     assertAccountOpenable() {},
@@ -466,7 +481,6 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
     pending,
     {
       supportsModel: () => true,
-      effectiveModelsForAccount: async () => ({ planner: "Gemini 4 Neon (High)", executor: "Claude Sonnet 5.5" }),
     },
   );
 
@@ -529,7 +543,7 @@ test("server/fallback: Orchestrator pools, unknown probe timeout skip, and final
   await pending.dispose();
 });
 
-test("server/fallback: Orchestrator unknown roles do not false-block on drained Claude, and explicit Claude roles route consistently", async () => {
+test("server/fallback: Orchestrator always uses built-in unknown roles independent of settings.json", async () => {
   const future = new Date(Date.now() + 3_600_000).toISOString();
   const claudeExhaustedGeminiHealthy: QuotaGroup[] = [
     { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.85, resetTime: future, disabled: false }] },
@@ -560,7 +574,6 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
@@ -579,7 +592,6 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
@@ -598,13 +610,13 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
       usable: true,
       fallbackEnabled: true,
       cooldowns: [],
-      orchestratorOverride: null,
       note: null,
       supportedModels: null,
     },
   ];
 
   const mockService = {
+    init: async () => undefined,
     store: {
       readonlyData: () => ({
         systemFallbackEnabled: true,
@@ -617,12 +629,19 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
     setDefaultResolver() {},
     notifyChange() {},
     currentRevision: () => 1,
+    workspaceDefaultFor: () => null,
     fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 }),
     labelOf: (id: string) => accounts.find((a) => a.id === id)?.label ?? id,
     knownStatus: (id: string) => accounts.find((a) => a.id === id)?.status ?? "unknown",
     knownQuota: (id: string) => accounts.find((a) => a.id === id)?.quota ?? null,
+    normalizedEmailOf: (id: string) => normalizeAccountEmail(accounts.find((a) => a.id === id)?.email),
     cachedAccountsSnapshot: () => accounts,
-    state: async () => ({ accounts, revision: 1 }),
+    state: async () => ({
+      accounts,
+      defaultAccountId: "auto" as const,
+      fallback: { enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 },
+      revision: 1,
+    }),
     assertAccountOpenable() {},
     isRemoving: () => false,
     isUnsafe: () => false,
@@ -632,21 +651,15 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
   };
 
   const pending = new PendingSwitches(() => false);
-  const rolesByAccount: Record<string, { planner: string | null; executor: string | null }> = {
-    default: { planner: null, executor: null },
-    a10000001: { planner: "Claude Opus 5.5 (High)", executor: "Claude Sonnet 5.5 (Medium)" },
-    a10000002: { planner: null, executor: null },
-  };
   const controller = new FallbackController(mockService as never, pending, {
     supportsModel: () => true,
-    effectiveModelsForAccount: async (id) => rolesByAccount[id] ?? { planner: null, executor: null },
-    cachedEffectiveModelsForAccount: (id) => rolesByAccount[id] ?? { planner: null, executor: null },
   });
 
-  // 1) Unknown agy defaults + Claude exhausted (Gemini healthy) must NOT block healthOf or isEligible
+  // 1) Built-in unknown roles + Claude exhausted (Gemini 85% healthy) must NOT block healthOf or isEligible
   assert.equal(await controller.healthOf("default", "antigravity/gemini-pro-orchestrator-v1"), null);
   assert.equal(controller.isEligible("default", "antigravity/gemini-pro-orchestrator-v1"), true);
-  // Unknown agy defaults + Gemini healthy + Claude exhausted + explicit capacity 429 must stay "transient"
+  assert.equal(controller.remainingQuota("default", "antigravity/gemini-pro-orchestrator-v1"), 0.85);
+  // Built-in unknown roles + Gemini healthy + Claude exhausted + explicit capacity 429 must stay "transient"
   const capRes = await (controller as unknown as {
     verifyFailureReason: (
       accountId: string,
@@ -656,20 +669,18 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
     ) => Promise<{ reason: string }>;
   }).verifyFailureReason("default", "antigravity/gemini-pro-orchestrator-v1", "transient", "429 Model capacity exhausted");
   assert.equal(capRes.reason, "transient");
-  // Unknown agy defaults + BOTH pools exhausted must block
+  // Built-in unknown roles + BOTH pools exhausted must block
   assert.equal(await controller.healthOf("a10000002", "antigravity/gemini-pro-orchestrator-v1"), "quota");
 
-  // Unknown agy defaults + Gemini 0% + Claude healthy-but-cooling must block both healthOf and isEligible
-  rolesByAccount["a10000001"] = { planner: null, executor: null };
+  // Built-in unknown roles + Gemini 0% + Claude healthy-but-cooling must block both healthOf and isEligible
   (controller as unknown as {
     setCooldown: (id: string, pool: "third-party", until: number, reason: "quota") => void;
   }).setCooldown("a10000001", "third-party", Date.now() + 60_000, "quota");
   assert.equal(await controller.healthOf("a10000001", "antigravity/gemini-pro-orchestrator-v1"), "quota");
   assert.equal(controller.isEligible("a10000001", "antigravity/gemini-pro-orchestrator-v1"), false);
   controller.clearCooldown("a10000001");
-  rolesByAccount["a10000001"] = { planner: "Claude Opus 5.5 (High)", executor: "Claude Sonnet 5.5 (Medium)" };
 
-  // 2) Explicit Claude Opus planner + Claude Sonnet executor + Gemini 0% / Claude 80% must be healthy, eligible, and selectable
+  // 2) Built-in unknown roles + Gemini 0% / Claude 80% remains healthy, eligible, and selectable (pool reported as "unknown")
   assert.equal(await controller.healthOf("a10000001", "antigravity/gemini-pro-orchestrator-v1"), null);
   assert.equal(controller.isEligible("a10000001", "antigravity/gemini-pro-orchestrator-v1"), true);
   assert.equal(controller.remainingQuota("a10000001", "antigravity/gemini-pro-orchestrator-v1"), 0.8);
@@ -677,6 +688,9 @@ test("server/fallback: Orchestrator unknown roles do not false-block on drained 
     await controller.pickHealthyNext("default", new Set(["default"]), "antigravity/gemini-pro-orchestrator-v1", "order"),
     "a10000001",
   );
+  const preview = await controller.previewRouting("antigravity/gemini-pro-orchestrator-neon");
+  assert.equal(preview.pool, "unknown");
+  assert.equal(preview.chosenId, "default");
 
   controller.dispose();
   await pending.dispose();
@@ -695,19 +709,19 @@ test("server/fallback: error-timeout probe skips ahead to healthy backup and has
       id: "default", label: "Current", kind: "system" as const, isDefaultForNewAgents: true,
       status: "signed-in" as const, email: null, plan: null, statusDetail: null, checkedAt: new Date().toISOString(),
       quota: fullQuota, createdAt: null, usable: true, fallbackEnabled: true, cooldowns: [],
-      orchestratorOverride: null, note: null, supportedModels: null,
+      note: null, supportedModels: null,
     },
     {
       id: "a20000001", label: "TimeoutErrorProfile", kind: "profile" as const, isDefaultForNewAgents: false,
       status: status1, email: null, plan: null, statusDetail: timedOut1 ? "agy did not answer within 5s" : null,
       checkedAt: timedOut1 ? new Date().toISOString() : null, quota: null, createdAt: new Date().toISOString(),
-      usable: true, fallbackEnabled: true, cooldowns: [], orchestratorOverride: null, note: null, supportedModels: null,
+      usable: true, fallbackEnabled: true, cooldowns: [], note: null, supportedModels: null,
     },
     {
       id: "a20000002", label: "KnownHealthy", kind: "profile" as const, isDefaultForNewAgents: false,
       status: "signed-in" as const, email: null, plan: null, statusDetail: null, checkedAt: new Date().toISOString(),
       quota: fullQuota, createdAt: new Date().toISOString(), usable: true, fallbackEnabled: true, cooldowns: [],
-      orchestratorOverride: null, note: null, supportedModels: null,
+      note: null, supportedModels: null,
     },
   ];
   const mockService = {
@@ -727,6 +741,7 @@ test("server/fallback: error-timeout probe skips ahead to healthy backup and has
     labelOf: (id: string) => id,
     knownStatus: (id: string) => (id === "a20000001" ? status1 : "signed-in"),
     knownQuota: (id: string) => (id === "a20000001" ? null : fullQuota),
+    normalizedEmailOf: () => null,
     cachedAccountsSnapshot: makeAccounts,
     state: async () => ({ accounts: makeAccounts(), revision: 1 }),
     assertAccountOpenable() {},
@@ -981,13 +996,13 @@ test("server/fallback: isEligible excludes probe-timeout accounts and Orchestrat
       status: aTimedOut ? ("error" as const) : ("signed-in" as const), email: "a@example.com", plan: null,
       statusDetail: aTimedOut ? "agy did not answer within 5s" : null, checkedAt: new Date().toISOString(),
       quota: quotaA, createdAt: null, usable: true, fallbackEnabled: true, cooldowns: [],
-      orchestratorOverride: null, note: null, supportedModels: null,
+      note: null, supportedModels: null,
     },
     {
       id: "a50000001", label: "AccountB", kind: "profile" as const, isDefaultForNewAgents: false,
       status: "signed-in" as const, email: "b@example.com", plan: null, statusDetail: null,
       checkedAt: new Date().toISOString(), quota: quotaB, createdAt: new Date().toISOString(),
-      usable: true, fallbackEnabled: true, cooldowns: [], orchestratorOverride: null, note: null,
+      usable: true, fallbackEnabled: true, cooldowns: [], note: null,
       supportedModels: null,
     },
   ];
@@ -1010,6 +1025,7 @@ test("server/fallback: isEligible excludes probe-timeout accounts and Orchestrat
     labelOf: (id: string) => (id === "default" ? "AccountA" : "AccountB"),
     knownStatus: (id: string) => (id === "default" && aTimedOut ? "error" : "signed-in"),
     knownQuota: (id: string) => (id === "default" ? quotaA : quotaB),
+    normalizedEmailOf: (id: string) => (id === "default" ? "a@example.com" : "b@example.com"),
     cachedAccountsSnapshot: makeAccounts,
     state: async () => ({
       accounts: makeAccounts(),
@@ -1027,8 +1043,6 @@ test("server/fallback: isEligible excludes probe-timeout accounts and Orchestrat
   const pending = new PendingSwitches(() => false);
   const controller = new FallbackController(mockService as never, pending, {
     supportsModel: () => true,
-    effectiveModelsForAccount: async () => ({ planner: null, executor: null }),
-    cachedEffectiveModelsForAccount: () => ({ planner: null, executor: null }),
   });
 
   // 1) Unknown-role Orchestrator with Claude cooling on AccountA must score only the usable Gemini pool (0.02),
@@ -1263,7 +1277,6 @@ test("server/accounts: failed credential/isolation write retains in-memory prote
         unsafeDetail: null,
         credentialFiles: [],
         fallbackEnabled: true,
-        orchestrator: null,
         note: null,
       });
       data.order.push("a70000001");
@@ -1616,4 +1629,1830 @@ test("server/subagents: parallel tool calls (update_steps + ask_question) pair a
     { output: "A1: Yes", settled: true },
   );
   assert.equal(tailPendingQuestionFromRows(reversedAnswered), null);
+});
+
+test("server/orchestrator: EXECUTOR_FAMILIES includes gemini-4-neon", () => {
+  assert.deepEqual(EXECUTOR_FAMILIES, ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"]);
+  assert.ok(EXECUTOR_FAMILIES.includes("gemini-4-neon"));
+});
+
+test("server/store & accounts: legacy accounts.json migration, hiddenUi merge semantics, and invalid field healing", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-store-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  const service = new AccountService();
+  try {
+    const file = path.join(dir, "plugin-data", "antigravity-accounts", "accounts.json");
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    // Legacy v0.6.1 accounts.json with per-account orchestrator field and no hiddenUi/systemHidden
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        defaultAccountId: "a11111111",
+        accounts: [
+          {
+            id: "a11111111",
+            label: "LegacyProfile",
+            createdAt: "2026-12-01T00:00:00.000Z",
+            email: "legacy@example.com",
+            credentialFiles: [],
+            unsafeDetail: null,
+            fallbackEnabled: true,
+            orchestrator: { planner: "Claude Opus 5.5 (High)", executor: "Claude Sonnet 5.5 (Medium)" },
+            note: "Keep me",
+          },
+        ],
+        order: ["default", "a11111111"],
+      }),
+      "utf8",
+    );
+
+    const store = new AccountStore(() => file);
+    const loaded = await store.load();
+    assert.equal(store.readOnlyReason(), null);
+    assert.equal(warnings.length, 0, warnings.join("\n"));
+    assert.deepEqual(loaded.hiddenUi, DEFAULT_HIDDEN_UI);
+    assert.equal(loaded.systemHidden, false);
+    assert.equal(loaded.accounts.length, 1);
+    assert.equal(loaded.accounts[0]?.note, "Keep me");
+    assert.equal("orchestrator" in loaded.accounts[0]!, false);
+
+    // Next write drops the legacy per-account orchestrator field from disk
+    await store.update((data) => {
+      data.systemLabel = "System";
+    });
+    const persisted = JSON.parse(await fs.readFile(file, "utf8")) as {
+      accounts: Array<Record<string, unknown>>;
+    };
+    assert.equal("orchestrator" in persisted.accounts[0]!, false);
+
+    // Invalid hiddenUi and systemHidden heal with warnings while preserving accounts
+    await fs.writeFile(
+      file,
+      JSON.stringify({
+        version: 1,
+        accounts: persisted.accounts,
+        hiddenUi: { account: "yes", context: true, sidebarUsage: 1 },
+        systemHidden: "nope",
+      }),
+      "utf8",
+    );
+    warnings.length = 0;
+    const healed = await new AccountStore(() => file).load();
+    assert.deepEqual(healed.hiddenUi, { account: false, context: true, sidebarUsage: false });
+    assert.equal(healed.systemHidden, false);
+    assert.equal(healed.accounts.length, 1);
+    assert.ok(warnings.some((line) => line.includes("hiddenUi.account was invalid and reset")));
+    assert.ok(warnings.some((line) => line.includes("hiddenUi.sidebarUsage was invalid and reset")));
+    assert.ok(warnings.some((line) => line.includes("systemHidden was invalid and reset")));
+
+    // setHiddenUi merges partial patches without resetting omitted flags
+    await fs.writeFile(file, JSON.stringify({ version: 1, accounts: persisted.accounts }), "utf8");
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    assert.deepEqual((await service.state()).hiddenUi, { account: false, context: false, sidebarUsage: false });
+
+    await service.setHiddenUi({ account: true });
+    assert.deepEqual((await service.state()).hiddenUi, { account: true, context: false, sidebarUsage: false });
+
+    await service.setHiddenUi({ sidebarUsage: true });
+    assert.deepEqual((await service.state()).hiddenUi, { account: true, context: false, sidebarUsage: true });
+
+    await service.setHiddenUi({ account: false, context: true });
+    assert.deepEqual((await service.state()).hiddenUi, { account: false, context: true, sidebarUsage: true });
+    assert.deepEqual((await new AccountStore(() => file).load()).hiddenUi, {
+      account: false,
+      context: true,
+      sidebarUsage: true,
+    });
+
+    // Contract validation for new RPCs
+    assert.deepEqual(setHiddenUiRpc.input.parse({ context: true }), { context: true });
+    assert.equal(setHiddenUiRpc.input.safeParse({ unknown: true }).success, false);
+    assert.deepEqual(setSystemHiddenRpc.input.parse({ hidden: true, force: true }), { hidden: true, force: true });
+    assert.equal(setSystemHiddenRpc.input.safeParse({ hidden: "yes" }).success, false);
+  } finally {
+    await service.dispose();
+    console.warn = originalWarn;
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts & hooks: hide/restore System sign-in, active-agent guard, default rewrite, auto-restore, and reopen routing", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-system-hidden-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+
+    // 1) No eligible profile -> canHideSystem=false, hiding rejected
+    let state = await service.state();
+    assert.equal(state.systemHidden, false);
+    assert.equal(state.canHideSystem, false);
+    assert.equal(state.systemDuplicateOf, null);
+    await assert.rejects(() => service.setSystemHidden(true), /profile account/i);
+    assert.equal((await service.state()).systemHidden, false);
+
+    // Seed two profiles (p1 signed-out, p2 signed-in with same email as system with different case/whitespace)
+    await service.store.update((data) => {
+      data.systemEmail = "  Alice@Example.COM ";
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.workspaceDefaults = { ws_sys: SYSTEM_ACCOUNT_ID, ws_keep: "a22222222" };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "SignedOutProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "alice@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "AliceProfile",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "alice@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a33333333",
+          label: "BobProfile",
+          createdAt: "2026-12-03T00:00:00.000Z",
+          email: "bob@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222", "a33333333"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (
+        id: string,
+        status: {
+          status: "signed-in" | "signed-out" | "unknown" | "error";
+          statusDetail: string | null;
+          checkedAt: string | null;
+          quota: QuotaGroup[] | null;
+          plan: null;
+          planCheckedAt: null;
+        },
+      ) => void;
+    };
+    const nowIso = new Date().toISOString();
+    svcInternal.setRuntime(SYSTEM_ACCOUNT_ID, {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a11111111", {
+      status: "signed-out",
+      statusDetail: "Signed out",
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a22222222", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a33333333", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+
+    // 2) Duplicate detection skips signed-out a11111111 and matches a22222222 (normalized email)
+    assert.equal(normalizeAccountEmail("  Alice@Example.COM "), "alice@example.com");
+    state = await service.state();
+    assert.equal(state.canHideSystem, true);
+    assert.equal(state.systemDuplicateOf, "a22222222");
+    assert.equal(findSystemDuplicateOf(state.accounts, false), "a22222222");
+
+    // 3) previewAccountRemoval & countActiveAgentsOnAccount support SYSTEM_ACCOUNT_ID (including pending inbound switches)
+    const fakePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag-on-default",
+                title: "DefaultAgent",
+                provider: "antigravity",
+                status: "idle",
+                archivedAt: null,
+                metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+              },
+            },
+            {
+              agent: {
+                id: "ag-inbound-default",
+                title: "InboundAgent",
+                provider: "antigravity",
+                status: "running",
+                archivedAt: null,
+                metadata: {
+                  [ACCOUNT_METADATA_KEY]: "a22222222",
+                  [PENDING_ACCOUNT_METADATA_KEY]: {
+                    accountId: SYSTEM_ACCOUNT_ID,
+                    requestId: "req-1",
+                    source: "user",
+                  },
+                },
+              },
+            },
+          ],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              status: "closed",
+              archivedAt: null,
+              updatedAt: nowIso,
+              metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            },
+          }),
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+    const preview = await previewAccountRemoval(fakePaseo as never, service, pending, SYSTEM_ACCOUNT_ID);
+    assert.deepEqual(preview.savedFiles, { items: [], folder: "" });
+    assert.deepEqual(
+      preview.activeAgents.map((a) => a.id),
+      ["ag-on-default"],
+    );
+    assert.deepEqual(
+      preview.pendingInboundAgents.map((a) => a.id),
+      ["ag-inbound-default"],
+    );
+    assert.equal(
+      await countActiveAgentsOnAccount(fakePaseo as never, pending, SYSTEM_ACCOUNT_ID, { includePendingInbound: true }),
+      2,
+    );
+
+    // 4) Hiding without force while active/inbound agents exist is rejected; force:true succeeds
+    await assert.rejects(
+      () =>
+        service.setSystemHidden(true, {
+          checkActiveAgents: () =>
+            countActiveAgentsOnAccount(fakePaseo as never, pending, SYSTEM_ACCOUNT_ID, { includePendingInbound: true }),
+        }),
+      /active agent/i,
+    );
+    assert.equal((await service.state()).systemHidden, false);
+
+    await service.setSystemHidden(true, { force: true });
+    state = await service.state();
+    assert.equal(state.systemHidden, true);
+    assert.equal(state.systemDuplicateOf, null);
+    assert.equal(state.accounts.some((a) => a.id === SYSTEM_ACCOUNT_ID), false);
+    assert.equal(orderedAccountIds(service.store.readonlyData()).includes(SYSTEM_ACCOUNT_ID), false);
+    // Default was SYSTEM_ACCOUNT_ID -> rewritten to first usable, non-signed-out profile (a22222222, skipping signed-out a11111111)
+    assert.equal(state.defaultAccountId, "a22222222");
+    assert.deepEqual(state.workspaceDefaults, { ws_keep: "a22222222" });
+
+    // Selecting hidden default is rejected
+    await assert.rejects(() => service.setDefault(SYSTEM_ACCOUNT_ID), /hidden/i);
+    await assert.rejects(() => service.setWorkspaceDefault("ws_new", SYSTEM_ACCOUNT_ID), /hidden/i);
+
+    // Fallback/Auto never chooses hidden default, and refreshAll never probes hidden default
+    const probedDuringRefreshAll: string[] = [];
+    const realRefreshOne = service.refreshOne.bind(service);
+    service.refreshOne = (async (id: string) => {
+      probedDuringRefreshAll.push(id);
+    }) as typeof service.refreshOne;
+    await service.refreshAll();
+    service.refreshOne = realRefreshOne;
+    assert.equal(probedDuringRefreshAll.includes(SYSTEM_ACCOUNT_ID), false);
+    assert.deepEqual(probedDuringRefreshAll, ["a11111111", "a22222222", "a33333333"]);
+
+    const controller = new FallbackController(service, pending);
+    assert.equal(controller.isEligible(SYSTEM_ACCOUNT_ID, "gemini-4-neon-high"), false);
+    assert.equal(await controller.healthOf(SYSTEM_ACCOUNT_ID, "gemini-4-neon-high"), "auth");
+    assert.equal(controller.pickBestSync(state.accounts, "gemini-4-neon-high", "order"), "a22222222");
+    const routePreview = await controller.previewRouting("gemini-4-neon-high");
+    assert.equal(routePreview.candidates.some((c) => c.accountId === SYSTEM_ACCOUNT_ID), false);
+
+    // 5) Reopening an agent bound to hidden default routes like a new agent (workspace default -> global default / Auto)
+    const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+    const fakeServer = {
+      addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+        hooks.set(name, fn);
+        return () => undefined;
+      },
+    };
+    // Stub profile & token checks so hook test stays isolated in tempDir without touching real home symlinks
+    (service as unknown as { hasSignInFile: (id: string) => Promise<boolean> }).hasSignInFile = async (id) =>
+      id === "a22222222" || id === "a33333333";
+    (service as unknown as { ensureAccountProfile: (id: string) => Promise<string | null> }).ensureAccountProfile =
+      async (id) => path.join(dir, "profiles", id, "home");
+
+    const removers = registerHooks(fakeServer as never, service, pending, controller);
+    try {
+      const openHook = hooks.get("agent.open.before")!;
+      // Global default (a22222222) when workspace has no override
+      const resGlobal = (await openHook(
+        {
+          request: {
+            agentId: "ag-reopen-global",
+            provider: "antigravity",
+            reason: "resume",
+            purpose: "chat",
+            workspaceId: "ws_other",
+            metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            env: {},
+          },
+        },
+        { paseo: fakePaseo },
+      )) as { env: Record<string, string> };
+      assert.ok(resGlobal.env.HOME?.includes("a22222222"), `expected a22222222 home, got ${resGlobal.env.HOME}`);
+
+      // Workspace default (a33333333) takes precedence over global default (a22222222)
+      await service.setWorkspaceDefault("ws_bob", "a33333333");
+      const resWs = (await openHook(
+        {
+          request: {
+            agentId: "ag-reopen-ws",
+            provider: "antigravity",
+            reason: "resume",
+            purpose: "chat",
+            workspaceId: "ws_bob",
+            metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            env: {},
+          },
+        },
+        { paseo: fakePaseo },
+      )) as { env: Record<string, string> };
+      assert.ok(resWs.env.HOME?.includes("a33333333"), `expected a33333333 home, got ${resWs.env.HOME}`);
+
+      // Auto global default routes to an eligible profile, never hidden default
+      await service.setDefault("auto");
+      const resAuto = (await openHook(
+        {
+          request: {
+            agentId: "ag-reopen-auto",
+            provider: "antigravity",
+            reason: "resume",
+            purpose: "chat",
+            workspaceId: "ws_other",
+            metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            env: {},
+          },
+        },
+        { paseo: fakePaseo },
+      )) as { env: Record<string, string> };
+      assert.ok(resAuto.env.HOME?.includes("a22222222"), `expected auto profile a22222222, got ${resAuto.env.HOME}`);
+    } finally {
+      for (const remove of removers) await remove();
+      controller.dispose();
+    }
+
+    // 6) Restoring keeps other defaults unchanged
+    await service.setDefault("a22222222");
+    await service.setSystemHidden(false);
+    state = await service.state();
+    assert.equal(state.systemHidden, false);
+    assert.equal(state.defaultAccountId, "a22222222");
+    assert.equal(state.accounts.some((a) => a.id === SYSTEM_ACCOUNT_ID), true);
+
+    // 7) Auto-restore on signOut of the last eligible profile (persisted on disk)
+    await service.setSystemHidden(true, { force: true });
+    // Sign out a33333333 first: a22222222 is still eligible -> stays hidden
+    await service.signOut("a33333333");
+    assert.equal((await service.state()).systemHidden, true);
+    // Sign out a22222222 (the last eligible profile) -> automatically restores systemHidden=false on disk!
+    await service.signOut("a22222222");
+    state = await service.state();
+    assert.equal(state.systemHidden, false);
+    assert.equal(state.canHideSystem, false);
+    assert.equal(state.accounts.some((a) => a.id === SYSTEM_ACCOUNT_ID), true);
+    const storePath = path.join(dir, "plugin-data", "antigravity-accounts", "accounts.json");
+    assert.equal((await new AccountStore(() => storePath).load()).systemHidden, false);
+
+    // 8) Auto-restore on remove of the last eligible profile (persisted on disk)
+    svcInternal.setRuntime("a22222222", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a33333333", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    await service.setSystemHidden(true, { force: true });
+    await service.setDefault("a22222222");
+    // Removing a22222222 while a33333333 remains eligible keeps systemHidden=true and shifts default to a33333333
+    await service.remove("a22222222", { force: true });
+    state = await service.state();
+    assert.equal(state.systemHidden, true);
+    assert.equal(state.defaultAccountId, "a33333333");
+    // Removing a33333333 (last eligible profile) restores systemHidden=false and resets default to SYSTEM_ACCOUNT_ID
+    await service.remove("a33333333", { force: true });
+    state = await service.state();
+    assert.equal(state.systemHidden, false);
+    assert.equal(state.defaultAccountId, SYSTEM_ACCOUNT_ID);
+    assert.equal((await new AccountStore(() => storePath).load()).systemHidden, false);
+
+    // 9) Auto-restore when probeOne discovers the last eligible profile is signed-out, and when markAccountUnsafe disables it
+    await service.store.update((data) => {
+      data.accounts.push({
+        id: "a44444444",
+        label: "LastProbeProfile",
+        createdAt: "2026-12-04T00:00:00.000Z",
+        email: "last@example.com",
+        credentialFiles: [],
+        unsafeDetail: null,
+        fallbackEnabled: true,
+        note: null,
+      });
+      data.order.push("a44444444");
+    });
+    svcInternal.setRuntime("a44444444", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    await service.setSystemHidden(true, { force: true });
+    assert.equal((await service.state()).systemHidden, true);
+
+    // Probe finds no sign-in file -> status transitions to signed-out -> auto-restores systemHidden=false on disk
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => "/fake/agy";
+    (service as unknown as { hasSignInFile: (id: string) => Promise<boolean> }).hasSignInFile = async () => false;
+    await service.refreshOne("a44444444");
+    assert.equal((await service.state()).systemHidden, false);
+    assert.equal((await new AccountStore(() => storePath).load()).systemHidden, false);
+
+    // Re-enable and mark the last eligible profile unsafe -> auto-restores systemHidden=false on disk
+    svcInternal.setRuntime("a44444444", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    await service.setSystemHidden(true, { force: true });
+    assert.equal((await service.state()).systemHidden, true);
+    await (service as unknown as {
+      markAccountUnsafe: (id: string, detail: string) => Promise<void>;
+    }).markAccountUnsafe("a44444444", "Leaked outside profile");
+    assert.equal((await service.state()).systemHidden, false);
+    assert.equal((await new AccountStore(() => storePath).load()).systemHidden, false);
+  } finally {
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/fallback: same-email deduplication excludes duplicate slots on fallback and preserves Auto preview", async () => {
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const healthyQuota: QuotaGroup[] = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+  ];
+  const exhaustedQuota: QuotaGroup[] = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0, resetTime: future, disabled: false }] },
+  ];
+
+  let systemHidden = false;
+  let defaultAccountId: "auto" | "default" = "auto";
+  let defaultQuota = healthyQuota;
+  const makeVisibleAccounts = () => {
+    const list = [
+      {
+        id: "default",
+        label: "System",
+        kind: "system" as const,
+        isDefaultForNewAgents: defaultAccountId === "default",
+        status: "signed-in" as const,
+        email: "  SameUser@Example.COM ",
+        plan: null,
+        statusDetail: null,
+        checkedAt: new Date().toISOString(),
+        quota: defaultQuota,
+        createdAt: null,
+        usable: true,
+        fallbackEnabled: true,
+        cooldowns: [],
+        note: null,
+        supportedModels: null,
+      },
+      {
+        id: "a60000001",
+        label: "DuplicateProfile",
+        kind: "profile" as const,
+        isDefaultForNewAgents: false,
+        status: "signed-in" as const,
+        email: "sameuser@example.com",
+        plan: null,
+        statusDetail: null,
+        checkedAt: new Date().toISOString(),
+        quota: healthyQuota,
+        createdAt: new Date().toISOString(),
+        usable: true,
+        fallbackEnabled: true,
+        cooldowns: [],
+        note: null,
+        supportedModels: null,
+      },
+      {
+        id: "a60000002",
+        label: "DistinctProfile",
+        kind: "profile" as const,
+        isDefaultForNewAgents: false,
+        status: "signed-in" as const,
+        email: "other@example.com",
+        plan: null,
+        statusDetail: null,
+        checkedAt: new Date().toISOString(),
+        quota: healthyQuota,
+        createdAt: new Date().toISOString(),
+        usable: true,
+        fallbackEnabled: true,
+        cooldowns: [],
+        note: null,
+        supportedModels: null,
+      },
+    ];
+    return systemHidden ? list.filter((a) => a.id !== "default") : list;
+  };
+
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      readonlyData: () => ({
+        systemHidden,
+        systemEmail: "  SameUser@Example.COM ",
+        systemFallbackEnabled: true,
+        accounts: [
+          { id: "a60000001", email: "sameuser@example.com", unsafeDetail: null, fallbackEnabled: true },
+          { id: "a60000002", email: "other@example.com", unsafeDetail: null, fallbackEnabled: true },
+        ],
+        order: ["default", "a60000001", "a60000002"],
+      }),
+      get: (id: string) =>
+        id === "default"
+          ? undefined
+          : {
+              id,
+              email: id === "a60000001" ? "sameuser@example.com" : "other@example.com",
+              unsafeDetail: null,
+              fallbackEnabled: true,
+            },
+    },
+    isSystemHidden: () => systemHidden,
+    normalizedEmailOf: (id: string) =>
+      id === "default"
+        ? normalizeAccountEmail("  SameUser@Example.COM ")
+        : id === "a60000001"
+          ? "sameuser@example.com"
+          : "other@example.com",
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    workspaceDefaultFor: () => null,
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 }),
+    labelOf: (id: string) =>
+      id === "default" ? "System" : id === "a60000001" ? "DuplicateProfile" : "DistinctProfile",
+    knownStatus: () => "signed-in" as const,
+    knownQuota: (id: string) => (id === "default" ? defaultQuota : healthyQuota),
+    cachedAccountsSnapshot: makeVisibleAccounts,
+    state: async () => ({
+      accounts: makeVisibleAccounts(),
+      defaultAccountId,
+      fallback: { enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 },
+      revision: 1,
+    }),
+    assertAccountOpenable() {},
+    isRemoving: () => false,
+    isUnsafe: () => false,
+    lastProbeTimedOut: () => false,
+    hasSignInFile: async () => true,
+    refreshOne: async () => undefined,
+  };
+
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(mockService as never, pending, { supportsModel: () => true });
+
+  // 1) routing.preview for a new agent in Auto mode must NOT emit "same-email"
+  const autoPreview = await controller.previewRouting("gemini-4-neon-high");
+  assert.equal(autoPreview.candidates.some((c) => c.reason === "same-email"), false);
+  assert.equal(autoPreview.chosenId, "default");
+
+  // 2) Fallback from "default" skips duplicate-email profile a60000001 ("same-email") and picks distinct a60000002
+  const pickDetailed = (controller as unknown as {
+    pickHealthyNextDetailed: (
+      current: string,
+      tried: ReadonlySet<string>,
+      model: string,
+      strategy: "order",
+    ) => Promise<{
+      id: string | null;
+      decision?: { chosenId: string | null; candidates: Array<{ accountId: string; reason: string }> };
+    }>;
+  }).pickHealthyNextDetailed.bind(controller);
+
+  const switched = await pickDetailed("default", new Set(["default"]), "gemini-4-neon-high", "order");
+  assert.equal(switched.id, "a60000002");
+  assert.equal(switched.decision?.candidates.find((c) => c.accountId === "a60000001")?.reason, "same-email");
+
+  // 3) Even when System sign-in is hidden, a surviving agent failing on "default" still skips same-email a60000001
+  systemHidden = true;
+  const hiddenSwitch = await pickDetailed("default", new Set(["default"]), "gemini-4-neon-high", "order");
+  assert.equal(hiddenSwitch.id, "a60000002");
+  assert.equal(hiddenSwitch.decision?.candidates.find((c) => c.accountId === "a60000001")?.reason, "same-email");
+
+  // 4) routing.preview when configured default ("default") is exhausted excludes same-email duplicate and picks distinct profile
+  systemHidden = false;
+  defaultAccountId = "default";
+  defaultQuota = exhaustedQuota;
+  const fallbackPreview = await controller.previewRouting("gemini-4-neon-high");
+  assert.equal(fallbackPreview.candidates.find((c) => c.accountId === "default")?.reason, "exhausted");
+  assert.equal(fallbackPreview.candidates.find((c) => c.accountId === "a60000001")?.reason, "same-email");
+  assert.equal(fallbackPreview.chosenId, "a60000002");
+
+  controller.dispose();
+  await pending.dispose();
+});
+
+test("server/hooks: F1 clears queued switch onto hidden System sign-in and reroutes without error on first reopen", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f1-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending);
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "ProfileOne",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "ProfileTwo",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "two@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222"];
+    });
+    const nowIso = new Date().toISOString();
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+      ensureAccountProfile: (id: string) => Promise<string | null>;
+    };
+    for (const id of ["a11111111", "a22222222"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: null,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    svcInternal.hasSignInFile = async () => true;
+    svcInternal.ensureAccountProfile = async (id) => path.join(dir, "profiles", id, "home");
+
+    // Force-hide System sign-in (defaultAccountId becomes a11111111)
+    await service.setSystemHidden(true, { force: true });
+
+    let hostMetadata: Record<string, unknown> = {
+      [ACCOUNT_METADATA_KEY]: "a22222222",
+      [PENDING_ACCOUNT_METADATA_KEY]: {
+        accountId: SYSTEM_ACCOUNT_ID,
+        requestId: "req-to-hidden-default",
+        source: "user",
+      },
+    };
+    const clearedWrites: Array<Record<string, unknown>> = [];
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              status: "closed",
+              archivedAt: null,
+              updatedAt: nowIso,
+              metadata: { ...hostMetadata },
+            },
+          }),
+          setMetadata: async (patch: Record<string, unknown>) => {
+            clearedWrites.push(patch);
+            hostMetadata = { ...hostMetadata, ...patch };
+          },
+        }),
+      },
+    };
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const openHook = hooks.get("agent.open.before")!;
+    const opened = (await openHook(
+      {
+        request: {
+          agentId: "ag-f1",
+          provider: "antigravity",
+          reason: "resume",
+          purpose: "chat",
+          workspaceId: "ws_1",
+          metadata: { ...hostMetadata },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { env: Record<string, string> };
+
+    // Must succeed on first reopen, route like a new agent (a11111111), and clear the queued switch to default
+    assert.ok(opened.env.HOME?.includes("a11111111"), `expected a11111111 home, got ${opened.env.HOME}`);
+    assert.equal(pending.requestState("ag-f1", "req-to-hidden-default"), "revoked");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hostMetadata[PENDING_ACCOUNT_METADATA_KEY], null);
+    assert.ok(clearedWrites.some((patch) => patch[PENDING_ACCOUNT_METADATA_KEY] === null));
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/hooks: F2 unifies hidden-system reopen with new-agent routing (fallback-off, Auto failure, create->hide->open convergence)", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f2-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending);
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const fullQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+    ];
+    await service.store.update((data) => {
+      data.defaultAccountId = "a11111111";
+      data.systemHidden = true;
+      data.fallback = { enabled: false, retries: 0, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "SignedOutDefault",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: null,
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "RunnableBackup",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "b@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+      ensureAccountProfile: (id: string) => Promise<string | null>;
+    };
+    svcInternal.setRuntime("a11111111", {
+      status: "signed-out",
+      statusDetail: "Signed out",
+      checkedAt: nowIso,
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a22222222", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: fullQuota,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.hasSignInFile = async (id) => id === "a22222222";
+    svcInternal.ensureAccountProfile = async (id) => path.join(dir, "profiles", id, "home");
+
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              status: "closed",
+              archivedAt: null,
+              updatedAt: nowIso,
+              metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            },
+          }),
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const createHook = hooks.get("agent.create.before")!;
+    const openHook = hooks.get("agent.open.before")!;
+
+    // F2(a): Fallback OFF + default profile A signed-out + B runnable -> both create.before and open.before choose B
+    const created = (await createHook(
+      {
+        request: {
+          workspaceId: "ws_f2a",
+          config: { provider: "antigravity", model: "gemini-4-neon-high" },
+          metadata: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { metadata: Record<string, unknown> };
+    assert.equal(created.metadata[ACCOUNT_METADATA_KEY], "a22222222");
+
+    const reopenedF2a = (await openHook(
+      {
+        request: {
+          agentId: "ag-f2a",
+          provider: "antigravity",
+          reason: "resume",
+          purpose: "chat",
+          workspaceId: "ws_f2a",
+          metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { env: Record<string, string> };
+    assert.ok(reopenedF2a.env.HOME?.includes("a22222222"), `expected a22222222, got ${reopenedF2a.env.HOME}`);
+
+    // F2(b): Auto finds no eligible account (a22222222 is in cooldown) -> open.before throws the same Auto error instead of bypassing exclusions
+    await service.setDefault("auto");
+    (controller as unknown as {
+      setCooldown: (id: string, pool: "gemini", until: number, reason: "quota") => void;
+    }).setCooldown("a22222222", "gemini", Date.now() + 60_000, "quota");
+    await assert.rejects(
+      () =>
+        openHook(
+          {
+            request: {
+              agentId: "ag-f2b",
+              provider: "antigravity",
+              reason: "resume",
+              purpose: "chat",
+              workspaceId: "ws_f2b",
+              metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+              env: {},
+            },
+          },
+          { paseo: fakePaseo },
+        ),
+      /Auto account routing found no eligible account/i,
+    );
+    controller.clearCooldown("a22222222");
+
+    // F2(c): Created with CREATED_REDIRECT_METADATA_KEY from "default", then System hidden before first open -> converges cleanly without looping 5 times
+    await service.setFallback({ enabled: true });
+    await service.setDefault("a22222222");
+    const createMetadata = {
+      [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID,
+      [CREATED_REDIRECT_METADATA_KEY]: { from: SYSTEM_ACCOUNT_ID, to: "a11111111", reason: "quota" },
+    };
+    const fakePaseoF2c = {
+      agents: {
+        ref: () => ({
+          refresh: async () => null,
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+    const openedF2c = (await openHook(
+      {
+        request: {
+          agentId: "ag-f2c",
+          provider: "antigravity",
+          reason: "create",
+          purpose: "chat",
+          workspaceId: "ws_f2c",
+          metadata: createMetadata,
+          env: {},
+        },
+      },
+      { paseo: fakePaseoF2c },
+    )) as { env: Record<string, string> };
+    assert.ok(openedF2c.env.HOME?.includes("a22222222"), `expected a22222222, got ${openedF2c.env.HOME}`);
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts: F3 pre-removal active-agent check does not temporarily unhide System sign-in", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f3-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending);
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    await service.store.update((data) => {
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "OnlyProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "only@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    (service as unknown as { setRuntime: (id: string, status: unknown) => void }).setRuntime("a11111111", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: new Date().toISOString(),
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+    await service.setSystemHidden(true, { force: true });
+
+    let observedHiddenDuringCheck = false;
+    let observedSystemVisibleDuringCheck = true;
+    let autoPickDuringCheck: string | null = SYSTEM_ACCOUNT_ID;
+    await assert.rejects(
+      () =>
+        service.remove("a11111111", {
+          checkActiveAgents: async () => {
+            const during = await service.state();
+            observedHiddenDuringCheck = during.systemHidden;
+            observedSystemVisibleDuringCheck = during.accounts.some((a) => a.id === SYSTEM_ACCOUNT_ID);
+            autoPickDuringCheck = controller.pickBestSync(during.accounts, "gemini-4-neon-high", "order");
+            return 1;
+          },
+        }),
+      /active agent/i,
+    );
+    assert.equal(observedHiddenDuringCheck, true);
+    assert.equal(observedSystemVisibleDuringCheck, false);
+    assert.equal(autoPickDuringCheck, null);
+    assert.equal((await service.state()).systemHidden, true);
+  } finally {
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts & fallback: F4 uses last-known email for signed-out failing accounts and single live system email source", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f4-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const history = new AccountHistory(path.join(dir, "usage-history.json"));
+  const service = new AccountService(history);
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending, { supportsModel: () => true });
+  try {
+    const nowIso = new Date().toISOString();
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const healthyQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+    ];
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => "/fake/agy";
+    (service as unknown as { ensureAccountProfile: (id: string) => Promise<string | null> }).ensureAccountProfile =
+      async (id) => path.join(dir, "profiles", id, "home");
+    await service.init();
+    await service.store.update((data) => {
+      data.systemEmail = "old@example.com";
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "DupProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "dup@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "DistinctProfile",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "other@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+    };
+    for (const id of [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: healthyQuota,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+
+    // F4(b): Live terminal switch updated usageHistory to dup@example.com while store.systemEmail is still old@example.com.
+    // Display, systemDuplicateOf, and fallback same-email must all agree on dup@example.com!
+    history.record(SYSTEM_ACCOUNT_ID, "dup@example.com", Date.now());
+    const liveState = await service.state();
+    assert.equal(liveState.accounts.find((a) => a.id === SYSTEM_ACCOUNT_ID)?.email, "dup@example.com");
+    assert.equal(liveState.systemDuplicateOf, "a11111111");
+    assert.equal(service.normalizedEmailOf(SYSTEM_ACCOUNT_ID), "dup@example.com");
+
+    svcInternal.hasSignInFile = async () => true;
+    const pickDetailed = (controller as unknown as {
+      pickHealthyNextDetailed: (
+        current: string,
+        tried: ReadonlySet<string>,
+        model: string,
+        strategy: "order",
+      ) => Promise<{
+        id: string | null;
+        decision?: { candidates: Array<{ accountId: string; reason: string }> };
+      }>;
+    }).pickHealthyNextDetailed.bind(controller);
+    const fromSys = await pickDetailed(SYSTEM_ACCOUNT_ID, new Set([SYSTEM_ACCOUNT_ID]), "gemini-4-neon-high", "order");
+    assert.equal(fromSys.id, "a22222222");
+    assert.equal(fromSys.decision?.candidates.find((c) => c.accountId === "a11111111")?.reason, "same-email");
+
+    // F4(a): Failing profile a11111111 is probed as signed-out (which clears account.email to null).
+    // Fallback from a11111111 must STILL remember last-known dup@example.com and exclude default as same-email!
+    svcInternal.hasSignInFile = async (id) => id !== "a11111111";
+    await service.refreshOne("a11111111");
+    assert.equal(service.knownStatus("a11111111"), "signed-out");
+    assert.equal(service.store.get("a11111111")?.email, null);
+    assert.equal(service.normalizedEmailOf("a11111111", { includeSignedOut: true }), "dup@example.com");
+
+    const fromSignedOut = await pickDetailed("a11111111", new Set(["a11111111"]), "gemini-4-neon-high", "order");
+    assert.equal(fromSignedOut.id, "a22222222");
+    assert.equal(fromSignedOut.decision?.candidates.find((c) => c.accountId === SYSTEM_ACCOUNT_ID)?.reason, "same-email");
+  } finally {
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/hooks: F5 previewAccountRemoval and countActiveAgentsOnAccount are read-only and never cancel newly queued switches", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f5-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const record = { accountId: SYSTEM_ACCOUNT_ID, requestId: "req-fresh-other-client", source: "user" as const };
+    await pending.writeRequest("ag-f5", record, null, async () => undefined);
+    assert.equal(pending.requestState("ag-f5", "req-fresh-other-client"), "queued");
+
+    // Stale list page does not yet reflect the newly queued pending switch in metadata
+    const stalePaseo = {
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag-f5",
+                title: "StalePageAgent",
+                provider: "antigravity",
+                status: "running",
+                archivedAt: null,
+                metadata: { [ACCOUNT_METADATA_KEY]: "a11111111" },
+              },
+            },
+          ],
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+      },
+    };
+    const preview = await previewAccountRemoval(stalePaseo as never, service, pending, SYSTEM_ACCOUNT_ID);
+    const count = await countActiveAgentsOnAccount(stalePaseo as never, pending, SYSTEM_ACCOUNT_ID, {
+      includePendingInbound: true,
+    });
+    assert.deepEqual(
+      preview.pendingInboundAgents.map((a) => a.id),
+      ["ag-f5"],
+    );
+    assert.equal(count, 1);
+    assert.equal(pending.requestState("ag-f5", "req-fresh-other-client"), "queued");
+  } finally {
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts: F6 setDefault/setWorkspaceDefault re-check systemHidden inside serialized store.update", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f6-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    await service.store.update((data) => {
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "ProfileOne",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    (service as unknown as { setRuntime: (id: string, status: unknown) => void }).setRuntime("a11111111", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: new Date().toISOString(),
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+
+    // Fire hide + setDefault("default") + setWorkspaceDefault("ws_race", "default") concurrently:
+    // hide queues first in store.update, so both subsequent writes must reject inside store.update.
+    const hidePromise = service.setSystemHidden(true, { force: true });
+    const defaultPromise = service.setDefault(SYSTEM_ACCOUNT_ID);
+    const wsPromise = service.setWorkspaceDefault("ws_race", SYSTEM_ACCOUNT_ID);
+
+    await hidePromise;
+    await assert.rejects(() => defaultPromise, /hidden/i);
+    await assert.rejects(() => wsPromise, /hidden/i);
+
+    const state = await service.state();
+    assert.equal(state.systemHidden, true);
+    assert.equal(state.defaultAccountId, "a11111111");
+    assert.equal(state.workspaceDefaults?.["ws_race"], undefined);
+  } finally {
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/accounts: F7 concurrent sign-out of the last two profiles persists systemHidden=false on disk", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f7-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    await service.store.update((data) => {
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "ProfileOne",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "ProfileTwo",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "two@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222"];
+    });
+    const nowIso = new Date().toISOString();
+    const setRuntime = (service as unknown as { setRuntime: (id: string, status: unknown) => void }).setRuntime.bind(
+      service,
+    );
+    for (const id of ["a11111111", "a22222222"]) {
+      setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: null,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    await service.setSystemHidden(true, { force: true });
+    assert.equal((await service.state()).systemHidden, true);
+
+    await Promise.all([service.signOut("a11111111"), service.signOut("a22222222")]);
+
+    const storePath = path.join(dir, "plugin-data", "antigravity-accounts", "accounts.json");
+    const persisted = await new AccountStore(() => storePath).load();
+    assert.equal(persisted.systemHidden, false);
+    assert.equal((await service.state()).systemHidden, false);
+  } finally {
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/hooks: F8 post-turn 15s delayed refresh skips default when System sign-in was hidden during the delay", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-f8-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    await service.store.update((data) => {
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "ProfileOne",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    (service as unknown as { setRuntime: (id: string, status: unknown) => void }).setRuntime("a11111111", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: new Date().toISOString(),
+      quota: null,
+      plan: null,
+      planCheckedAt: null,
+    });
+
+    const refreshed: string[] = [];
+    service.refreshOne = (async (id: string) => {
+      refreshed.push(id);
+    }) as typeof service.refreshOne;
+
+    removers = registerHooks(fakeServer as never, service, pending);
+    const turnAfter = hooks.get("agent.turn.after")!;
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              status: "idle",
+              archivedAt: null,
+              metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+            },
+          }),
+        }),
+      },
+    };
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await turnAfter(
+      {
+        agent: {
+          id: "ag-f8",
+          provider: "antigravity",
+          metadata: { [ACCOUNT_METADATA_KEY]: SYSTEM_ACCOUNT_ID },
+        },
+        turnId: "turn-1",
+      },
+      { paseo: fakePaseo },
+    );
+    // Let runPostTurn schedule the 15s timer while System sign-in is still visible
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Hide System sign-in before the 15s timer fires
+    await service.setSystemHidden(true, { force: true });
+    t.mock.timers.tick(16_000);
+    assert.deepEqual(refreshed, []);
+  } finally {
+    t.mock.timers.reset();
+    for (const remove of removers) await remove();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/fallback: F9 previewRouting matches actual fallback same-email exclusion when workspace default is unusable", async () => {
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const healthyQuota: QuotaGroup[] = [
+    { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+  ];
+  const accounts = [
+    {
+      id: "default",
+      label: "System",
+      kind: "system" as const,
+      isDefaultForNewAgents: false,
+      status: "signed-in" as const,
+      email: "dup@example.com",
+      plan: null,
+      statusDetail: null,
+      checkedAt: new Date().toISOString(),
+      quota: healthyQuota,
+      createdAt: null,
+      usable: true,
+      fallbackEnabled: true,
+      cooldowns: [],
+      note: null,
+      supportedModels: null,
+    },
+    {
+      id: "a90000001",
+      label: "UnusableWorkspaceDefault",
+      kind: "profile" as const,
+      isDefaultForNewAgents: false,
+      status: "signed-in" as const,
+      email: "dup@example.com",
+      plan: null,
+      statusDetail: "Leaked credential",
+      checkedAt: new Date().toISOString(),
+      quota: healthyQuota,
+      createdAt: new Date().toISOString(),
+      usable: false,
+      fallbackEnabled: true,
+      cooldowns: [],
+      note: null,
+      supportedModels: null,
+    },
+    {
+      id: "a90000002",
+      label: "DistinctProfile",
+      kind: "profile" as const,
+      isDefaultForNewAgents: false,
+      status: "signed-in" as const,
+      email: "other@example.com",
+      plan: null,
+      statusDetail: null,
+      checkedAt: new Date().toISOString(),
+      quota: healthyQuota,
+      createdAt: new Date().toISOString(),
+      usable: true,
+      fallbackEnabled: true,
+      cooldowns: [],
+      note: null,
+      supportedModels: null,
+    },
+  ];
+  const mockService = {
+    init: async () => undefined,
+    store: {
+      readonlyData: () => ({
+        systemHidden: false,
+        systemEmail: "dup@example.com",
+        systemFallbackEnabled: true,
+        accounts: [
+          { id: "a90000001", email: "dup@example.com", unsafeDetail: "Leaked credential", fallbackEnabled: true },
+          { id: "a90000002", email: "other@example.com", unsafeDetail: null, fallbackEnabled: true },
+        ],
+        order: ["default", "a90000001", "a90000002"],
+      }),
+      get: (id: string) =>
+        id === "default"
+          ? undefined
+          : id === "a90000001"
+            ? { id, email: "dup@example.com", unsafeDetail: "Leaked credential", fallbackEnabled: true }
+            : { id, email: "other@example.com", unsafeDetail: null, fallbackEnabled: true },
+    },
+    isSystemHidden: () => false,
+    normalizedEmailOf: (id: string) => (id === "a90000002" ? "other@example.com" : "dup@example.com"),
+    setCooldownProvider() {},
+    setDefaultResolver() {},
+    notifyChange() {},
+    currentRevision: () => 1,
+    workspaceDefaultFor: (wsId: string | null | undefined) => (wsId === "ws_unusable" ? "a90000001" : null),
+    fallbackSettings: () => ({ enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 }),
+    labelOf: (id: string) => accounts.find((a) => a.id === id)?.label ?? id,
+    knownStatus: () => "signed-in" as const,
+    knownQuota: () => healthyQuota,
+    cachedAccountsSnapshot: () => accounts,
+    state: async () => ({
+      accounts,
+      defaultAccountId: "auto" as const,
+      fallback: { enabled: true, retries: 1, strategy: "order" as const, preemptiveThreshold: 0 },
+      revision: 1,
+    }),
+    assertAccountOpenable() {},
+    isRemoving: () => false,
+    isUnsafe: (id: string) => id === "a90000001",
+    lastProbeTimedOut: () => false,
+    hasSignInFile: async () => true,
+    refreshOne: async () => undefined,
+  };
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(mockService as never, pending, { supportsModel: () => true });
+
+  const preview = await controller.previewRouting("gemini-4-neon-high", "ws_unusable");
+  const actual = await controller.pickHealthyNext("a90000001", new Set(["a90000001"]), "gemini-4-neon-high", "order");
+
+  assert.equal(preview.candidates.find((c) => c.accountId === "a90000001")?.reason, "unusable");
+  assert.equal(preview.candidates.find((c) => c.accountId === "default")?.reason, "same-email");
+  assert.equal(preview.chosenId, "a90000002");
+  assert.equal(actual, "a90000002");
+  assert.equal(preview.chosenId, actual);
+
+  controller.dispose();
+  await pending.dispose();
+});
+
+test("server/hooks: R1 create.before redirects visible System sign-in when quota is exhausted and fallback is enabled", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-r1-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending, { supportsModel: () => true });
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const exhaustedQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0, resetTime: future, disabled: false }] },
+    ];
+    const healthyQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+    ];
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.systemHidden = false;
+      data.systemEmail = "sys@example.com";
+      data.fallback = { enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "HealthyProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "other@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+    };
+    svcInternal.setRuntime(SYSTEM_ACCOUNT_ID, {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: exhaustedQuota,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a11111111", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: healthyQuota,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.hasSignInFile = async () => true;
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const createHook = hooks.get("agent.create.before")!;
+    const created = (await createHook(
+      {
+        request: {
+          workspaceId: "ws_r1",
+          config: { provider: "antigravity", model: "gemini-4-neon-high" },
+          metadata: {},
+        },
+      },
+      {},
+    )) as { metadata?: Record<string, unknown> } | undefined;
+
+    assert.equal(created?.metadata?.[ACCOUNT_METADATA_KEY], SYSTEM_ACCOUNT_ID);
+    assert.deepEqual(created?.metadata?.[CREATED_REDIRECT_METADATA_KEY], {
+      from: SYSTEM_ACCOUNT_ID,
+      to: "a11111111",
+      reason: "quota",
+    });
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/hooks: R2 open.before preserves v0.6.1 !queued gating for non-hidden ignored pending switches with unconfirmed replay intent", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-r2-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending);
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.systemHidden = false;
+      data.fallback = { enabled: false, retries: 0, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "CurrentProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "ReplayOriginProfile",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "two@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a33333333",
+          label: "ReplayTargetProfile",
+          createdAt: "2026-12-03T00:00:00.000Z",
+          email: "three@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222", "a33333333"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+      ensureAccountProfile: (id: string) => Promise<string | null>;
+    };
+    for (const id of ["a11111111", "a22222222", "a33333333"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: null,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    svcInternal.hasSignInFile = async () => true;
+    svcInternal.ensureAccountProfile = async (id) => path.join(dir, "profiles", id, "home");
+
+    // Seed an unconfirmed replay redirect intent AND a revoked (ignored) non-hidden queued switch on a visible account
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              status: "closed",
+              archivedAt: null,
+              updatedAt: nowIso,
+              metadata: {
+                [ACCOUNT_METADATA_KEY]: "a11111111",
+                [PENDING_ACCOUNT_METADATA_KEY]: {
+                  accountId: "a33333333",
+                  requestId: "req-revoked-non-hidden",
+                  source: "user",
+                },
+              },
+            },
+          }),
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+    pending.revokeRequest("ag-r2", "req-revoked-non-hidden");
+    const gen = pending.beginOpen("ag-r2", { [ACCOUNT_METADATA_KEY]: "a11111111" });
+    pending.commitOpenAccount(
+      fakePaseo as never,
+      {
+        agentId: "ag-r2",
+        gen,
+        openedAt: Date.now(),
+        confirmed: false,
+        persistedToHost: false,
+        accountId: "a33333333",
+        forAccount: "a11111111",
+        redirectFrom: "a22222222",
+        consumedRequestId: null,
+        sawClosedPhase: false,
+        persistent: true,
+      },
+      false,
+    );
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const openHook = hooks.get("agent.open.before")!;
+    const reopened = (await openHook(
+      {
+        request: {
+          agentId: "ag-r2",
+          provider: "antigravity",
+          reason: "resume",
+          purpose: "chat",
+          workspaceId: "ws_r2",
+          metadata: {
+            [ACCOUNT_METADATA_KEY]: "a11111111",
+            [PENDING_ACCOUNT_METADATA_KEY]: {
+              accountId: "a33333333",
+              requestId: "req-revoked-non-hidden",
+              source: "user",
+            },
+          },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { env: Record<string, string> };
+
+    // Matches v0.6.1 (!queued): ignored non-hidden queued switch still suppresses replayRedirect & automaticOrigin, keeping a11111111
+    assert.ok(reopened.env.HOME?.includes("a11111111"), `expected a11111111 home, got ${reopened.env.HOME}`);
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
