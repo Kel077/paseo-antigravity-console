@@ -1601,7 +1601,7 @@ export function registerHooks(
         }
         throw new Error("Auto account routing found no eligible account for this model. Select a signed-in account.");
       }
-      if (resolved.fellBackToSystem || resolved.accountId === SYSTEM_ACCOUNT_ID) {
+      if (resolved.fellBackToSystem) {
         return original;
       }
       const chosen = resolved.accountId;
@@ -1629,6 +1629,9 @@ export function registerHooks(
             [CREATED_REDIRECT_METADATA_KEY]: { from: chosen, to: next, reason: problem ?? "low-quota" },
           },
         };
+      }
+      if (chosen === SYSTEM_ACCOUNT_ID) {
+        return original;
       }
       return {
         ...request,
@@ -1722,8 +1725,9 @@ export function registerHooks(
           const stored = pendingSwitchFromMetadata(metadata);
           if (stored && stored.requestId !== consumed.requestId) preparedIds.add(stored.requestId);
         }
+        const hasOtherQueued = Boolean(queued && !hiddenSystemQueued);
         const replay = history ? undefined : pending.replayIntent(agentId, metadata);
-        const replayRedirect = !consumed && replay && !replay.consumedRequestId ? replay : undefined;
+        const replayRedirect = !hasOtherQueued && replay && !replay.consumedRequestId ? replay : undefined;
         const excluded = pending.confirmedFailedRedirects(agentId, model);
         for (const id of unavailable) excluded.add(id);
         const marker = createdRedirectFromMetadata(metadata);
@@ -1731,13 +1735,13 @@ export function registerHooks(
           isCreateRequest && !history && !consumed && metadata?.[CREATED_DEFAULT_SOURCE_METADATA_KEY] === "global"
             ? service.workspaceDefaultFor(request.workspaceId)
             : null;
-        const creation = isCreateRequest && !history && !consumed && !workspaceDefault ? marker : null;
+        const creation = isCreateRequest && !history && !hasOtherQueued && !workspaceDefault ? marker : null;
         const createScope = isCreateRequest || replayRedirect?.createdRedirect;
         if (createScope) {
           for (const id of pending.confirmedFailedRedirects(CREATE_REDIRECT_SCOPE, model)) excluded.add(id);
         }
         const excludedReplay = replayRedirect && excluded.has(replayRedirect.accountId);
-        const rawAutomaticOrigin = !consumed
+        const rawAutomaticOrigin = !hasOtherQueued
           ? fallbackOrigin ?? ((!replayRedirect?.confirmed || excludedReplay) ? replayRedirect?.redirectFrom ?? creation?.from : undefined)
           : undefined;
         const automaticOrigin = rawAutomaticOrigin && rawAutomaticOrigin !== AUTO_ACCOUNT_ID ? rawAutomaticOrigin : undefined;

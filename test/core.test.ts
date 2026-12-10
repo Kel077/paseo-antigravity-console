@@ -3201,3 +3201,258 @@ test("server/fallback: F9 previewRouting matches actual fallback same-email excl
   controller.dispose();
   await pending.dispose();
 });
+
+test("server/hooks: R1 create.before redirects visible System sign-in when quota is exhausted and fallback is enabled", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-r1-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending, { supportsModel: () => true });
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    const future = new Date(Date.now() + 3_600_000).toISOString();
+    const exhaustedQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0, resetTime: future, disabled: false }] },
+    ];
+    const healthyQuota: QuotaGroup[] = [
+      { name: "Gemini", buckets: [{ id: "g", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: future, disabled: false }] },
+    ];
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.systemHidden = false;
+      data.systemEmail = "sys@example.com";
+      data.fallback = { enabled: true, retries: 1, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "HealthyProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "other@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+    };
+    svcInternal.setRuntime(SYSTEM_ACCOUNT_ID, {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: exhaustedQuota,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.setRuntime("a11111111", {
+      status: "signed-in",
+      statusDetail: null,
+      checkedAt: nowIso,
+      quota: healthyQuota,
+      plan: null,
+      planCheckedAt: null,
+    });
+    svcInternal.hasSignInFile = async () => true;
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const createHook = hooks.get("agent.create.before")!;
+    const created = (await createHook(
+      {
+        request: {
+          workspaceId: "ws_r1",
+          config: { provider: "antigravity", model: "gemini-4-neon-high" },
+          metadata: {},
+        },
+      },
+      {},
+    )) as { metadata?: Record<string, unknown> } | undefined;
+
+    assert.equal(created?.metadata?.[ACCOUNT_METADATA_KEY], SYSTEM_ACCOUNT_ID);
+    assert.deepEqual(created?.metadata?.[CREATED_REDIRECT_METADATA_KEY], {
+      from: SYSTEM_ACCOUNT_ID,
+      to: "a11111111",
+      reason: "quota",
+    });
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("server/hooks: R2 open.before preserves v0.6.1 !queued gating for non-hidden ignored pending switches with unconfirmed replay intent", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-v062-r2-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const controller = new FallbackController(service, pending);
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.systemHidden = false;
+      data.fallback = { enabled: false, retries: 0, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "CurrentProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "one@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a22222222",
+          label: "ReplayOriginProfile",
+          createdAt: "2026-12-02T00:00:00.000Z",
+          email: "two@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+        {
+          id: "a33333333",
+          label: "ReplayTargetProfile",
+          createdAt: "2026-12-03T00:00:00.000Z",
+          email: "three@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111", "a22222222", "a33333333"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+      ensureAccountProfile: (id: string) => Promise<string | null>;
+    };
+    for (const id of ["a11111111", "a22222222", "a33333333"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: null,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    svcInternal.hasSignInFile = async () => true;
+    svcInternal.ensureAccountProfile = async (id) => path.join(dir, "profiles", id, "home");
+
+    // Seed an unconfirmed replay redirect intent AND a revoked (ignored) non-hidden queued switch on a visible account
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              provider: "antigravity",
+              model: "gemini-4-neon-high",
+              status: "closed",
+              archivedAt: null,
+              updatedAt: nowIso,
+              metadata: {
+                [ACCOUNT_METADATA_KEY]: "a11111111",
+                [PENDING_ACCOUNT_METADATA_KEY]: {
+                  accountId: "a33333333",
+                  requestId: "req-revoked-non-hidden",
+                  source: "user",
+                },
+              },
+            },
+          }),
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+    pending.revokeRequest("ag-r2", "req-revoked-non-hidden");
+    const gen = pending.beginOpen("ag-r2", { [ACCOUNT_METADATA_KEY]: "a11111111" });
+    pending.commitOpenAccount(
+      fakePaseo as never,
+      {
+        agentId: "ag-r2",
+        gen,
+        openedAt: Date.now(),
+        confirmed: false,
+        persistedToHost: false,
+        accountId: "a33333333",
+        forAccount: "a11111111",
+        redirectFrom: "a22222222",
+        consumedRequestId: null,
+        sawClosedPhase: false,
+        persistent: true,
+      },
+      false,
+    );
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const openHook = hooks.get("agent.open.before")!;
+    const reopened = (await openHook(
+      {
+        request: {
+          agentId: "ag-r2",
+          provider: "antigravity",
+          reason: "resume",
+          purpose: "chat",
+          workspaceId: "ws_r2",
+          metadata: {
+            [ACCOUNT_METADATA_KEY]: "a11111111",
+            [PENDING_ACCOUNT_METADATA_KEY]: {
+              accountId: "a33333333",
+              requestId: "req-revoked-non-hidden",
+              source: "user",
+            },
+          },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { env: Record<string, string> };
+
+    // Matches v0.6.1 (!queued): ignored non-hidden queued switch still suppresses replayRedirect & automaticOrigin, keeping a11111111
+    assert.ok(reopened.env.HOME?.includes("a11111111"), `expected a11111111 home, got ${reopened.env.HOME}`);
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
