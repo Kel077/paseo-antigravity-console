@@ -242,6 +242,8 @@ export class AccountService {
   private readonly signInBaselines = new Map<string, AccountIdentityProbe>();
   private readonly activeVerifications = new Set<string>();
   private readonly removing = new Set<string>();
+  /** Last known normalized email per account, retained when a probe discovers signed-out so fallback still knows which email failed. */
+  private readonly lastKnownEmails = new Map<string, string>();
   /** In-memory isolation overlay so isolation takes effect immediately even if persisting accounts.json fails. */
   private readonly memoryUnsafe = new Map<string, string>();
   /** In-memory overlay of discovered credential files pending confirmed persistence to accounts.json. */
@@ -305,14 +307,12 @@ export class AccountService {
   /**
    * First profile account (list order) that is usable and not signed out, or null when none qualifies.
    * Single source of truth for `canHideSystem`, hiding default reassignment, and automatic restore.
+   * Deliberately ignores transient `removing` state so pre-removal checks cannot flip `systemHidden`.
    */
-  firstEligibleProfileId(
-    data: Readonly<StoreData> = this.store.readonlyData(),
-    treatSignedOutId?: string,
-  ): string | null {
+  firstEligibleProfileId(data: Readonly<StoreData> = this.store.readonlyData()): string | null {
     const accountsById = new Map(data.accounts.map((account) => [account.id, account]));
     for (const id of orderedAccountIds(data, { includeHiddenSystem: true })) {
-      if (id === SYSTEM_ACCOUNT_ID || id === treatSignedOutId || this.removing.has(id)) continue;
+      if (id === SYSTEM_ACCOUNT_ID) continue;
       const account = accountsById.get(id);
       if (!account) continue;
       const unsafeDetail = this.memoryUnsafe.get(id) ?? account.unsafeDetail;
@@ -334,17 +334,72 @@ export class AccountService {
     return data.systemHidden && this.canHideSystem(data);
   }
 
-  /** Normalized email for an account when known and not signed out (works even when System sign-in is hidden). */
-  normalizedEmailOf(accountId: string): string | null {
-    const data = this.store.readonlyData();
-    if (accountId === SYSTEM_ACCOUNT_ID) {
-      if (this.runtime.get(SYSTEM_ACCOUNT_ID)?.status === "signed-out") return null;
-      return normalizeAccountEmail(data.systemEmail);
+  /**
+   * Single source of truth for the System sign-in's current email (and matching cached quota/plan
+   * when the terminal keyring switched logins since the last probe). Shared by display,
+   * `systemDuplicateOf`, and fallback `same-email` deduplication.
+   */
+  private systemDisplayState(
+    data: Readonly<StoreData>,
+    rawSystem = false,
+  ): { email: string | null; quota: QuotaGroup[] | null; plan: string | null; checkedAt: string | null } {
+    const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
+    if (!rawSystem && system.status !== "signed-out") {
+      const active = this.usageHistory?.emailAt(Date.now()) ?? null;
+      if (active) {
+        this.lastKnownEmails.set(SYSTEM_ACCOUNT_ID, active);
+        if (active !== data.systemEmail?.toLowerCase()) {
+          const snapshot = this.usageHistory?.quotaFor(active) ?? null;
+          return {
+            email: active,
+            quota: snapshot?.quota ?? null,
+            plan: snapshot?.plan ?? null,
+            checkedAt: snapshot ? new Date(snapshot.checkedAt).toISOString() : null,
+          };
+        }
+      }
     }
-    const account = this.store.get(accountId);
-    if (!account) return null;
-    if (this.runtime.get(accountId)?.status === "signed-out") return null;
-    return normalizeAccountEmail(account.email);
+    return {
+      email: data.systemEmail,
+      quota: system.quota,
+      plan: system.plan?.name ?? null,
+      checkedAt: system.checkedAt,
+    };
+  }
+
+  /**
+   * Normalized email for `accountId` from the single authoritative source.
+   * When `includeSignedOut` is true, returns the last known normalized email even if the account
+   * was probed as signed-out (used for the failing/current/tried side of `same-email` exclusion).
+   */
+  normalizedEmailOf(accountId: string, options?: { includeSignedOut?: boolean }): string | null {
+    const data = this.store.readonlyData();
+    const status = this.runtime.get(accountId)?.status;
+    if (accountId === SYSTEM_ACCOUNT_ID) {
+      if (!options?.includeSignedOut && status === "signed-out") return null;
+      const live = normalizeAccountEmail(this.systemDisplayState(data).email);
+      if (live) return live;
+      if (options?.includeSignedOut) {
+        return (
+          this.lastKnownEmails.get(SYSTEM_ACCOUNT_ID) ??
+          normalizeAccountEmail(this.usageHistory?.emailAt(Date.now())) ??
+          null
+        );
+      }
+      return null;
+    }
+    if (!options?.includeSignedOut && status === "signed-out") return null;
+    const stored = normalizeAccountEmail(this.store.get(accountId)?.email);
+    if (stored) return stored;
+    if (options?.includeSignedOut) {
+      return (
+        this.lastKnownEmails.get(accountId) ??
+        normalizeAccountEmail(this.runtime.get(accountId)?.quotaEmail) ??
+        normalizeAccountEmail(this.usageHistory?.forSlot(accountId, Date.now())) ??
+        null
+      );
+    }
+    return null;
   }
 
   /**
@@ -353,9 +408,9 @@ export class AccountService {
    */
   private reconcileSystemHiddenInStore(
     data: StoreData,
-    options?: { invalidatedDefaultId?: string; treatSignedOutId?: string },
+    options?: { invalidatedDefaultId?: string },
   ): boolean {
-    const replacement = this.firstEligibleProfileId(data, options?.treatSignedOutId);
+    const replacement = this.firstEligibleProfileId(data);
     let restored = false;
     if (data.systemHidden && !replacement) {
       data.systemHidden = false;
@@ -611,6 +666,13 @@ export class AccountService {
       } catch {
         // No cache yet.
       }
+      const loadedData = this.store.readonlyData();
+      const loadedSystemEmail = normalizeAccountEmail(loadedData.systemEmail);
+      if (loadedSystemEmail) this.lastKnownEmails.set(SYSTEM_ACCOUNT_ID, loadedSystemEmail);
+      for (const account of loadedData.accounts) {
+        const normalized = normalizeAccountEmail(account.email);
+        if (normalized) this.lastKnownEmails.set(account.id, normalized);
+      }
       if (this.store.readonlyData().systemHidden && !this.canHideSystem() && this.store.isWritable()) {
         await this.store
           .update((data) => {
@@ -622,7 +684,7 @@ export class AccountService {
       }
       if (this.usageHistory) {
         this.usageHistory.refresh();
-        for (const acc of this.buildAccountsSnapshot({ includeHiddenSystem: true })) {
+        for (const acc of this.buildAccountsSnapshot({ includeHiddenSystem: true, rawSystem: true })) {
           const runtime = this.runtime.get(acc.id);
           const email = runtime?.quotaEmail === undefined ? acc.email : runtime.quotaEmail;
           const checkedAt = Date.parse(acc.checkedAt ?? "");
@@ -1019,6 +1081,12 @@ export class AccountService {
           { quota: result.quota, plan: plan?.name ?? null, checkedAt: quotaAt });
         if (active?.email) this.usageHistory.record(accountId, active.email, active.sinceMs);
       }
+      if (result.kind === "signed-in" && email) {
+        this.lastKnownEmails.set(accountId, email);
+      } else if (result.kind === "signed-out") {
+        const prevKnown = normalizeAccountEmail(knownEmail) ?? normalizeAccountEmail(previous.quotaEmail);
+        if (prevKnown) this.lastKnownEmails.set(accountId, prevKnown);
+      }
       const shouldRestoreSystem =
         result.kind === "signed-out" &&
         accountId !== SYSTEM_ACCOUNT_ID &&
@@ -1181,7 +1249,7 @@ export class AccountService {
     return usageTimedOut(result) ? { ...result, timedOut: true } : result;
   }
 
-  private buildAccountsSnapshot(options?: { includeHiddenSystem?: boolean }): AccountSummary[] {
+  private buildAccountsSnapshot(options?: { includeHiddenSystem?: boolean; rawSystem?: boolean }): AccountSummary[] {
     const data = this.store.readonlyData();
     const systemHidden = this.isSystemHidden(data);
     const includeSystem = options?.includeHiddenSystem === true || !systemHidden;
@@ -1198,17 +1266,18 @@ export class AccountService {
 
     if (includeSystem) {
       const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
+      const systemDisplay = this.systemDisplayState(data, options?.rawSystem === true);
       byId.set(SYSTEM_ACCOUNT_ID, {
         id: SYSTEM_ACCOUNT_ID,
         label: data.systemLabel,
         kind: "system",
         isDefaultForNewAgents: defaultAccountId === SYSTEM_ACCOUNT_ID,
         status: system.status,
-        email: data.systemEmail,
-        plan: system.plan?.name ?? null,
+        email: systemDisplay.email,
+        plan: systemDisplay.plan,
         statusDetail: system.statusDetail,
-        checkedAt: system.checkedAt,
-        quota: system.quota,
+        checkedAt: systemDisplay.checkedAt,
+        quota: systemDisplay.quota,
         createdAt: null,
         usable: true,
         fallbackEnabled: data.systemFallbackEnabled,
@@ -1320,18 +1389,18 @@ export class AccountService {
   }
 
   async setWorkspaceDefault(workspaceId: string, accountId: DefaultAccountId | null): Promise<void> {
-    await this.store.load();
+    await this.init();
     this.store.assertWritable();
     const key = workspaceId.trim();
     if (!key) throw new Error("Workspace id is required.");
-    if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden()) {
-      throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
-    }
     if (accountId && accountId !== AUTO_ACCOUNT_ID) {
       const account = this.requireAccount(accountId);
       if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
     }
     await this.store.update((data) => {
+      if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden(data)) {
+        throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
+      }
       if (accountId === null) delete data.workspaceDefaults[key];
       else data.workspaceDefaults[key] = accountId;
     });
@@ -1547,16 +1616,16 @@ export class AccountService {
   }
 
   async setDefault(accountId: DefaultAccountId): Promise<void> {
-    await this.store.load();
+    await this.init();
     this.store.assertWritable();
-    if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden()) {
-      throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
-    }
     if (accountId !== AUTO_ACCOUNT_ID) {
       const account = this.requireAccount(accountId);
       if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
     }
     await this.store.update((data) => {
+      if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden(data)) {
+        throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
+      }
       data.defaultAccountId = accountId;
     });
     this.changed();
@@ -1623,6 +1692,7 @@ export class AccountService {
           }
         });
         this.deleteRuntime(accountId);
+        this.lastKnownEmails.delete(accountId);
         this.memoryUnsafe.delete(accountId);
         this.memoryCredentials.delete(accountId);
         this.pendingPersistenceErrors.delete(accountId);
@@ -1656,12 +1726,15 @@ export class AccountService {
           entry.email = null;
           entry.unsafeDetail = null;
         }
-        this.reconcileSystemHiddenInStore(data, { treatSignedOutId: accountId });
+        // Commit runtime signed-out synchronously inside the serialized store write so concurrent
+        // sign-outs of the last two profiles observe each other and reliably persist systemHidden=false.
+        this.setRuntime(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
+        this.reconcileSystemHiddenInStore(data);
       });
+      this.lastKnownEmails.delete(accountId);
       this.memoryUnsafe.delete(accountId);
       this.memoryCredentials.delete(accountId);
       this.pendingPersistenceErrors.delete(accountId);
-      this.setRuntime(accountId, { ...UNKNOWN, status: "signed-out", statusDetail: "Signed out" });
       this.emitStatus({ accountId, status: "signed-out", quota: null, signedInChanged: true });
       this.changed();
     });

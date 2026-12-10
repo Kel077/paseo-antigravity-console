@@ -589,17 +589,42 @@ export class FallbackController {
     };
   }
 
-  private emailOfAccount(id: string, snapshotById?: ReadonlyMap<string, AccountSummary>): string | null {
+  private emailOfAccount(
+    id: string,
+    snapshotById?: ReadonlyMap<string, AccountSummary>,
+    options?: { includeSignedOut?: boolean },
+  ): string | null {
     const summary = snapshotById?.get(id);
-    if (summary) {
-      if (summary.status === "signed-out") return null;
+    if (summary && (options?.includeSignedOut || summary.status !== "signed-out")) {
       const fromSummary = normalizeAccountEmail(summary.email);
       if (fromSummary) return fromSummary;
     }
-    if (this.service.normalizedEmailOf) return this.service.normalizedEmailOf(id);
-    const cached = this.service.cachedAccountsSnapshot().find((account) => account.id === id);
-    if (!cached || cached.status === "signed-out") return null;
-    return normalizeAccountEmail(cached.email);
+    return this.service.normalizedEmailOf(id, options);
+  }
+
+  /**
+   * Collects last-known normalized emails for the failing/current/already-tried side of fallback
+   * routing (ignoring signed-out status so an auth-failed account still excludes duplicate slots).
+   */
+  private collectExcludedEmails(
+    currentId: string | undefined,
+    tried: ReadonlySet<string>,
+    snapshotById?: ReadonlyMap<string, AccountSummary>,
+  ): Set<string> {
+    const excluded = new Set<string>();
+    const add = (id: string) => {
+      const email = this.emailOfAccount(id, snapshotById, { includeSignedOut: true });
+      if (email) excluded.add(email);
+    };
+    if (currentId) add(currentId);
+    for (const id of tried) add(id);
+    return excluded;
+  }
+
+  private matchesExcludedEmail(account: AccountSummary, excludedEmails: ReadonlySet<string>): boolean {
+    if (excludedEmails.size === 0 || account.status === "signed-out") return false;
+    const email = normalizeAccountEmail(account.email) ?? this.service.normalizedEmailOf(account.id);
+    return email !== null && excludedEmails.has(email);
   }
 
   /**
@@ -1116,17 +1141,15 @@ export class FallbackController {
       const direct = candidates.find((c) => c.accountId === effectiveDefault);
       if (direct?.reason === "eligible") {
         chosenId = direct.accountId;
-      } else if (
-        direct &&
-        (direct.reason === "cooldown" || direct.reason === "exhausted" || direct.reason === "signed-out")
-      ) {
-        const failingEmail = this.emailOfAccount(effectiveDefault, orderedById);
-        if (failingEmail) {
+      } else {
+        // Designated default is unavailable: reuse the same-email exclusion rule used by fallback routing.
+        const excludedEmails = this.collectExcludedEmails(effectiveDefault, new Set(), orderedById);
+        if (excludedEmails.size > 0) {
           const sameEmailIds = new Set<string>();
           for (const candidate of candidates) {
             if (candidate.accountId === effectiveDefault || candidate.reason !== "eligible") continue;
             const acc = orderedById.get(candidate.accountId);
-            if (acc && normalizeAccountEmail(acc.email) === failingEmail) {
+            if (acc && this.matchesExcludedEmail(acc, excludedEmails)) {
               candidate.reason = "same-email";
               sameEmailIds.add(candidate.accountId);
             }
@@ -1193,18 +1216,8 @@ export class FallbackController {
     const spec = this.poolSpec(model);
 
     const initialById = new Map((options?.allAccounts ?? ordered).map((account) => [account.id, account]));
-    const excludedEmails = new Set<string>();
-    const addExcludedEmail = (id: string) => {
-      const email = this.emailOfAccount(id, initialById);
-      if (email) excludedEmails.add(email);
-    };
-    if (options?.currentId) addExcludedEmail(options.currentId);
-    for (const id of tried) addExcludedEmail(id);
-    const hasExcludedEmail = (account: AccountSummary): boolean => {
-      if (excludedEmails.size === 0 || account.status === "signed-out") return false;
-      const email = normalizeAccountEmail(account.email) ?? this.service.normalizedEmailOf?.(account.id) ?? null;
-      return email !== null && excludedEmails.has(email);
-    };
+    const excludedEmails = this.collectExcludedEmails(options?.currentId, tried, initialById);
+    const hasExcludedEmail = (account: AccountSummary): boolean => this.matchesExcludedEmail(account, excludedEmails);
 
     const freshAccounts = async (): Promise<readonly AccountSummary[]> => {
       const remaining = deadline - Date.now();
