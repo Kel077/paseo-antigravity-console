@@ -14,8 +14,8 @@ import {
   type DefaultAccountId,
   type FallbackSettings,
   type FallbackStrategy,
+  type HiddenUi,
   type ModelQuotaPool,
-  type OrchestratorChoice,
   type QuotaGroup,
   type QuotaRecoveryEvent,
   type SavedFiles,
@@ -47,9 +47,36 @@ import {
   systemSignInFingerprint,
 } from "./profile";
 import { RETRYABLE_INPUT_PREFIX, SignInManager } from "./signin";
-import { AccountStore, orderedAccountIds, type StoredAccount } from "./store";
+import { AccountStore, orderedAccountIds, type StoreData, type StoredAccount } from "./store";
 
 const statusFile = () => path.join(dataDir(), "status.json");
+
+/** Normalizes an account email (trimmed, lower-cased) for duplicate detection and fallback deduplication. */
+export function normalizeAccountEmail(email: string | null | undefined): string | null {
+  if (typeof email !== "string") return null;
+  const normalized = email.trim().toLowerCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+/**
+ * While the System sign-in is visible and signed in, returns the id of the first profile account
+ * (in list order) whose normalized email matches the System sign-in's email and is not signed out.
+ */
+export function findSystemDuplicateOf(
+  accounts: readonly AccountSummary[],
+  systemHidden: boolean,
+): string | null {
+  if (systemHidden) return null;
+  const system = accounts.find((account) => account.id === SYSTEM_ACCOUNT_ID);
+  if (!system || system.status !== "signed-in") return null;
+  const systemEmail = normalizeAccountEmail(system.email);
+  if (!systemEmail) return null;
+  for (const account of accounts) {
+    if (account.kind !== "profile" || account.status === "signed-out") continue;
+    if (normalizeAccountEmail(account.email) === systemEmail) return account.id;
+  }
+  return null;
+}
 
 export interface QuotaProbeOptions {
   skipPlan?: boolean;
@@ -275,6 +302,71 @@ export class AccountService {
     return this.removing.has(accountId);
   }
 
+  /**
+   * First profile account (list order) that is usable and not signed out, or null when none qualifies.
+   * Single source of truth for `canHideSystem`, hiding default reassignment, and automatic restore.
+   */
+  firstEligibleProfileId(
+    data: Readonly<StoreData> = this.store.readonlyData(),
+    treatSignedOutId?: string,
+  ): string | null {
+    const accountsById = new Map(data.accounts.map((account) => [account.id, account]));
+    for (const id of orderedAccountIds(data, { includeHiddenSystem: true })) {
+      if (id === SYSTEM_ACCOUNT_ID || id === treatSignedOutId || this.removing.has(id)) continue;
+      const account = accountsById.get(id);
+      if (!account) continue;
+      const unsafeDetail = this.memoryUnsafe.get(id) ?? account.unsafeDetail;
+      if (unsafeDetail !== null) continue;
+      const status = this.runtime.get(id)?.status ?? "unknown";
+      if (status === "signed-out") continue;
+      return id;
+    }
+    return null;
+  }
+
+  /** True when at least one profile account is usable and not signed out. */
+  canHideSystem(data: Readonly<StoreData> = this.store.readonlyData()): boolean {
+    return this.firstEligibleProfileId(data) !== null;
+  }
+
+  /** True when System sign-in is hidden and at least one eligible profile keeps the list non-empty. */
+  isSystemHidden(data: Readonly<StoreData> = this.store.readonlyData()): boolean {
+    return data.systemHidden && this.canHideSystem(data);
+  }
+
+  /** Normalized email for an account when known and not signed out (works even when System sign-in is hidden). */
+  normalizedEmailOf(accountId: string): string | null {
+    const data = this.store.readonlyData();
+    if (accountId === SYSTEM_ACCOUNT_ID) {
+      if (this.runtime.get(SYSTEM_ACCOUNT_ID)?.status === "signed-out") return null;
+      return normalizeAccountEmail(data.systemEmail);
+    }
+    const account = this.store.get(accountId);
+    if (!account) return null;
+    if (this.runtime.get(accountId)?.status === "signed-out") return null;
+    return normalizeAccountEmail(account.email);
+  }
+
+  /**
+   * Keeps `systemHidden` and `defaultAccountId` consistent inside a store write whenever a profile
+   * is removed, signed out, or marked unsafe.
+   */
+  private reconcileSystemHiddenInStore(
+    data: StoreData,
+    options?: { invalidatedDefaultId?: string; treatSignedOutId?: string },
+  ): boolean {
+    const replacement = this.firstEligibleProfileId(data, options?.treatSignedOutId);
+    let restored = false;
+    if (data.systemHidden && !replacement) {
+      data.systemHidden = false;
+      restored = true;
+    }
+    if (options?.invalidatedDefaultId && data.defaultAccountId === options.invalidatedDefaultId) {
+      data.defaultAccountId = data.systemHidden && replacement ? replacement : SYSTEM_ACCOUNT_ID;
+    }
+    return restored;
+  }
+
   /** True when the latest runtime probe for `accountId` ended in a CLI/usage timeout. */
   lastProbeTimedOut(accountId: string): boolean {
     return usageTimedOut(this.runtime.get(accountId));
@@ -365,7 +457,7 @@ export class AccountService {
             }
             if (snapshotUnsafe) {
               entry.unsafeDetail = snapshotUnsafe;
-              if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+              this.reconcileSystemHiddenInStore(data, { invalidatedDefaultId: accountId });
             }
           });
           this.clearPersistedCredentials(accountId, snapshotCreds);
@@ -411,7 +503,7 @@ export class AccountService {
           }
           entry.unsafeDetail = unsafeDetail;
         }
-        if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+        this.reconcileSystemHiddenInStore(data, { invalidatedDefaultId: accountId });
       });
       this.clearPersistedCredentials(accountId, credsSnapshot);
       this.pendingPersistenceErrors.delete(accountId);
@@ -519,9 +611,18 @@ export class AccountService {
       } catch {
         // No cache yet.
       }
+      if (this.store.readonlyData().systemHidden && !this.canHideSystem() && this.store.isWritable()) {
+        await this.store
+          .update((data) => {
+            this.reconcileSystemHiddenInStore(data);
+          })
+          .catch((error: unknown) => {
+            console.warn("antigravity-accounts: could not persist systemHidden restore during init", error);
+          });
+      }
       if (this.usageHistory) {
         this.usageHistory.refresh();
-        for (const acc of this.cachedAccountsSnapshot()) {
+        for (const acc of this.buildAccountsSnapshot({ includeHiddenSystem: true })) {
           const runtime = this.runtime.get(acc.id);
           const email = runtime?.quotaEmail === undefined ? acc.email : runtime.quotaEmail;
           const checkedAt = Date.parse(acc.checkedAt ?? "");
@@ -749,7 +850,7 @@ export class AccountService {
     if (accountId !== SYSTEM_ACCOUNT_ID) this.store.assertWritable();
   }
 
-  /** Ensures a profile account's HOME and settings.json (with any per-account Orchestrator override). */
+  /** Ensures a profile account's HOME and mirrored settings.json. */
   async ensureAccountProfile(accountId: string): Promise<string | null> {
     if (accountId === SYSTEM_ACCOUNT_ID) return null;
     if (this.removing.has(accountId)) {
@@ -759,7 +860,7 @@ export class AccountService {
     this.assertAccountOpenable(accountId);
     const account = this.store.get(accountId);
     if (!account) return null;
-    return ensureProfile(accountId, account.orchestrator);
+    return ensureProfile(accountId);
   }
 
   /** Re-syncs settings.json into every existing profile (e.g. after global Orchestrator settings change). */
@@ -918,14 +1019,23 @@ export class AccountService {
           { quota: result.quota, plan: plan?.name ?? null, checkedAt: quotaAt });
         if (active?.email) this.usageHistory.record(accountId, active.email, active.sinceMs);
       }
+      const shouldRestoreSystem =
+        result.kind === "signed-out" &&
+        accountId !== SYSTEM_ACCOUNT_ID &&
+        this.store.readonlyData().systemHidden &&
+        !this.canHideSystem();
       if ((result.kind === "signed-in" && email && email !== knownEmail) ||
-          (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null)) {
+          (result.kind === "signed-out" && accountId !== SYSTEM_ACCOUNT_ID && knownEmail !== null) ||
+          shouldRestoreSystem) {
         const write = this.store.update((data) => {
           if (!current()) return;
           if (accountId === SYSTEM_ACCOUNT_ID) data.systemEmail = email;
           else {
             const account = data.accounts.find((entry) => entry.id === accountId);
             if (account) account.email = email;
+            if (result.kind === "signed-out") {
+              this.reconcileSystemHiddenInStore(data);
+            }
           }
         });
         this.emailWrites.set(accountId, write);
@@ -1071,38 +1181,42 @@ export class AccountService {
     return usageTimedOut(result) ? { ...result, timedOut: true } : result;
   }
 
-  /** Synchronous in-memory accounts snapshot for time-bounded routing when a probe budget expires. */
-  cachedAccountsSnapshot(): AccountSummary[] {
+  private buildAccountsSnapshot(options?: { includeHiddenSystem?: boolean }): AccountSummary[] {
     const data = this.store.readonlyData();
+    const systemHidden = this.isSystemHidden(data);
+    const includeSystem = options?.includeHiddenSystem === true || !systemHidden;
     const defaultExists =
       data.defaultAccountId === AUTO_ACCOUNT_ID ||
-      data.defaultAccountId === SYSTEM_ACCOUNT_ID ||
+      (!systemHidden && data.defaultAccountId === SYSTEM_ACCOUNT_ID) ||
       data.accounts.some((account) => account.id === data.defaultAccountId);
     const defaultAccountId: DefaultAccountId = defaultExists
       ? (data.defaultAccountId as DefaultAccountId)
-      : SYSTEM_ACCOUNT_ID;
+      : systemHidden
+        ? (this.firstEligibleProfileId(data) ?? AUTO_ACCOUNT_ID)
+        : SYSTEM_ACCOUNT_ID;
     const byId = new Map<string, AccountSummary>();
 
-    const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
-    byId.set(SYSTEM_ACCOUNT_ID, {
-      id: SYSTEM_ACCOUNT_ID,
-      label: data.systemLabel,
-      kind: "system",
-      isDefaultForNewAgents: defaultAccountId === SYSTEM_ACCOUNT_ID,
-      status: system.status,
-      email: data.systemEmail,
-      plan: system.plan?.name ?? null,
-      statusDetail: system.statusDetail,
-      checkedAt: system.checkedAt,
-      quota: system.quota,
-      createdAt: null,
-      usable: true,
-      fallbackEnabled: data.systemFallbackEnabled,
-      cooldowns: this.cooldownProvider(SYSTEM_ACCOUNT_ID),
-      orchestratorOverride: null,
-      note: data.systemNote,
-      supportedModels: this.modelProvider(SYSTEM_ACCOUNT_ID),
-    });
+    if (includeSystem) {
+      const system = this.runtime.get(SYSTEM_ACCOUNT_ID) ?? UNKNOWN;
+      byId.set(SYSTEM_ACCOUNT_ID, {
+        id: SYSTEM_ACCOUNT_ID,
+        label: data.systemLabel,
+        kind: "system",
+        isDefaultForNewAgents: defaultAccountId === SYSTEM_ACCOUNT_ID,
+        status: system.status,
+        email: data.systemEmail,
+        plan: system.plan?.name ?? null,
+        statusDetail: system.statusDetail,
+        checkedAt: system.checkedAt,
+        quota: system.quota,
+        createdAt: null,
+        usable: true,
+        fallbackEnabled: data.systemFallbackEnabled,
+        cooldowns: this.cooldownProvider(SYSTEM_ACCOUNT_ID),
+        note: data.systemNote,
+        supportedModels: this.modelProvider(SYSTEM_ACCOUNT_ID),
+      });
+    }
 
     for (const account of data.accounts) {
       const status = this.runtime.get(account.id) ?? UNKNOWN;
@@ -1122,15 +1236,19 @@ export class AccountService {
         usable: unsafeDetail === null,
         fallbackEnabled: account.fallbackEnabled,
         cooldowns: this.cooldownProvider(account.id),
-        orchestratorOverride: account.orchestrator,
         note: account.note,
         supportedModels: this.modelProvider(account.id),
       });
     }
 
-    return orderedAccountIds(data)
+    return orderedAccountIds(data, { includeHiddenSystem: includeSystem })
       .map((id) => byId.get(id))
       .filter((entry): entry is AccountSummary => Boolean(entry));
+  }
+
+  /** Synchronous in-memory accounts snapshot for time-bounded routing when a probe budget expires. */
+  cachedAccountsSnapshot(): AccountSummary[] {
+    return this.buildAccountsSnapshot();
   }
 
   async state(): Promise<AccountsState> {
@@ -1147,13 +1265,17 @@ export class AccountService {
     for (const persistenceError of this.pendingPersistenceErrors.values()) {
       problems.push(persistenceError);
     }
+    const canHideSystem = this.canHideSystem(data);
+    const systemHidden = data.systemHidden && canHideSystem;
     const defaultExists =
       data.defaultAccountId === AUTO_ACCOUNT_ID ||
-      data.defaultAccountId === SYSTEM_ACCOUNT_ID ||
+      (!systemHidden && data.defaultAccountId === SYSTEM_ACCOUNT_ID) ||
       data.accounts.some((account) => account.id === data.defaultAccountId);
     const defaultAccountId: DefaultAccountId = defaultExists
       ? (data.defaultAccountId as DefaultAccountId)
-      : SYSTEM_ACCOUNT_ID;
+      : systemHidden
+        ? (this.firstEligibleProfileId(data) ?? AUTO_ACCOUNT_ID)
+        : SYSTEM_ACCOUNT_ID;
 
     const accounts = this.cachedAccountsSnapshot();
 
@@ -1172,6 +1294,10 @@ export class AccountService {
       fallback: { ...data.fallback },
       backgroundRefresh: data.backgroundRefresh,
       consoleTheme: data.consoleTheme,
+      hiddenUi: { ...data.hiddenUi },
+      systemHidden,
+      canHideSystem,
+      systemDuplicateOf: findSystemDuplicateOf(accounts, systemHidden),
       workspaceDefaults: { ...data.workspaceDefaults },
       refreshing: this.isRefreshing(),
       recentRecoveries: this.prunedRecoveries(),
@@ -1183,7 +1309,8 @@ export class AccountService {
     if (!workspaceId) return null;
     const configured = this.store.readonlyData().workspaceDefaults[workspaceId];
     if (!configured) return null;
-    if (configured === AUTO_ACCOUNT_ID || configured === SYSTEM_ACCOUNT_ID) return configured;
+    if (configured === AUTO_ACCOUNT_ID) return configured;
+    if (configured === SYSTEM_ACCOUNT_ID) return this.isSystemHidden() ? null : configured;
     return this.store.get(configured) ? configured : null;
   }
 
@@ -1197,6 +1324,9 @@ export class AccountService {
     this.store.assertWritable();
     const key = workspaceId.trim();
     if (!key) throw new Error("Workspace id is required.");
+    if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden()) {
+      throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
+    }
     if (accountId && accountId !== AUTO_ACCOUNT_ID) {
       const account = this.requireAccount(accountId);
       if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
@@ -1246,6 +1376,69 @@ export class AccountService {
     return switched;
   }
 
+  async setHiddenUi(patch: Partial<HiddenUi>): Promise<void> {
+    await this.store.load();
+    this.store.assertWritable();
+    const changed = await this.store.update((data) => {
+      const next: HiddenUi = { ...data.hiddenUi };
+      let mutated = false;
+      for (const key of ["account", "context", "sidebarUsage"] as const) {
+        const value = patch[key];
+        if (value !== undefined && next[key] !== value) {
+          next[key] = value;
+          mutated = true;
+        }
+      }
+      if (!mutated) return false;
+      data.hiddenUi = next;
+      return true;
+    });
+    if (changed) this.changed();
+  }
+
+  async setSystemHidden(
+    hidden: boolean,
+    options?: { force?: boolean; checkActiveAgents?: () => Promise<number> },
+  ): Promise<void> {
+    await this.init();
+    this.store.assertWritable();
+    if (!hidden) {
+      const changed = await this.store.update((data) => {
+        if (!data.systemHidden) return false;
+        data.systemHidden = false;
+        return true;
+      });
+      if (changed) this.changed();
+      return;
+    }
+    if (!this.canHideSystem()) {
+      throw new Error("Sign in to at least one profile account before hiding System sign-in.");
+    }
+    if (this.store.readonlyData().systemHidden) return;
+    if (!options?.force && options?.checkActiveAgents) {
+      const activeCount = await options.checkActiveAgents();
+      if (activeCount > 0) {
+        throw new Error(
+          `Cannot hide System sign-in while ${activeCount} active agent(s) still use or are switching to it. Migrate them first or confirm hiding anyway.`,
+        );
+      }
+    }
+    await this.store.update((data) => {
+      const replacement = this.firstEligibleProfileId(data);
+      if (!replacement) {
+        throw new Error("Sign in to at least one profile account before hiding System sign-in.");
+      }
+      data.systemHidden = true;
+      if (data.defaultAccountId === SYSTEM_ACCOUNT_ID) {
+        data.defaultAccountId = replacement;
+      }
+      for (const [wsId, target] of Object.entries(data.workspaceDefaults)) {
+        if (target === SYSTEM_ACCOUNT_ID) delete data.workspaceDefaults[wsId];
+      }
+    });
+    this.changed();
+  }
+
   async setFallback(patch: Partial<FallbackSettings>): Promise<void> {
     await this.store.load();
     this.store.assertWritable();
@@ -1278,10 +1471,9 @@ export class AccountService {
         credentialFiles: [],
         unsafeDetail: null,
         fallbackEnabled: true,
-        orchestrator: null,
         note: null,
       });
-      const order = orderedAccountIds(data);
+      const order = orderedAccountIds(data, { includeHiddenSystem: true });
       if (!order.includes(id)) order.push(id);
       data.order = order;
     });
@@ -1312,29 +1504,32 @@ export class AccountService {
     this.store.assertWritable();
     this.requireAccount(accountId);
     await this.store.update((data) => {
-      const order = orderedAccountIds(data);
-      const index = order.indexOf(accountId);
+      const visible = orderedAccountIds(data);
+      const index = visible.indexOf(accountId);
       if (index < 0) return;
       const target = direction === "up" ? index - 1 : index + 1;
-      if (target < 0 || target >= order.length) return;
-      const swapped = order[target]!;
-      order[target] = order[index]!;
-      order[index] = swapped;
-      data.order = order;
+      if (target < 0 || target >= visible.length) return;
+      const swapped = visible[target]!;
+      visible[target] = visible[index]!;
+      visible[index] = swapped;
+      if (data.systemHidden) {
+        const full = orderedAccountIds(data, { includeHiddenSystem: true });
+        let cursor = 0;
+        data.order = full.map((id) => (id === SYSTEM_ACCOUNT_ID ? id : visible[cursor++]!));
+      } else {
+        data.order = visible;
+      }
     });
     this.changed();
   }
 
   async setAccountOptions(
     accountId: string,
-    patch: { fallbackEnabled?: boolean; note?: string | null; orchestratorOverride?: OrchestratorChoice | null },
+    patch: { fallbackEnabled?: boolean; note?: string | null },
   ): Promise<void> {
     await this.store.load();
     this.store.assertWritable();
     this.requireAccount(accountId);
-    if (accountId === SYSTEM_ACCOUNT_ID && patch.orchestratorOverride !== undefined) {
-      throw new Error("The system account uses the global Orchestrator setting.");
-    }
     const normalizedNote =
       patch.note === undefined ? undefined : patch.note && patch.note.trim().length > 0 ? patch.note.trim() : null;
     await this.store.update((data) => {
@@ -1347,17 +1542,16 @@ export class AccountService {
       if (!entry) return;
       if (patch.fallbackEnabled !== undefined) entry.fallbackEnabled = patch.fallbackEnabled;
       if (normalizedNote !== undefined) entry.note = normalizedNote;
-      if (patch.orchestratorOverride !== undefined) entry.orchestrator = patch.orchestratorOverride;
     });
-    if (accountId !== SYSTEM_ACCOUNT_ID && patch.orchestratorOverride !== undefined) {
-      await this.ensureAccountProfile(accountId);
-    }
     this.changed();
   }
 
   async setDefault(accountId: DefaultAccountId): Promise<void> {
     await this.store.load();
     this.store.assertWritable();
+    if (accountId === SYSTEM_ACCOUNT_ID && this.isSystemHidden()) {
+      throw new Error("System sign-in is hidden. Restore it in Settings before selecting it.");
+    }
     if (accountId !== AUTO_ACCOUNT_ID) {
       const account = this.requireAccount(accountId);
       if (account?.unsafeDetail) throw new Error(account.unsafeDetail);
@@ -1396,30 +1590,6 @@ export class AccountService {
       : null;
   }
 
-  /** Atomically updates an account's per-account Orchestrator override inside the store lock. */
-  async patchAccountOrchestrator(
-    accountId: string,
-    patch: { planner?: string | null; executor?: string | null; inheritGlobal?: boolean; replaceOverride?: boolean },
-  ): Promise<void> {
-    await this.store.load();
-    this.store.assertWritable();
-    this.requireProfileAccount(accountId);
-    await this.store.update((data) => {
-      const entry = data.accounts.find((candidate) => candidate.id === accountId);
-      if (!entry) return;
-      if (patch.inheritGlobal) {
-        entry.orchestrator = null;
-        return;
-      }
-      const next: OrchestratorChoice = patch.replaceOverride ? {} : { ...(entry.orchestrator ?? {}) };
-      if (patch.planner !== undefined) next.planner = patch.planner;
-      if (patch.executor !== undefined) next.executor = patch.executor;
-      entry.orchestrator = next.planner === undefined && next.executor === undefined ? null : next;
-    });
-    await this.ensureAccountProfile(accountId);
-    this.changed();
-  }
-
   /** Removes a profile account. Returns where its saved files went, or null when it had none. */
   remove(
     accountId: string,
@@ -1447,7 +1617,7 @@ export class AccountService {
         await this.store.update((data) => {
           data.accounts = data.accounts.filter((entry) => entry.id !== accountId);
           data.order = data.order.filter((id) => id !== accountId);
-          if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+          this.reconcileSystemHiddenInStore(data, { invalidatedDefaultId: accountId });
           for (const [wsId, target] of Object.entries(data.workspaceDefaults)) {
             if (target === accountId) delete data.workspaceDefaults[wsId];
           }
@@ -1486,6 +1656,7 @@ export class AccountService {
           entry.email = null;
           entry.unsafeDetail = null;
         }
+        this.reconcileSystemHiddenInStore(data, { treatSignedOutId: accountId });
       });
       this.memoryUnsafe.delete(accountId);
       this.memoryCredentials.delete(accountId);
@@ -1674,7 +1845,7 @@ export class AccountService {
                   }
                   if (unsafeDetail) {
                     entry.unsafeDetail = unsafeDetail;
-                    if (data.defaultAccountId === accountId) data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+                    this.reconcileSystemHiddenInStore(data, { invalidatedDefaultId: accountId });
                   }
                 });
                 this.clearPersistedCredentials(accountId, creds);
@@ -1731,8 +1902,8 @@ export class AccountService {
               entry.credentialFiles = mergeCredentialFiles(entry.credentialFiles, creds);
             }
             entry.unsafeDetail = unsafeDetail;
-            if (unsafeDetail && data.defaultAccountId === accountId) {
-              data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+            if (unsafeDetail) {
+              this.reconcileSystemHiddenInStore(data, { invalidatedDefaultId: accountId });
             }
           });
           this.clearPersistedCredentials(accountId, creds);
