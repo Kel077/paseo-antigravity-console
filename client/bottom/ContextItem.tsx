@@ -50,6 +50,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     refetchInterval: open ? 5000 : false,
   });
   const [now, setNow] = useState(Date.now);
+  // The "Paseo injected" explanation shows only while that row is hovered (desktop) or toggled (touch).
+  const [injectedHint, setInjectedHint] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -250,11 +252,12 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           }}
         >
           <Text
-            numberOfLines={1}
+            numberOfLines={2}
             style={{
               ...font.caption,
               color: colors.foregroundMuted,
               flex: 1,
+              minWidth: 0,
             }}
           >
             {usage.updatedAt
@@ -263,12 +266,14 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           </Text>
           <Pressable
             accessibilityRole="button"
+            style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
               observation?.openAccountsScreen();
             }}
           >
             <Text
+              numberOfLines={1}
               style={{
                 ...font.caption,
                 fontWeight: "600",
@@ -413,49 +418,68 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                 : "—";
             const dotColor = categoryColors[index % categoryColors.length];
             return (
-              <View
-                key={cat.id}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                }}
-              >
+              <View key={cat.id} style={{ gap: 4 }}>
                 <View
                   style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 2,
-                    backgroundColor: dotColor,
-                  }}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={{ ...font.small, color: colors.foreground, flex: 1 }}
-                >
-                  {label}
-                </Text>
-                <Text
-                  style={{
-                    ...font.caption,
-                    ...tabular,
-                    color: colors.foregroundMuted,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
                   }}
                 >
-                  {share}
-                </Text>
-                <Text
-                  style={{
-                    ...font.small,
-                    ...tabular,
-                    fontWeight: "500",
-                    color: colors.foreground,
-                    minWidth: 60,
-                    textAlign: "right",
-                  }}
-                >
-                  {tokens(cat.tokens)}
-                </Text>
+                  <View
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: 2,
+                      backgroundColor: dotColor,
+                    }}
+                  />
+                  {cat.isPaseoInjected ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`${label}: ${t("bottom.context.paseoInjectedBody")}`}
+                      onHoverIn={() => setInjectedHint(true)}
+                      onHoverOut={() => setInjectedHint(false)}
+                      onPress={() => setInjectedHint((shown) => !shown)}
+                      style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}
+                    >
+                      <Text style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>{label}</Text>
+                      <Icon name="Info" size={12} color={colors.foregroundMuted} />
+                    </Pressable>
+                  ) : (
+                    <Text style={{ ...font.small, color: colors.foreground, flex: 1, minWidth: 0 }}>
+                      {label}
+                    </Text>
+                  )}
+                  <Text
+                    style={{
+                      ...font.caption,
+                      ...tabular,
+                      color: colors.foregroundMuted,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {share}
+                  </Text>
+                  <Text
+                    style={{
+                      ...font.small,
+                      ...tabular,
+                      fontWeight: "500",
+                      color: colors.foreground,
+                      minWidth: 52,
+                      flexShrink: 0,
+                      textAlign: "right",
+                    }}
+                  >
+                    {tokens(cat.tokens)}
+                  </Text>
+                </View>
+                {cat.isPaseoInjected && injectedHint ? (
+                  <Text style={{ ...font.caption, color: colors.foregroundMuted, paddingLeft: 14 }}>
+                    {t("bottom.context.paseoInjectedBody")}
+                  </Text>
+                ) : null}
               </View>
             );
           })}
@@ -479,12 +503,20 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                 }}
               />
               <Text
-                numberOfLines={1}
-                style={{ ...font.small, color: colors.foregroundMuted, flex: 1 }}
+                style={{ ...font.small, color: colors.foregroundMuted, flexShrink: 0 }}
               >
                 {t("bottom.context.remaining")}
               </Text>
-              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+              <Text
+                style={{
+                  ...font.caption,
+                  color: colors.foregroundMuted,
+                  flex: 1,
+                  minWidth: 0,
+                  flexShrink: 1,
+                  textAlign: "right",
+                }}
+              >
                 {sizeSource === "limit"
                   ? t("bottom.context.toLimit")
                   : t("bottom.context.toWindow")}
@@ -495,7 +527,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                   ...tabular,
                   fontWeight: "500",
                   color: colors.foreground,
-                  minWidth: 60,
+                  minWidth: 52,
+                  flexShrink: 0,
                   textAlign: "right",
                 }}
               >
@@ -551,34 +584,36 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             borderTopColor: colors.border,
           }}
         >
-          <Text style={{ ...font.small, color: colors.foregroundMuted, flex: 1 }}>
+          <Text style={{ ...font.small, color: colors.foregroundMuted, flexShrink: 0 }}>
             {t("bottom.context.lastCompaction")}
           </Text>
           {lastAfterRequests !== null ? (
-            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+            <Text
+              style={{
+                ...font.caption,
+                ...tabular,
+                color: colors.foregroundMuted,
+                flex: 1,
+                minWidth: 0,
+                flexShrink: 1,
+                textAlign: "right",
+              }}
+            >
               {t("bottom.context.afterCalls", { count: lastAfterRequests })}
             </Text>
-          ) : null}
-          <Badge
-            colors={colors}
-            tone="accent"
-            label={t("bottom.context.compactedCountBadge", { count: compactionsCount })}
-          />
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          <View style={{ flexShrink: 0 }}>
+            <Badge
+              colors={colors}
+              tone="accent"
+              label={t("bottom.context.compactedCountBadge", { count: compactionsCount })}
+            />
+          </View>
         </View>
       ) : null}
 
-      {categories && categories.some((cat) => cat.isPaseoInjected) ? (
-        <Callout
-          colors={colors}
-          tone="accent"
-          icon="Info"
-          title={t("bottom.context.paseoInjectedTitle")}
-        >
-          <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
-            {t("bottom.context.paseoInjectedBody")}
-          </Text>
-        </Callout>
-      ) : null}
     </BottomPopover>
   );
 }

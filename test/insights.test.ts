@@ -6,8 +6,8 @@ import { modelHealth } from "../client/insights/modelHealth";
 import { requestFlagDescriptors, requestFlagText, requestFlagTone } from "../client/insights/requestFlags";
 import type { InsightsTranslate } from "../client/insights/requestFlags";
 import { requestCacheHit, requestTps } from "../client/insights/requestRows";
-import { quotaPace } from "../client/quota";
-import type { QuotaBucket, UsageTotals } from "../shared/contracts";
+import { compactQuotaSummary, quotaPace, tightestQuotaPercent } from "../client/quota";
+import type { AccountSummary, QuotaBucket, UsageTotals } from "../shared/contracts";
 import { sampleModelTotals, sampleRequestRows } from "./fixtures/telemetry";
 
 const NOW = Date.UTC(2026, 11, 10, 12, 0, 0);
@@ -223,18 +223,18 @@ test("request flags: every fixture flag maps to its label and tone", () => {
   ]);
   assert.deepEqual(
     descriptors.map((descriptor) => requestFlagText(descriptor, translate)),
-    ["Model changed", "Compaction", "Cache drop · 71s gap", "Retried ×2", "Error"],
+    ["Model switched", "Compaction", "Cache hit drop · 71s gap", "Retried ×2", "Error"],
   );
   assert.deepEqual(
     descriptors.map((descriptor) => requestFlagTone(descriptor.flag)),
     ["warning", "accent", "warning", "neutral", "danger"],
   );
-  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: null }, translate), "Cache drop");
+  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: null }, translate), "Cache hit drop");
 
   const zh = translator(loadLocale("zh-CN")) as unknown as InsightsTranslate;
   assert.equal(requestFlagText({ flag: "retried", retries: 2 }, zh), "重试 ×2");
-  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: 41.4 }, zh), "掉缓存 · 间隔 41 秒");
-  assert.equal(requestFlagText({ flag: "model-changed" }, zh), "模型变化");
+  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: 41.4 }, zh), "缓存命中下降 · 间隔 41 秒");
+  assert.equal(requestFlagText({ flag: "model-changed" }, zh), "模型切换");
 });
 
 test("insights locales: en and zh-CN define the same keys", () => {
@@ -243,4 +243,26 @@ test("insights locales: en and zh-CN define the same keys", () => {
   assert.ok(en.length > 0);
   assert.deepEqual(en.filter((key) => !zh.includes(key)), [], "keys only in en.json");
   assert.deepEqual(zh.filter((key) => !en.includes(key)), [], "keys only in zh-CN.json");
+});
+
+test("tightestQuotaPercent: the toolbar shows only the lowest enabled bucket of the model's pool", () => {
+  const account = {
+    status: "signed-in",
+    quota: [
+      {
+        name: "Gemini",
+        buckets: [
+          bucket({ id: "g5", window: "5h", remainingFraction: 0.93 }),
+          bucket({ id: "gw", name: "weekly", window: "weekly", remainingFraction: 0.34 }),
+          bucket({ id: "gx", name: "daily", window: "daily", remainingFraction: 0.1, disabled: true }),
+        ],
+      },
+      { name: "Claude and GPT", buckets: [bucket({ id: "c5", window: "5h", remainingFraction: 0.05 })] },
+    ],
+  } as unknown as AccountSummary;
+  assert.equal(tightestQuotaPercent(account, "gemini-4-hydrogen", "en"), "34%");
+  assert.equal(tightestQuotaPercent(account, "claude-sonnet-5-5", "en"), "5%");
+  assert.equal(compactQuotaSummary(account, "gemini-4-hydrogen", "en"), "5H 93% / 7D 34%");
+  assert.equal(tightestQuotaPercent({ ...account, status: "signed-out" } as AccountSummary, "gemini-4-hydrogen", "en"), null);
+  assert.equal(tightestQuotaPercent({ ...account, quota: null } as AccountSummary, "gemini-4-hydrogen", "en"), null);
 });

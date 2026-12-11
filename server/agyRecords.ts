@@ -516,6 +516,16 @@ export function emptySessionUsage(): SessionUsage {
   };
 }
 
+/** Computes speed (tok/s): output / (first-token + streaming seconds); null when total time is 0. */
+export function computeTps(
+  output: number,
+  firstTokenSeconds: number,
+  generationSeconds: number,
+): number | null {
+  const totalSeconds = firstTokenSeconds + generationSeconds;
+  return totalSeconds > 0 ? output / totalSeconds : null;
+}
+
 function resolveContextSize(
   generations: readonly ParsedGeneration[],
   model: string | null,
@@ -567,10 +577,8 @@ function summarizeConversationCalls(
       if (call.error) session.errors += 1;
       session.retries += call.retries;
       timedOutput += call.output;
-      if (call.generationSeconds > 0) {
-        const tps = call.output / call.generationSeconds;
-        if (peakTps === null || tps > peakTps) peakTps = tps;
-      }
+      const tps = computeTps(call.output, call.firstTokenSeconds, call.generationSeconds);
+      if (tps !== null && (peakTps === null || tps > peakTps)) peakTps = tps;
     }
 
     const rates = call.priceable ? resolveEffectiveRates(call.pricingKey, call.at, customPricing) : null;
@@ -615,7 +623,7 @@ function summarizeConversationCalls(
     lastCall = {
       at: lastGenCall.at,
       endAt: lastGenCall.at + (lastGenCall.firstTokenSeconds + lastGenCall.generationSeconds) * 1000,
-      tps: lastGenCall.generationSeconds > 0 ? lastGenCall.output / lastGenCall.generationSeconds : null,
+      tps: computeTps(lastGenCall.output, lastGenCall.firstTokenSeconds, lastGenCall.generationSeconds),
       cacheHit: denom > 0 ? lastGenCall.cached / denom : null,
       model: lastGenCall.modelId,
     };
@@ -695,9 +703,11 @@ export function buildAgentTelemetry(input: {
   const summary = summarizeConversationCalls(generations, steps, model, fallbackAt, customPricing);
   const recentCalls = summary.resolved.genCalls.slice(-MAX_RECENT_CALLS);
   let recentOutput = 0;
+  let recentFirstTokenSeconds = 0;
   let recentGenSeconds = 0;
   const recent: CallSample[] = recentCalls.map((call) => {
     recentOutput += call.output;
+    recentFirstTokenSeconds += call.firstTokenSeconds;
     recentGenSeconds += call.generationSeconds;
     const denom = call.input + call.cached;
     return {
@@ -710,15 +720,15 @@ export function buildAgentTelemetry(input: {
       thinking: call.thinking,
       firstTokenSeconds: call.firstTokenSeconds,
       generationSeconds: call.generationSeconds,
-      tps: call.generationSeconds > 0 ? call.output / call.generationSeconds : null,
+      tps: computeTps(call.output, call.firstTokenSeconds, call.generationSeconds),
       cacheHit: denom > 0 ? call.cached / denom : null,
     };
   });
 
   const sessionDenom = summary.session.input + summary.session.cached;
   const averages: AgentTelemetry["averages"] = {
-    tps: summary.session.generationSeconds > 0 ? summary.timedOutput / summary.session.generationSeconds : null,
-    recentTps: recentGenSeconds > 0 ? recentOutput / recentGenSeconds : null,
+    tps: computeTps(summary.timedOutput, summary.session.firstTokenSeconds, summary.session.generationSeconds),
+    recentTps: computeTps(recentOutput, recentFirstTokenSeconds, recentGenSeconds),
     peakTps: summary.peakTps,
     firstTokenSeconds:
       summary.session.timedRequests > 0
