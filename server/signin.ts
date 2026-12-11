@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { commandEnv } from "./agy";
+import { probeCommandEnv } from "./agy";
 import { profileCliDir, profileHome } from "./paths";
 
 const URL_PATTERN = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/;
@@ -133,6 +133,7 @@ export class SignInManager {
     const waitMs = Math.max(1000, options?.timeoutMs ?? URL_WAIT_MS);
     const logDir = path.join(profileCliDir(accountId), "log");
     await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+    const env = await probeCommandEnv(accountId);
     // Re-check cancellation after async directory setup so we never spawn an orphaned child process.
     if (this.cancelledIds.delete(loginId)) {
       throw new Error("Sign-in was cancelled.");
@@ -140,7 +141,7 @@ export class SignInManager {
     const logFile = path.join(logDir, `acp-login-${loginId}.log`);
     const child = spawn(agyPath, ["acp", "--disable-telemetry", "--login", "--log-file", logFile], {
       cwd: profileHome(accountId),
-      env: commandEnv(accountId),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
     });
     // An exited or cancelled process can close its pipe while a code is being written.

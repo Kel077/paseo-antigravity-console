@@ -17,6 +17,7 @@ export interface BottomPopoverProps {
   triggerStyle?: (state: { open: boolean; pressed: boolean; hovered?: boolean }) => Record<string, unknown>;
   header?: ReactNode;
   footer?: ReactNode;
+  overlay?: ReactNode;
   children: ReactNode;
 }
 
@@ -31,6 +32,7 @@ export function BottomPopover({
   triggerStyle,
   header,
   footer,
+  overlay,
   children,
 }: BottomPopoverProps) {
   const { colors } = theme;
@@ -163,9 +165,12 @@ export function BottomPopover({
 
             <View style={panelStyle}>
               {header}
-              <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
-                {children}
-              </ScrollView>
+              <View style={{ flexShrink: 1, minHeight: 0, position: "relative" }}>
+                <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
+                  {children}
+                </ScrollView>
+                {overlay}
+              </View>
               {footer}
             </View>
           </View>

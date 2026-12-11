@@ -8,7 +8,7 @@ import {
   type OrchestratorState,
 } from "../shared/contracts";
 import type { AccountService } from "./accounts";
-import { NEEDS_SIGN_IN, commandEnv, runAgy } from "./agy";
+import { NEEDS_SIGN_IN, requireProbeCommandEnv, runAgy } from "./agy";
 import { REAL_CLI_DIR, REAL_SETTINGS_FILE, paseoHome, profileHome } from "./paths";
 
 /**
@@ -245,8 +245,13 @@ export class OrchestratorSettings {
       const agy = await this.service.agy();
       if (!agy) throw new Error("Antigravity CLI (agy) was not found.");
       if (accountId !== SYSTEM_ACCOUNT_ID) await this.service.ensureAccountProfile(accountId);
+      const env = await requireProbeCommandEnv(accountId);
+      if (!env) {
+        this.failures.set(accountId, Date.now());
+        return usable?.models ?? null;
+      }
       const result = await runAgy(agy, ["models"], {
-        env: commandEnv(accountId),
+        env,
         cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
         timeoutMs: 30_000,
         stopWhen: NEEDS_SIGN_IN,

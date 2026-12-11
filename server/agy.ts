@@ -27,16 +27,139 @@ export function sessionEnv(accountId: string, current: Readonly<Record<string, s
   };
 }
 
+const NO_BROWSER_STUB = "#!/bin/sh\nexit 1\n";
+const NO_BROWSER_STUB_BYTES = Buffer.byteLength(NO_BROWSER_STUB);
+const NO_BROWSER_SHIMS = ["open", "xdg-open"] as const;
+const noBrowserBinInflight = new Map<string, Promise<string | null>>();
+
+async function isValidNoBrowserStub(filePath: string): Promise<boolean> {
+  const stat = await fs.lstat(filePath).catch(() => null);
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
+  if ((stat.mode & 0o777) !== 0o700 || stat.size !== NO_BROWSER_STUB_BYTES) return false;
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)).catch(() => null);
+  if (!handle) return false;
+  try {
+    if ((await handle.readFile("utf8")) !== NO_BROWSER_STUB) return false;
+  } catch {
+    return false;
+  } finally {
+    await handle.close();
+  }
+  return fs.access(filePath, fsConstants.X_OK).then(() => true, () => false);
+}
+
+async function ensureNoBrowserStub(binDir: string, name: string): Promise<void> {
+  const target = path.join(binDir, name);
+  if (await isValidNoBrowserStub(target)) return;
+  const tempFile = path.join(binDir, `.${name}.${process.pid}.${randomUUID()}.tmp`);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(tempFile, flags, 0o700);
+  let closed = false;
+  try {
+    await handle.writeFile(NO_BROWSER_STUB, "utf8");
+    await handle.chmod(0o700);
+    await handle.close();
+    closed = true;
+    await fs.rename(tempFile, target);
+  } catch (error) {
+    if (!closed) await handle.close().catch(() => undefined);
+    await fs.rm(tempFile, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  await fs.access(target, fsConstants.X_OK);
+}
+
+async function prepareNoBrowserBin(
+  root: string | null,
+  binDir: string,
+  options?: { strictOwnerAndMode?: boolean },
+): Promise<string | null> {
+  if (binDir.includes(path.delimiter)) return null;
+  try {
+    if (root !== null) {
+      const rootStat = await fs.lstat(root).catch(() => null);
+      if (rootStat && !rootStat.isDirectory()) return null;
+    }
+    await fs.mkdir(binDir, { recursive: true, mode: 0o700 });
+    const dirStat = await fs.lstat(binDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    if (options?.strictOwnerAndMode) {
+      if ((dirStat.mode & 0o777) !== 0o700) return null;
+      const uid = process.getuid?.();
+      if (uid !== undefined && dirStat.uid !== uid) return null;
+    }
+    for (const name of NO_BROWSER_SHIMS) {
+      await ensureNoBrowserStub(binDir, name);
+    }
+    return binDir;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ensures a private, symlink-checked directory containing `open` and `xdg-open` stubs that exit 1,
+ * so background `agy` subprocesses cannot launch the host browser on macOS/Linux.
+ */
+export async function ensureNoBrowserBin(baseDir?: string): Promise<string | null> {
+  if (process.platform === "win32") return null;
+  const explicit = baseDir !== undefined;
+  const root = baseDir ?? dataDir();
+  const binDir = path.join(root, "no-browser-bin");
+  const key = `${explicit ? "explicit" : "default"}:${path.resolve(binDir)}`;
+  const inflight = noBrowserBinInflight.get(key);
+  if (inflight) return inflight;
+  const task = (async () => {
+    const primary = await prepareNoBrowserBin(root, binDir);
+    if (primary || explicit) return primary;
+    const fallbackDir = path.join(
+      os.tmpdir(),
+      `paseo-antigravity-no-browser-${process.getuid?.() ?? "user"}`,
+    );
+    return prepareNoBrowserBin(null, fallbackDir, { strictOwnerAndMode: true });
+  })().finally(() => {
+    if (noBrowserBinInflight.get(key) === task) noBrowserBinInflight.delete(key);
+  });
+  noBrowserBinInflight.set(key, task);
+  return task;
+}
+
 /** Full environment for the plugin's own agy calls (probes and sign-in). */
-export function commandEnv(accountId: string): NodeJS.ProcessEnv {
+export function commandEnv(
+  accountId: string,
+  options?: { noBrowserBin?: string | null },
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const base: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) if (value !== undefined) base[key] = value;
   Object.assign(env, sessionEnv(accountId, base));
+  if (options?.noBrowserBin) {
+    env.PATH = env.PATH ? `${options.noBrowserBin}${path.delimiter}${env.PATH}` : options.noBrowserBin;
+  }
   // Never let a probe or sign-in open a browser on the daemon host or update the CLI.
   env.BROWSER = "/usr/bin/false";
   env.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   return env;
+}
+
+/** Full environment for background agy calls, prepending no-browser PATH shims on POSIX. */
+export async function probeCommandEnv(accountId: string, baseDir?: string): Promise<NodeJS.ProcessEnv> {
+  const noBrowserBin = await ensureNoBrowserBin(baseDir);
+  return commandEnv(accountId, { noBrowserBin });
+}
+
+/**
+ * Like `probeCommandEnv`, but fails closed (returns `null`) on POSIX when no-browser PATH shims
+ * cannot be prepared, so background probes never spawn `agy` with an unprotected PATH.
+ */
+export async function requireProbeCommandEnv(
+  accountId: string,
+  baseDir?: string,
+): Promise<NodeJS.ProcessEnv | null> {
+  if (process.platform === "win32") return commandEnv(accountId);
+  const noBrowserBin = await ensureNoBrowserBin(baseDir);
+  if (!noBrowserBin) return null;
+  return commandEnv(accountId, { noBrowserBin });
 }
 
 export function accountHome(accountId: string): string {
@@ -112,7 +235,7 @@ export function runAgy(
 
 export async function agyVersion(agyPath: string): Promise<string | null> {
   const result = await runAgy(agyPath, ["--version"], {
-    env: commandEnv(SYSTEM_ACCOUNT_ID),
+    env: await probeCommandEnv(SYSTEM_ACCOUNT_ID),
     cwd: os.tmpdir(),
     timeoutMs: 8000,
   });
@@ -155,7 +278,7 @@ export type ProbeResult =
 const SIGN_IN_TEXT =
   /(authentication required|authentication failed|not signed in|please sign in|sign.?in required|login required|credentials.*(?:expired|invalid|missing)|oauth.*(?:expired|invalid|required))/i;
 /** agy prints this and then waits up to 60 s for a code; there is no point waiting. */
-export const NEEDS_SIGN_IN = /Authentication required|paste the authorization code/i;
+export const NEEDS_SIGN_IN = /Authentication required|Waiting for authentication|paste the authorization code/i;
 
 /** Strips URLs, auth headers, OAuth parameters, and long token-like strings so secrets never enter statusDetail. */
 export function redactDetail(text: string): string {
@@ -262,11 +385,13 @@ function parseProbeResult(
 
 /** Reads an account's quota with `agy -p /usage`, which also tells whether it is signed in. */
 export async function probeAccount(agyPath: string, accountId: string, timeoutMs = 25_000): Promise<ProbeResult> {
+  const env = await requireProbeCommandEnv(accountId);
+  if (!env) return { kind: "error", detail: "Could not prepare non-interactive probe environment" };
   const logFile = await probeLogFile(accountId);
   const before = logFile ? await fs.stat(logFile).catch(() => null) : null;
   const args = ["-p", "/usage", "--output-format", "json", ...(logFile ? ["--log-file", logFile] : [])];
   const result = await runAgy(agyPath, args, {
-    env: commandEnv(accountId),
+    env,
     cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
     timeoutMs,
     stopWhen: NEEDS_SIGN_IN,
@@ -352,6 +477,8 @@ export async function probeAccountIdentity(
   timeoutMs = 12_000,
   baseDir?: string,
 ): Promise<AccountIdentityProbe> {
+  const env = await requireProbeCommandEnv(accountId, baseDir);
+  if (!env) return { status: "error", email: null };
   const logFile = await createExclusiveProbeLogFile(baseDir);
   if (!logFile) return { status: "error", email: null };
   try {
@@ -359,7 +486,7 @@ export async function probeAccountIdentity(
       agyPath,
       ["-p", "/usage", "--output-format", "json", "--log-file", logFile],
       {
-        env: commandEnv(accountId),
+        env,
         cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
         timeoutMs,
         stopWhen: NEEDS_SIGN_IN,
@@ -408,12 +535,14 @@ const acpAuthenticate = z.object({
  * Returns null when agy does not report a plan.
  */
 export async function readPlan(agyPath: string, accountId: string): Promise<AccountPlan | null> {
+  const env = await requireProbeCommandEnv(accountId);
+  if (!env) return null;
   const logFile = await probeLogFile(accountId);
   const args = ["acp", "--disable-telemetry", ...(logFile ? ["--log-file", logFile] : [])];
   return new Promise((resolve) => {
     const child = spawn(agyPath, args, {
       cwd: accountId === SYSTEM_ACCOUNT_ID ? os.tmpdir() : profileHome(accountId),
-      env: commandEnv(accountId),
+      env,
       stdio: ["pipe", "pipe", "pipe"],
       detached: false,
     });
