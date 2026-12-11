@@ -270,9 +270,24 @@ test("tightestQuotaPercent: the toolbar shows only the lowest enabled bucket of 
       { name: "Claude and GPT", buckets: [bucket({ id: "c5", window: "5h", remainingFraction: 0.05 })] },
     ],
   } as unknown as AccountSummary;
-  assert.equal(tightestQuotaPercent(account, "gemini-4-hydrogen", "en"), "34%");
-  assert.equal(tightestQuotaPercent(account, "claude-sonnet-5-5", "en"), "5%");
+  assert.equal(tightestQuotaPercent(account, "gemini-4-hydrogen", "en", NOW), "34%");
+  assert.equal(tightestQuotaPercent(account, "claude-sonnet-5-5", "en", NOW), "5%");
   assert.equal(compactQuotaSummary(account, "gemini-4-hydrogen", "en"), "5H 93% / 7D 34%");
   assert.equal(tightestQuotaPercent({ ...account, status: "signed-out" } as AccountSummary, "gemini-4-hydrogen", "en"), null);
   assert.equal(tightestQuotaPercent({ ...account, quota: null } as AccountSummary, "gemini-4-hydrogen", "en"), null);
+  // A bucket past its reset time counts as reset, like poolRemainingFraction and the quota meters.
+  const now = NOW;
+  const reset = {
+    status: "signed-in",
+    quota: [
+      {
+        name: "Gemini",
+        buckets: [
+          bucket({ id: "g5", window: "5h", remainingFraction: 0, resetTime: new Date(now - 60_000).toISOString() }),
+          bucket({ id: "gw", name: "weekly", window: "weekly", remainingFraction: 0.72, resetTime: new Date(now + 3 * 86_400_000).toISOString() }),
+        ],
+      },
+    ],
+  } as unknown as AccountSummary;
+  assert.equal(tightestQuotaPercent(reset, "gemini-4-hydrogen", "en", now), "72%");
 });

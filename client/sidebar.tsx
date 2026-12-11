@@ -216,13 +216,9 @@ function PopoverAccountRow({
   const signedIn = account.status === "signed-in";
   const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
   const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
+  // Only the two meters this row draws can carry a pace line.
   const hasPace =
-    signedIn &&
-    Boolean(
-      account.quota?.some((entry) =>
-        entry.buckets.some((bucket) => quotaPace(bucket, now) !== null),
-      ),
-    );
+    signedIn && [fiveHour, weekly].some((bucket) => quotaPace(bucket, now) !== null);
 
   return (
     <View
