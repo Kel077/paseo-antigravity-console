@@ -25,6 +25,7 @@ import {
   type PendingQuestionInfo,
 } from "../shared/contracts";
 import { contextStore } from "./context";
+import { openAccountsScreen } from "./bottom/navigation";
 import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
 import { compactQuotaSummary } from "./quota";
@@ -801,7 +802,7 @@ export function observeAgents(
     switchTo,
     cancelScheduledSwitch,
     scheduledSwitchFor: (agentId: string) => scheduledSwitches.get(agentId) ?? null,
-    openAccountsScreen: () => client.openScreen({ screenId: "accounts" }),
+    openAccountsScreen: (conversationId?: string | null) => openAccountsScreen(client, conversationId),
     stop() {
       if (stopped) return;
       stopped = true;
