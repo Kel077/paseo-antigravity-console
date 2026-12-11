@@ -24,13 +24,20 @@ export interface ContextStatusSummary {
 
 export function getContextStatus(usage: ContextUsage, locale: string): ContextStatusSummary {
   const fraction = usage.size ? usage.used / usage.size : null;
-  const tone = contextUsedTone(fraction);
-  const nearCompaction = fraction !== null && fraction >= NEAR_COMPACTION_THRESHOLD && usage.sizeSource === "limit";
+  const compacted = usage.compactedSinceLastCall;
+  // While compactedSinceLastCall is true, `used` still reflects the pre-compaction size until the
+  // next model call completes, so keep tone neutral and suppress the pre-compaction alert.
+  const tone = compacted ? "neutral" : contextUsedTone(fraction);
+  const nearCompaction =
+    !compacted &&
+    fraction !== null &&
+    fraction >= NEAR_COMPACTION_THRESHOLD &&
+    usage.sizeSource === "limit";
   return {
     fraction,
     tone,
     nearCompaction,
-    compacted: usage.compactedSinceLastCall,
+    compacted,
     usedText: tokens(usage.used),
     pctText: fraction !== null ? percent(fraction, locale) : null,
   };

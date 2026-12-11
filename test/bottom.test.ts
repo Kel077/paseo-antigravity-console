@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import ts from "typescript";
 import {
   buildDualChartLayout,
   computeSegment,
@@ -65,6 +68,18 @@ test("context status: label, tone, compaction state, and near-compaction thresho
   const compacted = getContextStatus(sampleContextUsageCompacted, "zh-CN");
   assert.equal(compacted.compacted, true);
   assert.equal(compacted.nearCompaction, false);
+  assert.notEqual(compacted.tone, "danger");
+
+  const compactedAtCeiling: ContextUsage = {
+    ...sampleContextUsageCompacted,
+    used: 512_000,
+    size: 512_000,
+    sizeSource: "limit",
+  };
+  const compactedFull = getContextStatus(compactedAtCeiling, "zh-CN");
+  assert.equal(compactedFull.compacted, true);
+  assert.equal(compactedFull.nearCompaction, false);
+  assert.notEqual(compactedFull.tone, "danger");
 
   const noSize: ContextUsage = {
     ...sampleContextUsage,
@@ -251,4 +266,33 @@ test("popover geometry: left alignment, right-edge pullback, clamping, and maxHe
   assert.equal(isSheetLayout({ compact: true, platform: "web" }), true);
   assert.equal(isSheetLayout({ compact: false, platform: "ios" }), true);
   assert.equal(isSheetLayout({ compact: false, platform: "android" }), true);
+});
+
+test("bottom components: no non-null assertions in client/bottom/**/*.tsx", () => {
+  const bottomDir = path.resolve("client/bottom");
+  const files = fs
+    .readdirSync(bottomDir, { recursive: true, encoding: "utf8" })
+    .filter((name) => name.endsWith(".tsx"))
+    .sort();
+  assert.ok(files.length > 0, "expected .tsx files under client/bottom");
+
+  const violations: string[] = [];
+  for (const name of files) {
+    const filePath = path.join(bottomDir, name);
+    const source = ts.createSourceFile(
+      filePath,
+      fs.readFileSync(filePath, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
+    (function visit(node: ts.Node) {
+      if (node.kind === ts.SyntaxKind.NonNullExpression) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        violations.push(`${name}:${line + 1} ${node.getText(source)}`);
+      }
+      ts.forEachChild(node, visit);
+    })(source);
+  }
+  assert.deepEqual(violations, []);
 });

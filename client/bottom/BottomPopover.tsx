@@ -68,7 +68,42 @@ export function BottomPopover({
   };
 
   const rect = !sheet && anchorRect ? computePopoverRect(anchorRect, windowSize, preferredWidth) : null;
-  const modalVisible = open && (sheet || rect !== null);
+  const panelStyle = !open
+    ? null
+    : sheet
+      ? {
+          position: "absolute" as const,
+          left: 0,
+          right: 0,
+          bottom: 0,
+          maxHeight: Math.round(windowSize.height * 0.8),
+          backgroundColor: colors.surface0,
+          borderTopLeftRadius: radius.xl,
+          borderTopRightRadius: radius.xl,
+          borderWidth: 1,
+          borderBottomWidth: 0,
+          borderColor: colors.border,
+          overflow: "hidden" as const,
+        }
+      : rect
+        ? {
+            position: "absolute" as const,
+            left: rect.left,
+            bottom: rect.bottom,
+            width: rect.width,
+            maxHeight: rect.maxHeight,
+            backgroundColor: colors.surface0,
+            borderRadius: radius.xl,
+            borderWidth: 1,
+            borderColor: colors.border,
+            overflow: "hidden" as const,
+            shadowColor: "#000000",
+            shadowOpacity: 0.16,
+            shadowRadius: 24,
+            shadowOffset: { width: 0, height: 10 },
+            elevation: 8,
+          }
+        : null;
 
   return (
     <View ref={anchorRef} collapsable={false}>
@@ -104,71 +139,38 @@ export function BottomPopover({
         }
       </Pressable>
 
-      <Modal
-        transparent
-        animationType="none"
-        visible={modalVisible}
-        onRequestClose={() => closePopover(popoverKey)}
-      >
-        <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={closeLabel}
-            onPress={() => closePopover(popoverKey)}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              backgroundColor: sheet ? tint("#000000", 0.3) : "transparent",
-            }}
-          />
+      {panelStyle ? (
+        <Modal
+          transparent
+          animationType="none"
+          visible
+          onRequestClose={() => closePopover(popoverKey)}
+        >
+          <View style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={closeLabel}
+              onPress={() => closePopover(popoverKey)}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                backgroundColor: sheet ? tint("#000000", 0.3) : "transparent",
+              }}
+            />
 
-          <View
-            style={
-              sheet
-                ? {
-                    position: "absolute",
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    maxHeight: Math.round(windowSize.height * 0.8),
-                    backgroundColor: colors.surface0,
-                    borderTopLeftRadius: radius.xl,
-                    borderTopRightRadius: radius.xl,
-                    borderWidth: 1,
-                    borderBottomWidth: 0,
-                    borderColor: colors.border,
-                    overflow: "hidden",
-                  }
-                : {
-                    position: "absolute",
-                    left: rect!.left,
-                    bottom: rect!.bottom,
-                    width: rect!.width,
-                    maxHeight: rect!.maxHeight,
-                    backgroundColor: colors.surface0,
-                    borderRadius: radius.xl,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    overflow: "hidden",
-                    shadowColor: "#000000",
-                    shadowOpacity: 0.16,
-                    shadowRadius: 24,
-                    shadowOffset: { width: 0, height: 10 },
-                    elevation: 8,
-                  }
-            }
-          >
-            {header}
-            <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
-              {children}
-            </ScrollView>
-            {footer}
+            <View style={panelStyle}>
+              {header}
+              <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ padding: 14, gap: 14 }}>
+                {children}
+              </ScrollView>
+              {footer}
+            </View>
           </View>
-        </View>
-      </Modal>
+        </Modal>
+      ) : null}
     </View>
   );
 }
