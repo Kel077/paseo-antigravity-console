@@ -17,8 +17,10 @@ function groupThousands(intText: string): string {
   return intText.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-/** Locale-aware uppercase that never throws on partial ICU / Hermes locale tags. */
+/** Locale-aware uppercase that never throws on partial ICU / Hermes locale tags; preserves CJK text. */
 export function upper(text: string, locale?: string): string {
+  const lang = safeLocale(locale).split("-")[0]?.toLowerCase();
+  if (lang === "zh" || lang === "ja" || lang === "ko") return text;
   try {
     return locale ? text.toLocaleUpperCase(safeLocale(locale)) : text.toLocaleUpperCase();
   } catch {

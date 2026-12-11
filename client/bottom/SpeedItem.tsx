@@ -58,7 +58,7 @@ function StatTile({
         borderWidth: 1,
         borderColor: colors.border,
         borderRadius: radius.md,
-        paddingHorizontal: 10,
+        paddingHorizontal: 8,
         paddingVertical: 8,
         gap: 2,
       }}
@@ -69,10 +69,8 @@ function StatTile({
       <View
         style={{
           flexDirection: "row",
-          flexWrap: "wrap",
           alignItems: "baseline",
-          columnGap: 3,
-          rowGap: 0,
+          gap: 3,
         }}
       >
         <Text
@@ -89,6 +87,7 @@ function StatTile({
         </Text>
         {unit ? (
           <Text
+            numberOfLines={1}
             style={{
               fontSize: 11,
               lineHeight: 14,
@@ -421,7 +420,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen();
+              observation?.openAccountsScreen(telemetry?.conversationId);
             }}
           >
             <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>

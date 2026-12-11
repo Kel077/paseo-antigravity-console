@@ -269,7 +269,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen();
+              observation?.openAccountsScreen(telemetry?.conversationId);
             }}
           >
             <Text

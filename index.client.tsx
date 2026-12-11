@@ -2,6 +2,7 @@ import {
   useTranslation,
   type PluginClientContext,
   type PluginComposerItemProps,
+  type PluginScreenParams,
   type PluginSidebarItemProps,
   type PluginSurfaceProps,
   type PluginWorkspaceRowBadgeItemProps,
@@ -50,7 +51,7 @@ export default function contribute(client: PluginClientContext) {
   const observation = observeAgents(client, subagents.SubagentsPopover);
   const title = messages.message("title");
 
-  function Screen(props: PluginSurfaceProps) {
+  function Screen(props: PluginSurfaceProps & { params?: PluginScreenParams }) {
     observation.useNotifications();
     return (
       <AccountsClientContext.Provider value={client}>
