@@ -1,1 +1,54 @@
-{}
+{
+  "quota": {
+    "pace": {
+      "onPace": "On pace",
+      "ahead": "{{percent}}% ahead of pace"
+    },
+    "paceHint": "The line marks the quota a uniform pace would leave by now; a bar left of it means usage is running fast."
+  },
+  "request": {
+    "col": {
+      "time": "Time",
+      "model": "Model",
+      "input": "New input",
+      "cache": "Cache",
+      "output": "Output",
+      "speed": "Speed",
+      "firstToken": "First token",
+      "cost": "Cost",
+      "flags": "Flags"
+    },
+    "speedUnit": "tok/s",
+    "flag": {
+      "compaction": "Compaction",
+      "error": "Error",
+      "retried": "Retried ×{{count}}",
+      "cacheDrop": "Cache drop",
+      "cacheDropGap": "Cache drop · {{seconds}}s gap",
+      "modelChanged": "Model changed"
+    },
+    "note": "Cache drop: the previous request started less than 5 minutes earlier but cache hits fell sharply (estimated). Compaction: agy's automatic compaction, counted in usage and cost."
+  },
+  "model": {
+    "healthTitle": "Model health",
+    "healthHint": "Follows the usage page's time, scope and account filters.",
+    "col": {
+      "model": "Model",
+      "requests": "Requests",
+      "success": "Success rate",
+      "retries": "Retries",
+      "firstToken": "First token avg",
+      "speed": "Speed avg",
+      "cache": "Cache hit",
+      "status": "Status"
+    },
+    "status": {
+      "lowSample": "Low sample",
+      "errors": "Too many errors",
+      "retries": "Too many retries",
+      "healthy": "Healthy"
+    }
+  },
+  "compactions_one": "{{count}} compaction",
+  "compactions_other": "{{count}} compactions"
+}
