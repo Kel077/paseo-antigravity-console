@@ -1475,12 +1475,13 @@ export class AgentIdStamper {
 
   constructor(private readonly pending: PendingSwitches) {}
 
-  private async writeIfNeeded(paseo: PaseoApi, agentId: string): Promise<void> {
+  private async writeIfNeeded(paseo: PaseoApi, agentId: string, skipClosed: boolean): Promise<void> {
     if (this.disposed || this.pending.disposed) return;
     const handle = paseo.agents.ref(agentId);
     const snapshot = await handle.refresh().catch(() => null);
     if (this.disposed || this.pending.disposed) return;
     if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) return;
+    if (skipClosed && snapshot.agent.status === "closed") return;
     if (snapshot.agent.metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
     await handle.setMetadata({ [AGENT_ID_METADATA_KEY]: agentId });
   }
@@ -1488,7 +1489,7 @@ export class AgentIdStamper {
   stampOne(paseo: PaseoApi, agentId: string, metadata?: Metadata): void {
     if (this.disposed || this.pending.disposed) return;
     if (metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
-    void this.pending.metadata.run(agentId, () => this.writeIfNeeded(paseo, agentId)).catch(() => undefined);
+    void this.pending.metadata.run(agentId, () => this.writeIfNeeded(paseo, agentId, false)).catch(() => undefined);
   }
 
   stampAllLiveOnce(paseo: PaseoApi): void {
@@ -1500,9 +1501,9 @@ export class AgentIdStamper {
         this.completed = true;
         for (const { agent } of entries) {
           if (this.disposed || this.pending.disposed) break;
-          if (agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
+          if (agent.archivedAt || agent.status === "closed" || !isAntigravityProvider(agent.provider)) continue;
           if (agent.metadata?.[AGENT_ID_METADATA_KEY] === agent.id) continue;
-          await this.pending.metadata.run(agent.id, () => this.writeIfNeeded(paseo, agent.id)).catch(() => undefined);
+          await this.pending.metadata.run(agent.id, () => this.writeIfNeeded(paseo, agent.id, true)).catch(() => undefined);
         }
       })
       .catch(() => {
