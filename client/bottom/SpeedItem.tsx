@@ -161,7 +161,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
   const fetchTelemetry = useRpc(agentTelemetryRpc);
   const telemetryQuery = useQuery({
     queryKey: ["antigravity-accounts", "telemetry", agentId],
-    queryFn: () => fetchTelemetry({ agentId: agentId! }),
+    queryFn: () => (agentId ? fetchTelemetry({ agentId }) : Promise.resolve(null)),
     enabled: open && Boolean(agentId),
     refetchInterval: open ? 5000 : false,
   });
@@ -185,7 +185,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
   const running = agentStatus === "running";
   const telemetry = telemetryQuery.data ?? null;
   const recent = telemetry?.recent ?? [];
-  const latestSample = recent.length > 0 ? recent[recent.length - 1]! : null;
+  const latestSample = recent[recent.length - 1] ?? null;
   const heroTps = lastCall.tps;
   const avgTps = telemetry?.averages.tps ?? null;
   const delta = speedVsAverage(heroTps, avgTps);

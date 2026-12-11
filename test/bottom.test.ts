@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import ts from "typescript";
 import {
   buildDualChartLayout,
   computeSegment,
@@ -263,4 +266,33 @@ test("popover geometry: left alignment, right-edge pullback, clamping, and maxHe
   assert.equal(isSheetLayout({ compact: true, platform: "web" }), true);
   assert.equal(isSheetLayout({ compact: false, platform: "ios" }), true);
   assert.equal(isSheetLayout({ compact: false, platform: "android" }), true);
+});
+
+test("bottom components: no non-null assertions in client/bottom/**/*.tsx", () => {
+  const bottomDir = path.resolve("client/bottom");
+  const files = fs
+    .readdirSync(bottomDir, { recursive: true, encoding: "utf8" })
+    .filter((name) => name.endsWith(".tsx"))
+    .sort();
+  assert.ok(files.length > 0, "expected .tsx files under client/bottom");
+
+  const violations: string[] = [];
+  for (const name of files) {
+    const filePath = path.join(bottomDir, name);
+    const source = ts.createSourceFile(
+      filePath,
+      fs.readFileSync(filePath, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
+    (function visit(node: ts.Node) {
+      if (node.kind === ts.SyntaxKind.NonNullExpression) {
+        const { line } = source.getLineAndCharacterOfPosition(node.getStart(source));
+        violations.push(`${name}:${line + 1} ${node.getText(source)}`);
+      }
+      ts.forEachChild(node, visit);
+    })(source);
+  }
+  assert.deepEqual(violations, []);
 });
