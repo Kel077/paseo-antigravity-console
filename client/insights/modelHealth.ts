@@ -1,4 +1,5 @@
 import type { UsageTotals } from "../../shared/contracts";
+import { speedTps } from "./requestRows";
 
 export type ModelHealthState = "low-sample" | "errors" | "retries" | "healthy";
 
@@ -9,7 +10,7 @@ export interface ModelHealth {
   retries: number;
   /** firstTokenSeconds / timedRequests; null without timed requests. */
   firstTokenSeconds: number | null;
-  /** (output − compactionOutput) / generationSeconds; null without streaming time. */
+  /** (output − compactionOutput) / (firstTokenSeconds + generationSeconds); null when that time sum is 0. */
   tps: number | null;
   /** cached / (input + cached); null when both are zero. */
   cacheHit: number | null;
@@ -30,7 +31,7 @@ export function modelHealth(totals: UsageTotals): ModelHealth {
     successRate: requests > 0 ? 1 - totals.errors / requests : null,
     retries: totals.retries,
     firstTokenSeconds: totals.timedRequests > 0 ? totals.firstTokenSeconds / totals.timedRequests : null,
-    tps: totals.generationSeconds > 0 ? (totals.output - totals.compactionOutput) / totals.generationSeconds : null,
+    tps: speedTps(totals.output, totals.firstTokenSeconds, totals.generationSeconds, totals.compactionOutput),
     cacheHit: prompt > 0 ? totals.cached / prompt : null,
     state,
   };

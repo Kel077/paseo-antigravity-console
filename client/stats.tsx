@@ -22,7 +22,7 @@ import { ActivityCalendar } from "./heatmap";
 import { insightsMessages } from "./insightsMessages";
 import { modelHealth, type ModelHealth, type ModelHealthState } from "./insights/modelHealth";
 import { requestFlagDescriptors, requestFlagText, requestFlagTone, type InsightsTranslate } from "./insights/requestFlags";
-import { requestCacheHit, requestTps } from "./insights/requestRows";
+import { requestCacheHit, requestTps, speedTps } from "./insights/requestRows";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
@@ -59,7 +59,8 @@ function derive(totals: UsageTotals) {
     costPerRequest: totals.pricedRequests > 0 ? totals.cost / totals.pricedRequests : null,
     prompt,
     totalTokens: prompt + totals.output,
-    tps: totals.generationSeconds > 0 ? (totals.output - totals.compactionOutput) / totals.generationSeconds : null,
+    // Speed is output over first-token plus streaming time; see speedTps and shared/contracts.ts.
+    tps: speedTps(totals.output, totals.firstTokenSeconds, totals.generationSeconds, totals.compactionOutput),
     cacheRate: prompt > 0 ? totals.cached / prompt : null,
     firstToken: totals.timedRequests > 0 ? totals.firstTokenSeconds / totals.timedRequests : null,
     context: totals.requests > 0 ? prompt / totals.requests : null,
