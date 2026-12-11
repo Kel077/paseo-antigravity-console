@@ -501,3 +501,231 @@ test("popover components: never mix telemetry and usage fields via nullish fallb
     assert.doesNotMatch(text, /\btelemetry\?\.[^\n]*\?\?/, `${name} must not mix telemetry and usage via ??`);
   }
 });
+
+test("hover hints: BottomPopover renders overlay outside ScrollView, and ContextItem/sidebar use non-clipped absolute pointerEvents='none' overlays with split hover/pin state", () => {
+  const parseTsx = (relPath: string) => {
+    const filePath = path.resolve(relPath);
+    return ts.createSourceFile(
+      filePath,
+      fs.readFileSync(filePath, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX,
+    );
+  };
+
+  const jsxAttr = (attrs: ts.JsxAttributes, name: string): ts.JsxAttribute | undefined =>
+    attrs.properties.find(
+      (prop): prop is ts.JsxAttribute => ts.isJsxAttribute(prop) && prop.name.getText() === name,
+    );
+
+  const calledIdentifiers = (node: ts.Node): string[] => {
+    const names: string[] = [];
+    (function walk(current: ts.Node) {
+      if (ts.isCallExpression(current) && ts.isIdentifier(current.expression)) {
+        names.push(current.expression.text);
+      }
+      ts.forEachChild(current, walk);
+    })(node);
+    return names;
+  };
+
+  const hasStyleStringProp = (
+    styleAttr: ts.JsxAttribute | undefined,
+    propName: string,
+    expected: string,
+  ): boolean => {
+    if (!styleAttr?.initializer || !ts.isJsxExpression(styleAttr.initializer)) return false;
+    const expr = styleAttr.initializer.expression;
+    if (!expr || !ts.isObjectLiteralExpression(expr)) return false;
+    return expr.properties.some(
+      (prop) =>
+        ts.isPropertyAssignment(prop) &&
+        prop.name.getText() === propName &&
+        ts.isStringLiteral(prop.initializer) &&
+        prop.initializer.text === expected,
+    );
+  };
+
+  const hasPointerEventsNone = (attr: ts.JsxAttribute | undefined): boolean => {
+    if (!attr?.initializer) return false;
+    if (ts.isStringLiteral(attr.initializer)) return attr.initializer.text === "none";
+    if (
+      ts.isJsxExpression(attr.initializer) &&
+      attr.initializer.expression &&
+      ts.isStringLiteral(attr.initializer.expression)
+    ) {
+      return attr.initializer.expression.text === "none";
+    }
+    return false;
+  };
+
+  const hasJsxAncestor = (node: ts.Node, source: ts.SourceFile, tagName: string): boolean => {
+    let current = node.parent;
+    while (current) {
+      if (ts.isJsxElement(current) && current.openingElement.tagName.getText(source) === tagName) {
+        return true;
+      }
+      current = current.parent;
+    }
+    return false;
+  };
+
+  // 1. BottomPopover renders {overlay} as a sibling outside <ScrollView> inside a relative wrapper.
+  {
+    const source = parseTsx("client/bottom/BottomPopover.tsx");
+    const overlayExprs: ts.JsxExpression[] = [];
+    (function visit(node: ts.Node) {
+      if (
+        ts.isJsxExpression(node) &&
+        node.expression &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "overlay"
+      ) {
+        overlayExprs.push(node);
+      }
+      ts.forEachChild(node, visit);
+    })(source);
+    assert.equal(overlayExprs.length, 1, "BottomPopover.tsx must render {overlay} once");
+    const overlayNode = overlayExprs[0]!;
+    assert.equal(
+      hasJsxAncestor(overlayNode, source, "ScrollView"),
+      false,
+      "BottomPopover.tsx must render {overlay} outside <ScrollView> so it is never clipped",
+    );
+    const wrapper = overlayNode.parent;
+    assert.ok(
+      ts.isJsxElement(wrapper) && wrapper.openingElement.tagName.getText(source) === "View",
+      "BottomPopover.tsx must wrap <ScrollView> and {overlay} in a <View>",
+    );
+    assert.ok(
+      hasStyleStringProp(jsxAttr(wrapper.openingElement.attributes, "style"), "position", "relative"),
+      "BottomPopover.tsx overlay wrapper <View> must have position: 'relative'",
+    );
+    const hasSiblingScrollView = wrapper.children.some(
+      (child) => ts.isJsxElement(child) && child.openingElement.tagName.getText(source) === "ScrollView",
+    );
+    assert.ok(hasSiblingScrollView, "BottomPopover.tsx {overlay} must be a sibling of <ScrollView>");
+  }
+
+  // 2. ContextItem & sidebar hover hints use split hover/pin state and unclipped absolute pointerEvents="none" cards.
+  const targets = [
+    { relPath: "client/bottom/ContextItem.tsx", messageKey: "bottom.context.paseoInjectedBody", mode: "popoverOverlay" },
+    { relPath: "client/sidebar.tsx", messageKey: "quota.paceHint", mode: "scrollSibling" },
+  ] as const;
+
+  for (const { relPath, messageKey, mode } of targets) {
+    const source = parseTsx(relPath);
+    const hoverTriggers: ts.JsxOpeningElement[] = [];
+    const hintTextElements: ts.JsxElement[] = [];
+
+    (function visit(node: ts.Node) {
+      if (ts.isJsxOpeningElement(node)) {
+        const hoverIn = jsxAttr(node.attributes, "onHoverIn");
+        const hoverOut = jsxAttr(node.attributes, "onHoverOut");
+        if (hoverIn && hoverOut) {
+          hoverTriggers.push(node);
+        }
+      }
+      if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === "Text") {
+        const bodyText = node.children.map((child) => child.getText(source)).join("");
+        if (bodyText.includes(`"${messageKey}"`) || bodyText.includes(`'${messageKey}'`)) {
+          hintTextElements.push(node);
+        }
+      }
+      ts.forEachChild(node, visit);
+    })(source);
+
+    assert.equal(hoverTriggers.length, 1, `${relPath}: expected 1 hover hint trigger`);
+    const trigger = hoverTriggers[0]!;
+    const hoverInHandlers = calledIdentifiers(jsxAttr(trigger.attributes, "onHoverIn")!);
+    const hoverOutHandlers = calledIdentifiers(jsxAttr(trigger.attributes, "onHoverOut")!);
+    const pressAttr = jsxAttr(trigger.attributes, "onPress");
+    assert.ok(pressAttr, `${relPath}: hover hint trigger must support onPress toggle`);
+    const pressHandlers = calledIdentifiers(pressAttr);
+
+    assert.equal(hoverInHandlers.length, 1, `${relPath}: onHoverIn must invoke one hover handler`);
+    assert.equal(hoverOutHandlers.length, 1, `${relPath}: onHoverOut must invoke one hover handler`);
+    assert.equal(
+      hoverInHandlers[0],
+      hoverOutHandlers[0],
+      `${relPath}: onHoverIn/onHoverOut must toggle the same hover state`,
+    );
+    assert.equal(pressHandlers.length, 1, `${relPath}: onPress must invoke one pin handler`);
+    assert.notEqual(
+      hoverInHandlers[0],
+      pressHandlers[0],
+      `${relPath}: hover and press must use separate handlers to prevent layout/hover bounce`,
+    );
+    assert.ok(
+      jsxAttr(trigger.attributes, "accessibilityState"),
+      `${relPath}: hover hint trigger must expose accessibilityState`,
+    );
+
+    assert.equal(hintTextElements.length, 1, `${relPath}: expected 1 rendered hint Text for ${messageKey}`);
+    const hintText = hintTextElements[0]!;
+    const card = hintText.parent;
+    assert.ok(
+      ts.isJsxElement(card) && card.openingElement.tagName.getText(source) === "View",
+      `${relPath}: hint Text must be wrapped in a floating View card rather than expanding normal layout flow`,
+    );
+    assert.ok(
+      hasPointerEventsNone(jsxAttr(card.openingElement.attributes, "pointerEvents")),
+      `${relPath}: floating hint card must set pointerEvents="none"`,
+    );
+    assert.ok(
+      hasStyleStringProp(jsxAttr(card.openingElement.attributes, "style"), "position", "absolute"),
+      `${relPath}: floating hint card must use position: "absolute"`,
+    );
+    assert.equal(
+      hasJsxAncestor(card, source, "ScrollView"),
+      false,
+      `${relPath}: floating hint card must not be rendered inside <ScrollView>`,
+    );
+
+    if (mode === "popoverOverlay") {
+      // Must be passed via BottomPopover's `overlay` prop, not inside BottomPopover children (which live in ScrollView).
+      let overlayProp: ts.JsxAttribute | undefined;
+      let current: ts.Node | undefined = card.parent;
+      while (current) {
+        if (ts.isJsxAttribute(current) && current.name.getText(source) === "overlay") {
+          overlayProp = current;
+          break;
+        }
+        current = current.parent;
+      }
+      assert.ok(overlayProp, `${relPath}: floating hint card must be rendered via BottomPopover overlay prop`);
+    } else {
+      // sidebar.tsx: paceHintCard variable must be rendered outside <ScrollView> as its sibling in a relative <View>.
+      const cardUsages: ts.JsxExpression[] = [];
+      (function findUsages(node: ts.Node) {
+        if (
+          ts.isJsxExpression(node) &&
+          node.expression &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "paceHintCard"
+        ) {
+          cardUsages.push(node);
+        }
+        ts.forEachChild(node, findUsages);
+      })(source);
+      assert.ok(cardUsages.length >= 2, `${relPath}: expected paceHintCard rendered in both sheet and popover branches`);
+      for (const usage of cardUsages) {
+        assert.equal(
+          hasJsxAncestor(usage, source, "ScrollView"),
+          false,
+          `${relPath}: {paceHintCard} must not be rendered inside <ScrollView>`,
+        );
+        const parentView = usage.parent;
+        assert.ok(
+          ts.isJsxElement(parentView) && parentView.openingElement.tagName.getText(source) === "View",
+          `${relPath}: {paceHintCard} must be inside a <View> container`,
+        );
+        assert.ok(
+          hasStyleStringProp(jsxAttr(parentView.openingElement.attributes, "style"), "position", "relative"),
+          `${relPath}: {paceHintCard} container <View> must have position: 'relative'`,
+        );
+      }
+    }
+  }
+});

@@ -180,6 +180,14 @@ function isWindowDisabled(group: QuotaGroup | null, window: string): boolean {
   return matching.length > 0 && matching.every((bucket) => bucket.disabled);
 }
 
+function accountHasPace(account: AccountSummary, now: number): boolean {
+  if (account.status !== "signed-in") return false;
+  const group = groupForPool(account.quota, "gemini");
+  return [bucketForWindow(group, "5h"), bucketForWindow(group, "weekly")].some(
+    (bucket) => quotaPace(bucket, now) !== null,
+  );
+}
+
 function PopoverAccountRow({
   account,
   colors,
@@ -189,6 +197,9 @@ function PopoverAccountRow({
   now,
   locale,
   busy,
+  paceHintOpen,
+  onHoverPaceHint,
+  onTogglePaceHint,
   showTopDivider,
   onSelectDefault,
 }: {
@@ -200,12 +211,14 @@ function PopoverAccountRow({
   now: number;
   locale: string;
   busy: boolean;
+  paceHintOpen: boolean;
+  onHoverPaceHint(active: boolean): void;
+  onTogglePaceHint(): void;
   showTopDivider: boolean;
   onSelectDefault(): void;
 }) {
   const { t } = useTranslation(messages);
   const { t: ti } = useTranslation(insightsMessages);
-  const [paceHint, setPaceHint] = useState(false);
   const name = displayLabel(account.label, t, account.kind);
   const planTag = shortPlan(account.plan, name);
   const group = groupForPool(account.quota, "gemini");
@@ -217,8 +230,7 @@ function PopoverAccountRow({
   const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
   const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
   // Only the two meters this row draws can carry a pace line.
-  const hasPace =
-    signedIn && [fiveHour, weekly].some((bucket) => quotaPace(bucket, now) !== null);
+  const hasPace = accountHasPace(account, now);
 
   return (
     <View
@@ -259,13 +271,14 @@ function PopoverAccountRow({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={ti("quota.paceHint")}
-            onHoverIn={() => setPaceHint(true)}
-            onHoverOut={() => setPaceHint(false)}
-            onPress={() => setPaceHint((shown) => !shown)}
+            accessibilityState={{ expanded: paceHintOpen }}
+            onHoverIn={() => onHoverPaceHint(true)}
+            onHoverOut={() => onHoverPaceHint(false)}
+            onPress={() => onTogglePaceHint()}
             hitSlop={6}
             style={{ padding: 2 }}
           >
-            <Icon name="Info" size={12} color={colors.foregroundMuted} />
+            <Icon name="Info" size={12} color={paceHintOpen ? colors.accent : colors.foregroundMuted} />
           </Pressable>
         ) : null}
         <View style={{ flex: 1 }} />
@@ -300,14 +313,9 @@ function PopoverAccountRow({
       </View>
 
       {signedIn && group ? (
-        <View style={{ gap: space.xs }}>
-          <View style={{ flexDirection: "row", gap: space.md }}>
-            <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
-            <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
-          </View>
-          {hasPace && paceHint ? (
-            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{ti("quota.paceHint")}</Text>
-          ) : null}
+        <View style={{ flexDirection: "row", gap: space.md }}>
+          <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
+          <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
         </View>
       ) : (
         <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
@@ -355,6 +363,7 @@ function QuotaOverview({
   openScreen: PluginPopoverProps["openScreen"];
 }) {
   const { t, locale } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
   const toast = useToast();
   const { data, error, accept, refetch } = useAccounts();
   const refresh = useRpc(refreshAccountsRpc);
@@ -362,8 +371,14 @@ function QuotaOverview({
   const [refreshing, setRefreshing] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [now, setNow] = useState(Date.now);
+  const [hoveredPaceId, setHoveredPaceId] = useState<string | null>(null);
+  const [pinnedPaceId, setPinnedPaceId] = useState<string | null>(null);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      setHoveredPaceId(null);
+      setPinnedPaceId(null);
+      return;
+    }
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
@@ -375,6 +390,10 @@ function QuotaOverview({
   const singleAccount = accounts.length === 1;
   const showAutoToggle = accounts.length > 1 || isAuto;
   const isRefreshing = refreshing || Boolean(data?.refreshing);
+  const activePaceId = hoveredPaceId ?? pinnedPaceId;
+  const showPaceHint = Boolean(
+    activePaceId && accounts.some((entry) => entry.id === activePaceId && accountHasPace(entry, now)),
+  );
 
   async function chooseDefault(accountId: typeof AUTO_ACCOUNT_ID | string) {
     if (switching) return;
@@ -399,10 +418,43 @@ function QuotaOverview({
       now={now}
       locale={locale}
       busy={switching}
+      paceHintOpen={hoveredPaceId === account.id || pinnedPaceId === account.id}
+      onHoverPaceHint={(active) =>
+        setHoveredPaceId((current) => (active ? account.id : current === account.id ? null : current))
+      }
+      onTogglePaceHint={() =>
+        setPinnedPaceId((current) => (current === account.id ? null : account.id))
+      }
       showTopDivider={!singleAccount && index > 0}
       onSelectDefault={() => void chooseDefault(account.id)}
     />
   ));
+
+  const paceHintCard = showPaceHint ? (
+    <View
+      pointerEvents="none"
+      style={{
+        position: "absolute",
+        left: sheet ? 0 : 4,
+        right: sheet ? 0 : 4,
+        bottom: sheet ? 4 : 6,
+        zIndex: 30,
+        backgroundColor: colors.surface1,
+        borderWidth: 1,
+        borderColor: colors.border,
+        borderRadius: radius.md,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        shadowColor: "#000000",
+        shadowOpacity: 0.14,
+        shadowRadius: 12,
+        shadowOffset: { width: 0, height: 4 },
+        elevation: 6,
+      }}
+    >
+      <Text style={{ ...font.caption, color: colors.foreground }}>{ti("quota.paceHint")}</Text>
+    </View>
+  ) : null;
 
   const scrollable = !sheet && !(error && accounts.length === 0) && accounts.length > 0;
   return (
@@ -500,11 +552,17 @@ function QuotaOverview({
       ) : accounts.length === 0 ? (
         <Muted colors={colors}>{t("loading")}</Muted>
       ) : sheet ? (
-        <View style={{ gap: singleAccount ? 0 : 4 }}>{rows}</View>
-      ) : (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+        <View style={{ gap: singleAccount ? 0 : 4, position: "relative" }}>
           {rows}
-        </ScrollView>
+          {paceHintCard}
+        </View>
+      ) : (
+        <View style={{ flex: 1, minHeight: 0, position: "relative" }}>
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ gap: singleAccount ? 0 : 4 }}>
+            {rows}
+          </ScrollView>
+          {paceHintCard}
+        </View>
       )}
 
       {data && showAutoToggle ? (

@@ -20,7 +20,14 @@ import {
   type QuotaGroup,
 } from "../shared/contracts";
 import { AccountHistory } from "../server/accountHistory";
-import { probeAccountIdentity, probeLogFile, redactDetail, selectRecentLogNames } from "../server/agy";
+import {
+  commandEnv,
+  ensureNoBrowserBin,
+  probeAccountIdentity,
+  probeLogFile,
+  redactDetail,
+  selectRecentLogNames,
+} from "../server/agy";
 import { AccountService, evaluateSystemIdentityChange, findSystemDuplicateOf, normalizeAccountEmail } from "../server/accounts";
 import { FallbackController, classify, exhausted, resetOfExhausted } from "../server/fallback";
 import {
@@ -3456,3 +3463,168 @@ test("server/hooks: R2 open.before preserves v0.6.1 !queued gating for non-hidde
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("server/agy: ensureNoBrowserBin creates idempotent 0700 stubs and rejects symlinked or delimiter paths", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-no-browser-bin-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const prevTmpDir = process.env.TMPDIR;
+  try {
+    if (process.platform === "win32") {
+      assert.equal(await ensureNoBrowserBin(dir), null);
+      return;
+    }
+
+    const [binDir, concurrentBinDir] = await Promise.all([
+      ensureNoBrowserBin(dir),
+      ensureNoBrowserBin(dir),
+    ]);
+    const expectedDir = path.join(dir, "no-browser-bin");
+    assert.equal(binDir, expectedDir);
+    assert.equal(concurrentBinDir, expectedDir);
+
+    const inodes = new Map<string, number>();
+    for (const name of ["open", "xdg-open"]) {
+      const stubPath = path.join(expectedDir, name);
+      const stat = await fs.lstat(stubPath);
+      assert.equal(stat.isSymbolicLink(), false);
+      assert.equal(stat.isFile(), true);
+      assert.equal(stat.mode & 0o777, 0o700);
+      assert.equal(await fs.readFile(stubPath, "utf8"), "#!/bin/sh\nexit 1\n");
+      inodes.set(name, stat.ino);
+    }
+
+    // Repeated invocation is idempotent and skips rewriting valid stubs.
+    assert.equal(await ensureNoBrowserBin(dir), expectedDir);
+    for (const name of ["open", "xdg-open"]) {
+      const stat = await fs.lstat(path.join(expectedDir, name));
+      assert.equal(stat.ino, inodes.get(name));
+    }
+
+    // Symlinked no-browser-bin directory must be rejected.
+    const symlinkBase = path.join(dir, "symlink-base");
+    await fs.mkdir(symlinkBase, { recursive: true });
+    await fs.symlink(expectedDir, path.join(symlinkBase, "no-browser-bin"));
+    assert.equal(await ensureNoBrowserBin(symlinkBase), null);
+
+    // Base directory containing PATH delimiter must be rejected when passed explicitly.
+    const colonBase = path.join(dir, `has${path.delimiter}colon`);
+    await fs.mkdir(colonBase, { recursive: true });
+    assert.equal(await ensureNoBrowserBin(colonBase), null);
+
+    // When no explicit baseDir is passed and default dataDir contains PATH delimiter, fall back to a private tmpdir location.
+    const fallbackTmp = path.join(dir, "fallback-tmp");
+    await fs.mkdir(fallbackTmp, { recursive: true, mode: 0o700 });
+    process.env.PASEO_HOME = colonBase;
+    process.env.TMPDIR = fallbackTmp;
+    const expectedFallback = path.join(
+      fallbackTmp,
+      `paseo-antigravity-no-browser-${process.getuid?.() ?? "user"}`,
+    );
+    const fallbackBin = await ensureNoBrowserBin();
+    assert.equal(fallbackBin, expectedFallback);
+    const fallbackStat = await fs.lstat(expectedFallback);
+    assert.equal(fallbackStat.isSymbolicLink(), false);
+    assert.equal(fallbackStat.isDirectory(), true);
+    assert.equal(fallbackStat.mode & 0o777, 0o700);
+  } finally {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    if (prevTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmpDir;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "server/agy: probeAccountIdentity intercepts open via no-browser-bin, fails closed on symlinked bin, keeps system env intact, and stops immediately on Waiting for authentication",
+  { skip: process.platform === "win32" },
+  async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-no-browser-probe-test-"));
+    const decoyBin = path.join(dir, "decoy-bin");
+    const decoyOpen = path.join(decoyBin, "open");
+    const decoyMarker = path.join(dir, "decoy-called.txt");
+    const reportFile = path.join(dir, "probe-report.json");
+    const fakeAgy = path.join(dir, "fake-agy.mjs");
+    const prevPath = process.env.PATH;
+    const prevForceFile = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+    const prevSsh = process.env.SSH_CONNECTION;
+    try {
+      await fs.mkdir(decoyBin, { recursive: true, mode: 0o700 });
+      await fs.writeFile(
+        decoyOpen,
+        `#!/bin/sh\nprintf '%s' "$*" > ${JSON.stringify(decoyMarker)}\nexit 0\n`,
+        { mode: 0o700 },
+      );
+      await fs.writeFile(
+        fakeAgy,
+        `#!${process.execPath}
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const which = spawnSync("/bin/sh", ["-c", "command -v open"], { encoding: "utf8" });
+const opened = spawnSync("open", ["https://accounts.google.com/test"], { encoding: "utf8" });
+fs.writeFileSync(
+  ${JSON.stringify(reportFile)},
+  JSON.stringify({
+    resolvedOpen: (which.stdout || "").trim(),
+    openStatus: opened.status,
+    forceFileStorage: process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? null,
+    sshConnection: process.env.SSH_CONNECTION ?? null,
+  }),
+  "utf8",
+);
+process.stdout.write("Waiting for authentication (timeout 60s)...\\n");
+setTimeout(() => {}, 30_000);
+`,
+        { mode: 0o755 },
+      );
+
+      delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+      delete process.env.SSH_CONNECTION;
+      process.env.PATH = prevPath ? `${decoyBin}${path.delimiter}${prevPath}` : decoyBin;
+
+      const customEnv = commandEnv(SYSTEM_ACCOUNT_ID, { noBrowserBin: "/tmp/custom-no-browser" });
+      assert.equal(customEnv.PATH?.startsWith(`/tmp/custom-no-browser${path.delimiter}`), true);
+      assert.equal(customEnv.BROWSER, "/usr/bin/false");
+      assert.equal(customEnv.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+      assert.equal(customEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, undefined);
+      assert.equal(customEnv.SSH_CONNECTION, undefined);
+
+      const t0 = Date.now();
+      const probed = await probeAccountIdentity(fakeAgy, SYSTEM_ACCOUNT_ID, 5000, dir);
+      const elapsed = Date.now() - t0;
+
+      assert.deepEqual(probed, { status: "signed-out", email: null });
+      assert.ok(elapsed < 2500, `expected early stop well under 5000ms timeout, got ${elapsed}ms`);
+
+      const report = JSON.parse(await fs.readFile(reportFile, "utf8")) as {
+        resolvedOpen: string;
+        openStatus: number | null;
+        forceFileStorage: string | null;
+        sshConnection: string | null;
+      };
+      assert.equal(report.resolvedOpen, path.join(dir, "no-browser-bin", "open"));
+      assert.equal(report.openStatus, 1);
+      assert.equal(report.forceFileStorage, null);
+      assert.equal(report.sshConnection, null);
+      assert.equal(await fs.stat(decoyMarker).then(() => true, () => false), false);
+
+      // Fail closed when no-browser-bin is a symlink: must return error without spawning fakeAgy at all.
+      await fs.rm(reportFile, { force: true });
+      const symlinkBase = path.join(dir, "symlink-probe-base");
+      await fs.mkdir(symlinkBase, { recursive: true, mode: 0o700 });
+      await fs.symlink(path.join(dir, "no-browser-bin"), path.join(symlinkBase, "no-browser-bin"));
+      const failedClosed = await probeAccountIdentity(fakeAgy, SYSTEM_ACCOUNT_ID, 5000, symlinkBase);
+      assert.deepEqual(failedClosed, { status: "error", email: null });
+      assert.equal(await fs.stat(reportFile).then(() => true, () => false), false);
+      assert.equal(await fs.stat(decoyMarker).then(() => true, () => false), false);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevForceFile === undefined) delete process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+      else process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = prevForceFile;
+      if (prevSsh === undefined) delete process.env.SSH_CONNECTION;
+      else process.env.SSH_CONNECTION = prevSsh;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  },
+);

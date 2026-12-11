@@ -51,11 +51,16 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     refetchInterval: open ? 5000 : false,
   });
   const [now, setNow] = useState(Date.now);
-  // The "Paseo injected" explanation shows only while that row is hovered (desktop) or toggled (touch).
-  const [injectedHint, setInjectedHint] = useState(false);
+  // The "Paseo injected" explanation shows as a floating card while hovered (desktop) or toggled (touch).
+  const [hintHovered, setHintHovered] = useState(false);
+  const [hintPinned, setHintPinned] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setHintHovered(false);
+      setHintPinned(false);
+      return;
+    }
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 10_000);
     return () => clearInterval(timer);
@@ -108,6 +113,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
   const categories = snapshot.breakdown
     ? normalizeContextBreakdown(snapshot.breakdown)
     : null;
+  const hasPaseoInjected = Boolean(categories?.some((cat) => cat.isPaseoInjected));
+  const showInjectedHint = hasPaseoInjected && (hintHovered || hintPinned);
   const categorySum = categories
     ? categories.reduce((acc, item) => acc + item.tokens, 0)
     : 0;
@@ -290,6 +297,35 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           </Pressable>
         </View>
       }
+      overlay={
+        showInjectedHint ? (
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: 12,
+              right: 12,
+              bottom: 10,
+              zIndex: 30,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+              borderRadius: radius.md,
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              shadowColor: "#000000",
+              shadowOpacity: 0.14,
+              shadowRadius: 12,
+              shadowOffset: { width: 0, height: 4 },
+              elevation: 6,
+            }}
+          >
+            <Text style={{ ...font.caption, color: colors.foreground }}>
+              {t("bottom.context.paseoInjectedBody")}
+            </Text>
+          </View>
+        ) : null
+      }
     >
       {nearCompaction && size !== null && fraction !== null ? (
         <Callout
@@ -423,68 +459,67 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                 : "—";
             const dotColor = categoryColors[index % categoryColors.length];
             return (
-              <View key={cat.id} style={{ gap: 4 }}>
+              <View
+                key={cat.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+              >
                 <View
                   style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
+                    width: 8,
+                    height: 8,
+                    borderRadius: 2,
+                    backgroundColor: dotColor,
+                  }}
+                />
+                {cat.isPaseoInjected ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`${label}: ${t("bottom.context.paseoInjectedBody")}`}
+                    accessibilityState={{ expanded: showInjectedHint }}
+                    onHoverIn={() => setHintHovered(true)}
+                    onHoverOut={() => setHintHovered(false)}
+                    onPress={() => setHintPinned((shown) => !shown)}
+                    style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}
+                  >
+                    <Text style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>{label}</Text>
+                    <Icon
+                      name="Info"
+                      size={12}
+                      color={showInjectedHint ? colors.accent : colors.foregroundMuted}
+                    />
+                  </Pressable>
+                ) : (
+                  <Text style={{ ...font.small, color: colors.foreground, flex: 1, minWidth: 0 }}>
+                    {label}
+                  </Text>
+                )}
+                <Text
+                  style={{
+                    ...font.caption,
+                    ...tabular,
+                    color: colors.foregroundMuted,
+                    flexShrink: 0,
                   }}
                 >
-                  <View
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: 2,
-                      backgroundColor: dotColor,
-                    }}
-                  />
-                  {cat.isPaseoInjected ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`${label}: ${t("bottom.context.paseoInjectedBody")}`}
-                      onHoverIn={() => setInjectedHint(true)}
-                      onHoverOut={() => setInjectedHint(false)}
-                      onPress={() => setInjectedHint((shown) => !shown)}
-                      style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}
-                    >
-                      <Text style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>{label}</Text>
-                      <Icon name="Info" size={12} color={colors.foregroundMuted} />
-                    </Pressable>
-                  ) : (
-                    <Text style={{ ...font.small, color: colors.foreground, flex: 1, minWidth: 0 }}>
-                      {label}
-                    </Text>
-                  )}
-                  <Text
-                    style={{
-                      ...font.caption,
-                      ...tabular,
-                      color: colors.foregroundMuted,
-                      flexShrink: 0,
-                    }}
-                  >
-                    {share}
-                  </Text>
-                  <Text
-                    style={{
-                      ...font.small,
-                      ...tabular,
-                      fontWeight: "500",
-                      color: colors.foreground,
-                      minWidth: 52,
-                      flexShrink: 0,
-                      textAlign: "right",
-                    }}
-                  >
-                    {tokens(cat.tokens)}
-                  </Text>
-                </View>
-                {cat.isPaseoInjected && injectedHint ? (
-                  <Text style={{ ...font.caption, color: colors.foregroundMuted, paddingLeft: 14 }}>
-                    {t("bottom.context.paseoInjectedBody")}
-                  </Text>
-                ) : null}
+                  {share}
+                </Text>
+                <Text
+                  style={{
+                    ...font.small,
+                    ...tabular,
+                    fontWeight: "500",
+                    color: colors.foreground,
+                    minWidth: 52,
+                    flexShrink: 0,
+                    textAlign: "right",
+                  }}
+                >
+                  {tokens(cat.tokens)}
+                </Text>
               </View>
             );
           })}
