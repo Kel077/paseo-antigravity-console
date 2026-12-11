@@ -27,6 +27,7 @@ import {
   contextCategoryKey,
   getContextStatus,
   normalizeContextBreakdown,
+  resolveContextPopoverSnapshot,
 } from "./contextLogic";
 import { closePopover, usePopoverOpen } from "./popoverState";
 
@@ -70,13 +71,19 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
   }
 
   const telemetry = telemetryQuery.data ?? null;
-  const used = telemetry?.context.used ?? usage.used;
-  const size = telemetry?.context.size ?? usage.size;
-  const sizeSource = telemetry?.context.sizeSource ?? usage.sizeSource;
+  const snapshot = resolveContextPopoverSnapshot(usage, telemetry);
+  const used = snapshot.used;
+  const size = snapshot.size;
+  const sizeSource = snapshot.sizeSource;
 
   const triggerStatus = getContextStatus(usage, locale);
   const detailStatus = getContextStatus(
-    { ...usage, used, size, sizeSource },
+    {
+      used,
+      size,
+      sizeSource,
+      compactedSinceLastCall: snapshot.compactedSinceLastCall,
+    },
     locale,
   );
   const fraction = detailStatus.fraction;
@@ -98,8 +105,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
     tint(colors.foregroundMuted, 0.7),
   ];
 
-  const categories = telemetry?.context.breakdown
-    ? normalizeContextBreakdown(telemetry.context.breakdown)
+  const categories = snapshot.breakdown
+    ? normalizeContextBreakdown(snapshot.breakdown)
     : null;
   const categorySum = categories
     ? categories.reduce((acc, item) => acc + item.tokens, 0)
@@ -108,12 +115,10 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
   const barDenominator =
     size && size > 0 ? Math.max(size, used) : shareDenominator;
 
-  const compactionsCount =
-    telemetry?.compactions.count ?? usage.session?.compactions ?? 0;
-  const lastAfterRequests = telemetry?.compactions.lastAfterRequests ?? null;
+  const compactionsCount = snapshot.compactionsCount;
+  const lastAfterRequests = snapshot.lastAfterRequests;
 
-  const modelTitle =
-    telemetry?.byModel[0]?.label ?? usage.model ?? agentModel ?? composer.agent.model ?? null;
+  const modelTitle = snapshot.modelLabel ?? agentModel ?? composer.agent.model ?? null;
 
   const sourceHint =
     sizeSource === "limit"
@@ -260,8 +265,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               minWidth: 0,
             }}
           >
-            {usage.updatedAt
-              ? `${t("bottom.context.footerNote")} · ${relative(usage.updatedAt, now, locale)}`
+            {snapshot.updatedAt
+              ? `${t("bottom.context.footerNote")} · ${relative(snapshot.updatedAt, now, locale)}`
               : t("bottom.context.footerNote")}
           </Text>
           <Pressable
@@ -269,7 +274,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen(telemetry?.conversationId);
+              observation?.openAccountsScreen(snapshot.conversationId);
             }}
           >
             <Text
@@ -303,7 +308,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
         </Callout>
       ) : null}
 
-      {usage.compactedSinceLastCall ? (
+      {snapshot.compactedSinceLastCall ? (
         <Callout
           colors={colors}
           tone="accent"
@@ -537,7 +542,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             </View>
           ) : null}
         </View>
-      ) : (
+      ) : snapshot.fallbackUsage ? (
         <View
           style={{
             gap: space.sm,
@@ -551,7 +556,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               {t("context.cached")}
             </Text>
             <Text style={{ ...font.small, ...tabular, color: colors.foreground, fontWeight: "500" }}>
-              {integer(usage.cached, locale)}
+              {integer(snapshot.fallbackUsage.cached, locale)}
             </Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -559,7 +564,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               {t("context.input")}
             </Text>
             <Text style={{ ...font.small, ...tabular, color: colors.foreground, fontWeight: "500" }}>
-              {integer(usage.input, locale)}
+              {integer(snapshot.fallbackUsage.input, locale)}
             </Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -567,11 +572,11 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
               {t("context.output")}
             </Text>
             <Text style={{ ...font.small, ...tabular, color: colors.foreground, fontWeight: "500" }}>
-              {integer(usage.output, locale)}
+              {integer(snapshot.fallbackUsage.output, locale)}
             </Text>
           </View>
         </View>
-      )}
+      ) : null}
 
       {compactionsCount > 0 ? (
         <View

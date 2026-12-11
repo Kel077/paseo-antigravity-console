@@ -1,3 +1,4 @@
+import type { AgentTelemetry, CallSample, ContextUsage, SessionUsage } from "../../shared/contracts";
 import { safeLocale } from "../format";
 
 export type CacheTier = "warm" | "cooling" | "stale";
@@ -43,6 +44,84 @@ export function speedVsAverage(currentTps: number | null, avgTps: number | null)
   return diffRatio > 0
     ? { direction: "above", pct, tone: "success" }
     : { direction: "below", pct, tone: "warning" };
+}
+
+export interface SpeedPopoverSnapshot {
+  source: "telemetry" | "usage";
+  heroTps: number | null;
+  delta: SpeedDelta | null;
+  latestBreakdown: {
+    output: number;
+    firstTokenSeconds: number;
+    generationSeconds: number;
+  } | null;
+  lastCallEndAt: number | null;
+  session: SessionUsage | null;
+  cacheHit: number | null;
+  updatedAt: string | null;
+  recent: readonly CallSample[] | null;
+  averages: AgentTelemetry["averages"] | null;
+  byModel: AgentTelemetry["byModel"] | null;
+  time: AgentTelemetry["time"] | null;
+  compactions: AgentTelemetry["compactions"] | null;
+  subagents: AgentTelemetry["subagents"];
+  conversationId: string | null;
+}
+
+/** Picks one coherent snapshot for the speed popover: telemetry once loaded, else contextStore. */
+export function resolveSpeedPopoverSnapshot(
+  usage: ContextUsage,
+  telemetry: AgentTelemetry | null,
+): SpeedPopoverSnapshot {
+  if (telemetry) {
+    const latestSample = telemetry.recent[telemetry.recent.length - 1] ?? null;
+    const heroTps = latestSample ? latestSample.tps : null;
+    const lastCallEndAt = latestSample
+      ? latestSample.at + (latestSample.firstTokenSeconds + latestSample.generationSeconds) * 1000
+      : null;
+    return {
+      source: "telemetry",
+      heroTps,
+      delta: speedVsAverage(heroTps, telemetry.averages.tps),
+      latestBreakdown: latestSample
+        ? {
+            output: latestSample.output,
+            firstTokenSeconds: latestSample.firstTokenSeconds,
+            generationSeconds: latestSample.generationSeconds,
+          }
+        : null,
+      lastCallEndAt,
+      session: telemetry.session,
+      cacheHit: telemetry.averages.cacheHit,
+      updatedAt: telemetry.updatedAt,
+      recent: telemetry.recent,
+      averages: telemetry.averages,
+      byModel: telemetry.byModel,
+      time: telemetry.time,
+      compactions: telemetry.compactions,
+      subagents: telemetry.subagents,
+      conversationId: telemetry.conversationId,
+    };
+  }
+  const session = usage.session;
+  const sessionPrompt = session ? session.input + session.cached : 0;
+  return {
+    source: "usage",
+    heroTps: usage.lastCall ? usage.lastCall.tps : null,
+    delta: null,
+    latestBreakdown: null,
+    lastCallEndAt: usage.lastCall ? usage.lastCall.endAt : null,
+    session,
+    cacheHit: session && sessionPrompt > 0 ? session.cached / sessionPrompt : null,
+    updatedAt: usage.updatedAt,
+    recent: null,
+    averages: null,
+    byModel: null,
+    time: null,
+    compactions: null,
+    subagents: null,
+    conversationId: null,
+  };
 }
 
 /** Formats duration in compact readable units, e.g. "1分12秒" / "1m 12s". */
