@@ -168,6 +168,9 @@ function QuotaGroupView({
   weeklyEstimates?: readonly WeeklyPoolEstimate[];
 }) {
   const { t: translate } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [paceHint, setPaceHint] = useState(false);
+  const colors = visual.colors;
   const t = (key: KnownWindow) => translate(`window.${key}`);
   // Two meters per row: the usual pair is weekly and 5-hour.
   const rows: Array<[QuotaBucket, QuotaBucket | null]> = [];
@@ -179,11 +182,28 @@ function QuotaGroupView({
     const pool = resolveWeeklyBucketPoolKey(group.name, bucket.id);
     return weeklyEstimates.find((item) => item.pool === pool) ?? null;
   };
+  const hasPace = group.buckets.some((bucket) => quotaPace(bucket, now) !== null);
   return (
     <View style={{ gap: space.sm }}>
-      <Text numberOfLines={1} style={{ ...font.overline, color: visual.colors.foregroundMuted }}>
-        {upper(group.name, locale)}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted, flexShrink: 1 }}>
+          {upper(group.name, locale)}
+        </Text>
+        {hasPace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={ti("quota.paceHint")}
+            onHoverIn={() => setPaceHint(true)}
+            onHoverOut={() => setPaceHint(false)}
+            onPress={() => setPaceHint((shown) => !shown)}
+            hitSlop={6}
+            style={{ padding: 2 }}
+          >
+            <Icon name="Info" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+      {hasPace && paceHint ? <Muted colors={colors} small>{ti("quota.paceHint")}</Muted> : null}
       {rows.map(([left, right]) => (
         <View key={left.id} style={{ flexDirection: "row", gap: compact ? space.lg : space.xl }}>
           <Meter visual={visual} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />
@@ -321,7 +341,6 @@ export const AccountCard = memo(function AccountCard({
   onAction(account: AccountSummary, action: CardAction): void;
 }) {
   const { t, locale } = useTranslation(messages);
-  const { t: ti } = useTranslation(insightsMessages);
   const colors = visual.colors;
   const isProfile = account.kind === "profile";
   const signedIn = account.status === "signed-in";
@@ -331,7 +350,6 @@ export const AccountCard = memo(function AccountCard({
   const systemEmail = !isProfile && account.status !== "signed-out" ? account.email : null;
   const justChecked = account.checkedAt !== null && now - Date.parse(account.checkedAt) < 45_000;
   const activeCooldowns = account.cooldowns.filter((item) => Date.parse(item.until) > now);
-  const hasPace = account.quota?.some((group) => group.buckets.some((bucket) => quotaPace(bucket, now) !== null)) ?? false;
   const isBusy = busy !== null;
   const triggerAction = (action: CardAction) => {
     if (!isBusy) onAction(account, action);
@@ -536,7 +554,6 @@ export const AccountCard = memo(function AccountCard({
                     weeklyEstimates={weeklyEstimates}
                   />
                 ))}
-                {hasPace ? <Muted colors={colors} small>{ti("quota.paceHint")}</Muted> : null}
               </View>
             )}
           </>
