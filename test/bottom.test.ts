@@ -12,16 +12,22 @@ import {
   contextCategoryKey,
   getContextStatus,
   normalizeContextBreakdown,
+  resolveContextPopoverSnapshot,
 } from "../client/bottom/contextLogic";
 import { computePopoverRect, isSheetLayout } from "../client/bottom/geometry";
 import {
   classifyCacheStatus,
   formatDurationCompact,
+  resolveSpeedPopoverSnapshot,
   speedVsAverage,
 } from "../client/bottom/speedLogic";
 import { focusConversationIdFromParams, openAccountsScreen } from "../client/bottom/navigation";
 import { upper } from "../client/format";
-import { ACCOUNTS_SCREEN_CONVERSATION_PARAM, type ContextUsage } from "../shared/contracts";
+import {
+  ACCOUNTS_SCREEN_CONVERSATION_PARAM,
+  type AgentTelemetry,
+  type ContextUsage,
+} from "../shared/contracts";
 import {
   sampleContextUsage,
   sampleContextUsageCompacted,
@@ -346,4 +352,152 @@ test("openAccountsScreen passes conversation param only for non-empty conversati
   assert.equal(focusConversationIdFromParams({}), null);
   assert.equal(focusConversationIdFromParams(undefined), null);
   assert.equal(focusConversationIdFromParams(null), null);
+});
+
+test("speed popover snapshot: uses telemetry exclusively when loaded and contextStore when null", () => {
+  // ContextStore still holds call N while telemetry already reflects call N+1.
+  const callN = sampleContextUsage;
+  const nextAt = callN.lastCall!.endAt + 40_000;
+  const telemetryCallN1: AgentTelemetry = {
+    ...sampleTelemetry,
+    updatedAt: new Date(nextAt + 12_000).toISOString(),
+    averages: { ...sampleTelemetry.averages, tps: 123.0, cacheHit: 0.91 },
+    session: { ...sampleTelemetry.session, requests: 40 },
+    recent: [
+      ...sampleTelemetry.recent.slice(1),
+      {
+        at: nextAt,
+        model: "gemini-4-neon",
+        label: "Gemini 4 Neon (High)",
+        input: 1_000,
+        cached: 19_000,
+        output: 1_704,
+        thinking: 900,
+        firstTokenSeconds: 1.5,
+        generationSeconds: 10.5,
+        tps: 142.0,
+        cacheHit: 0.95,
+      },
+    ],
+  };
+
+  const fromTelemetry = resolveSpeedPopoverSnapshot(callN, telemetryCallN1);
+  assert.equal(fromTelemetry.source, "telemetry");
+  assert.equal(fromTelemetry.heroTps, 142.0);
+  assert.deepEqual(fromTelemetry.delta, { direction: "above", pct: 15, tone: "success" });
+  assert.deepEqual(fromTelemetry.latestBreakdown, {
+    output: 1_704,
+    firstTokenSeconds: 1.5,
+    generationSeconds: 10.5,
+  });
+  assert.equal(fromTelemetry.lastCallEndAt, nextAt + (1.5 + 10.5) * 1000);
+  assert.equal(fromTelemetry.session?.requests, 40);
+  assert.equal(fromTelemetry.cacheHit, 0.91);
+  assert.equal(fromTelemetry.updatedAt, telemetryCallN1.updatedAt);
+  assert.equal(fromTelemetry.conversationId, telemetryCallN1.conversationId);
+
+  // Latest sample with null tps (0s total time) stays null rather than falling back to call N.
+  const nullTpsTelemetry: AgentTelemetry = {
+    ...telemetryCallN1,
+    recent: [
+      {
+        ...telemetryCallN1.recent[telemetryCallN1.recent.length - 1]!,
+        firstTokenSeconds: 0,
+        generationSeconds: 0,
+        tps: null,
+      },
+    ],
+  };
+  const fromNullTps = resolveSpeedPopoverSnapshot(callN, nullTpsTelemetry);
+  assert.equal(fromNullTps.source, "telemetry");
+  assert.equal(fromNullTps.heroTps, null);
+  assert.equal(fromNullTps.delta, null);
+
+  // Before telemetry loads (null), every field comes strictly from contextStore.
+  const fromUsage = resolveSpeedPopoverSnapshot(callN, null);
+  assert.equal(fromUsage.source, "usage");
+  assert.equal(fromUsage.heroTps, callN.lastCall!.tps);
+  assert.equal(fromUsage.lastCallEndAt, callN.lastCall!.endAt);
+  assert.equal(fromUsage.latestBreakdown, null);
+  assert.equal(fromUsage.delta, null);
+  assert.equal(fromUsage.recent, null);
+  assert.equal(fromUsage.averages, null);
+  assert.equal(fromUsage.session?.requests, callN.session!.requests);
+  assert.equal(fromUsage.updatedAt, callN.updatedAt);
+  assert.equal(fromUsage.conversationId, null);
+});
+
+test("context popover snapshot: uses telemetry compactedSinceLastCall at compaction boundaries", () => {
+  // Boundary A: contextStore still has compactedSinceLastCall=true while telemetry moved past compaction.
+  const postCompactionTelemetry: AgentTelemetry = {
+    ...sampleTelemetry,
+    updatedAt: "2026-12-10T19:33:00.000Z",
+    compactions: { count: 2, lastAt: Date.UTC(2026, 11, 10, 19, 32, 0), lastAfterRequests: 41 },
+    context: {
+      ...sampleTelemetry.context,
+      used: 460_000,
+      size: 512_000,
+      sizeSource: "limit",
+      compactedSinceLastCall: false,
+    },
+  };
+  const snapA = resolveContextPopoverSnapshot(sampleContextUsageCompacted, postCompactionTelemetry);
+  assert.equal(snapA.source, "telemetry");
+  assert.equal(snapA.compactedSinceLastCall, false);
+  assert.equal(snapA.used, 460_000);
+  assert.equal(snapA.size, 512_000);
+  assert.equal(snapA.sizeSource, "limit");
+  assert.equal(snapA.compactionsCount, 2);
+  assert.equal(snapA.updatedAt, postCompactionTelemetry.updatedAt);
+  const statusA = getContextStatus(snapA, "en-US");
+  assert.equal(statusA.nearCompaction, true);
+  assert.equal(statusA.compacted, false);
+
+  // Boundary B: contextStore still has near-limit compactedSinceLastCall=false while telemetry saw compaction.
+  const nearLimitUsage: ContextUsage = {
+    ...sampleContextUsage,
+    used: 460_000,
+    size: 512_000,
+    sizeSource: "limit",
+    compactedSinceLastCall: false,
+  };
+  const justCompactedTelemetry: AgentTelemetry = {
+    ...sampleTelemetry,
+    context: {
+      ...sampleTelemetry.context,
+      used: 480_000,
+      size: 512_000,
+      sizeSource: "limit",
+      compactedSinceLastCall: true,
+    },
+  };
+  const snapB = resolveContextPopoverSnapshot(nearLimitUsage, justCompactedTelemetry);
+  assert.equal(snapB.source, "telemetry");
+  assert.equal(snapB.compactedSinceLastCall, true);
+  const statusB = getContextStatus(snapB, "zh-CN");
+  assert.equal(statusB.nearCompaction, false);
+  assert.equal(statusB.compacted, true);
+  assert.equal(statusB.tone, "neutral");
+
+  // When telemetry is null, everything comes strictly from contextStore.
+  const snapUsage = resolveContextPopoverSnapshot(sampleContextUsageCompacted, null);
+  assert.equal(snapUsage.source, "usage");
+  assert.equal(snapUsage.compactedSinceLastCall, true);
+  assert.equal(snapUsage.used, sampleContextUsageCompacted.used);
+  assert.equal(snapUsage.size, sampleContextUsageCompacted.size);
+  assert.equal(snapUsage.sizeSource, sampleContextUsageCompacted.sizeSource);
+  assert.equal(snapUsage.updatedAt, sampleContextUsageCompacted.updatedAt);
+  assert.equal(snapUsage.conversationId, null);
+  assert.deepEqual(snapUsage.fallbackUsage, {
+    cached: sampleContextUsageCompacted.cached,
+    input: sampleContextUsageCompacted.input,
+    output: sampleContextUsageCompacted.output,
+  });
+});
+
+test("popover components: never mix telemetry and usage fields via nullish fallback", () => {
+  for (const name of ["ContextItem.tsx", "SpeedItem.tsx"]) {
+    const text = fs.readFileSync(path.resolve("client/bottom", name), "utf8");
+    assert.doesNotMatch(text, /\btelemetry\?\.[^\n]*\?\?/, `${name} must not mix telemetry and usage via ??`);
+  }
 });

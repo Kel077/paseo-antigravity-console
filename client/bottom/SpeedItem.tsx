@@ -34,7 +34,7 @@ import {
   classifyCacheStatus,
   formatDurationCompact,
   formatLatencySeconds,
-  speedVsAverage,
+  resolveSpeedPopoverSnapshot,
 } from "./speedLogic";
 
 const BRAND_MARK = { svg: antigravityBrandMark };
@@ -229,18 +229,23 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
   }
   const usage = contextStore.get(agentId);
   const lastCall = usage?.lastCall ?? null;
-  if (!data || data.hiddenUi.speed || !lastCall || lastCall.tps === null) {
+  if (!data || data.hiddenUi.speed || !usage || !lastCall || lastCall.tps === null) {
     return null;
   }
+  const triggerTps = lastCall.tps;
 
   const running = agentStatus === "running";
   const telemetry = telemetryQuery.data ?? null;
-  const recent = telemetry?.recent ?? [];
-  const latestSample = recent[recent.length - 1] ?? null;
-  const heroTps = lastCall.tps;
-  const avgTps = telemetry?.averages.tps ?? null;
-  const delta = speedVsAverage(heroTps, avgTps);
-  const session = telemetry?.session ?? usage?.session ?? null;
+  const snapshot = resolveSpeedPopoverSnapshot(usage, telemetry);
+  const recent = snapshot.recent ?? [];
+  const heroTps = snapshot.heroTps;
+  const delta = snapshot.delta;
+  const session = snapshot.session;
+  const averages = snapshot.averages;
+  const byModel = snapshot.byModel;
+  const time = snapshot.time;
+  const compactions = snapshot.compactions;
+  const subagents = snapshot.subagents;
 
   const currentAccountId = accountIdFromMetadata(composer.agent.metadata);
   const currentAccount = data.accounts.find((account) => account.id === currentAccountId);
@@ -254,28 +259,27 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
 
   const sessionPrompt = session ? session.input + session.cached : 0;
   const sessionTotalTokens = session ? sessionPrompt + session.output : 0;
-  const sessionCacheHit =
-    telemetry?.averages.cacheHit ??
-    (session && sessionPrompt > 0 ? session.cached / sessionPrompt : null);
+  const sessionCacheHit = snapshot.cacheHit;
 
-  const cacheStatus = classifyCacheStatus(lastCall.endAt, now);
+  const cacheStatus =
+    snapshot.lastCallEndAt !== null ? classifyCacheStatus(snapshot.lastCallEndAt, now) : null;
   const cacheTierLabel =
-    cacheStatus.tier === "warm"
+    cacheStatus?.tier === "warm"
       ? t("bottom.speed.cacheWarm")
-      : cacheStatus.tier === "cooling"
+      : cacheStatus?.tier === "cooling"
         ? t("bottom.speed.cacheCooling")
         : t("bottom.speed.cacheStale");
 
   const palette = resolveConsoleTheme("host", colors).seriesPalette;
-  const updatedAt = telemetry?.updatedAt ?? usage?.updatedAt ?? null;
-  const chartAvgTps = telemetry?.averages.recentTps ?? telemetry?.averages.tps ?? null;
+  const updatedAt = snapshot.updatedAt;
+  const chartAvgTps = averages ? (averages.recentTps ?? averages.tps) : null;
   const chartSummaryParts: string[] = [];
   if (chartAvgTps !== null) {
     chartSummaryParts.push(t("bottom.speed.chartAvg", { value: chartAvgTps.toFixed(1) }));
   }
-  if (telemetry?.averages.cacheHit !== null && telemetry?.averages.cacheHit !== undefined) {
+  if (averages?.cacheHit !== null && averages?.cacheHit !== undefined) {
     chartSummaryParts.push(
-      t("bottom.speed.chartCache", { pct: percent(telemetry.averages.cacheHit, locale) }),
+      t("bottom.speed.chartCache", { pct: percent(averages.cacheHit, locale) }),
     );
   }
 
@@ -284,8 +288,8 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
   const thinkingRatio = session && session.output > 0 ? thinkingTokens / session.output : 0;
   const responseRatio = session && session.output > 0 ? 1 - thinkingRatio : 0;
 
-  const modelSeconds = telemetry?.time.modelSeconds ?? null;
-  const toolSeconds = telemetry?.time.toolSeconds ?? null;
+  const modelSeconds = time ? time.modelSeconds : null;
+  const toolSeconds = time ? time.toolSeconds : null;
   const totalTimeSeconds =
     modelSeconds !== null && toolSeconds !== null ? modelSeconds + toolSeconds : null;
   const modelTimeRatio =
@@ -327,7 +331,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
               color: colors.foreground,
             }}
           >
-            {String(Math.round(heroTps))}
+            {String(Math.round(triggerTps))}
           </Text>
           <Text numberOfLines={1} style={{ ...font.small, color: colors.foregroundMuted }}>
             tok/s
@@ -420,7 +424,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen(telemetry?.conversationId);
+              observation?.openAccountsScreen(snapshot.conversationId);
             }}
           >
             <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
@@ -445,9 +449,11 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
               color: colors.foreground,
             }}
           >
-            {heroTps.toFixed(1)}
+            {heroTps !== null ? heroTps.toFixed(1) : "—"}
           </Text>
-          <Text style={{ ...font.body, color: colors.foregroundMuted }}>tok/s</Text>
+          {heroTps !== null ? (
+            <Text style={{ ...font.body, color: colors.foregroundMuted }}>tok/s</Text>
+          ) : null}
           <View style={{ flex: 1 }} />
           {delta ? (
             <Text
@@ -466,12 +472,12 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             </Text>
           ) : null}
         </View>
-        {latestSample ? (
+        {snapshot.latestBreakdown ? (
           <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
             {t("bottom.speed.latestBreakdown", {
-              output: integer(latestSample.output, locale),
-              ttft: formatLatencySeconds(latestSample.firstTokenSeconds, locale),
-              stream: formatLatencySeconds(latestSample.generationSeconds, locale),
+              output: integer(snapshot.latestBreakdown.output, locale),
+              ttft: formatLatencySeconds(snapshot.latestBreakdown.firstTokenSeconds, locale),
+              stream: formatLatencySeconds(snapshot.latestBreakdown.generationSeconds, locale),
             })}
           </Text>
         ) : null}
@@ -486,13 +492,13 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
         />
       ) : null}
 
-      {telemetryQuery.isLoading && !telemetry ? (
+      {telemetryQuery.isLoading && snapshot.source === "usage" ? (
         <View style={{ paddingVertical: space.md, alignItems: "center" }}>
           <ActivityIndicator size="small" color={colors.accent} />
         </View>
       ) : null}
 
-      {telemetry && recent.length > 0 ? (
+      {recent.length > 0 ? (
         <SpeedChart
           colors={colors}
           samples={recent}
@@ -503,29 +509,29 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
         />
       ) : null}
 
-      {telemetry ? (
+      {averages ? (
         <View style={{ flexDirection: "row", gap: space.sm }}>
           <StatTile
             colors={colors}
             label={upper(t("bottom.speed.tileAvg"), locale)}
-            value={telemetry.averages.tps !== null ? telemetry.averages.tps.toFixed(1) : "—"}
-            unit={telemetry.averages.tps !== null ? "tok/s" : undefined}
+            value={averages.tps !== null ? averages.tps.toFixed(1) : "—"}
+            unit={averages.tps !== null ? "tok/s" : undefined}
           />
           <StatTile
             colors={colors}
             label={upper(t("bottom.speed.tilePeak"), locale)}
-            value={telemetry.averages.peakTps !== null ? telemetry.averages.peakTps.toFixed(1) : "—"}
-            unit={telemetry.averages.peakTps !== null ? "tok/s" : undefined}
+            value={averages.peakTps !== null ? averages.peakTps.toFixed(1) : "—"}
+            unit={averages.peakTps !== null ? "tok/s" : undefined}
           />
           <StatTile
             colors={colors}
             label={upper(t("bottom.speed.tileTtft"), locale)}
             value={
-              telemetry.averages.firstTokenSeconds !== null
-                ? telemetry.averages.firstTokenSeconds.toFixed(1)
+              averages.firstTokenSeconds !== null
+                ? averages.firstTokenSeconds.toFixed(1)
                 : "—"
             }
-            unit={telemetry.averages.firstTokenSeconds !== null ? t("bottom.speed.ttftUnit") : undefined}
+            unit={averages.firstTokenSeconds !== null ? t("bottom.speed.ttftUnit") : undefined}
           />
         </View>
       ) : null}
@@ -563,33 +569,35 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             share={accountMeta}
             value={session.pricedRequests > 0 ? usd(session.cost, locale) : "—"}
           />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text style={{ ...font.small, color: colors.foreground, flexShrink: 0 }}>
-              {t("bottom.speed.cacheStatus")}
-            </Text>
-            <Text
-              style={{
-                ...font.caption,
-                ...tabular,
-                color: colors.foregroundMuted,
-                flex: 1,
-                minWidth: 0,
-                flexShrink: 1,
-                textAlign: "right",
-              }}
-            >
-              {t("bottom.speed.cacheAgeEst", {
-                time: formatDurationCompact(cacheStatus.ageSeconds, locale),
-              })}
-            </Text>
-            <View style={{ flexShrink: 0 }}>
-              <Badge colors={colors} tone={cacheStatus.tone} label={cacheTierLabel} />
+          {cacheStatus ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={{ ...font.small, color: colors.foreground, flexShrink: 0 }}>
+                {t("bottom.speed.cacheStatus")}
+              </Text>
+              <Text
+                style={{
+                  ...font.caption,
+                  ...tabular,
+                  color: colors.foregroundMuted,
+                  flex: 1,
+                  minWidth: 0,
+                  flexShrink: 1,
+                  textAlign: "right",
+                }}
+              >
+                {t("bottom.speed.cacheAgeEst", {
+                  time: formatDurationCompact(cacheStatus.ageSeconds, locale),
+                })}
+              </Text>
+              <View style={{ flexShrink: 0 }}>
+                <Badge colors={colors} tone={cacheStatus.tone} label={cacheTierLabel} />
+              </View>
             </View>
-          </View>
+          ) : null}
         </View>
       ) : null}
 
-      {telemetry ? (
+      {snapshot.source === "telemetry" && session && compactions && time ? (
         <View style={{ gap: space.sm }}>
           <Pressable
             accessibilityRole="button"
@@ -637,7 +645,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                 <MetricRow
                   colors={colors}
                   label={t("context.input")}
-                  value={tokens(telemetry.session.input)}
+                  value={tokens(session.input)}
                 />
                 <MetricRow
                   colors={colors}
@@ -647,22 +655,22 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                       ? t("bottom.speed.cacheHitPct", { pct: percent(sessionCacheHit, locale) })
                       : null
                   }
-                  value={tokens(telemetry.session.cached)}
+                  value={tokens(session.cached)}
                 />
                 <MetricRow
                   colors={colors}
                   label={t("context.output")}
                   share={
-                    telemetry.session.output > 0
+                    session.output > 0
                       ? t("bottom.speed.outputSplit", {
                           thinking: tokens(thinkingTokens),
                           response: tokens(responseTokens),
                         })
                       : null
                   }
-                  value={tokens(telemetry.session.output)}
+                  value={tokens(session.output)}
                 />
-                {telemetry.session.output > 0 ? (
+                {session.output > 0 ? (
                   <>
                     <View
                       style={{
@@ -743,39 +751,39 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                   colors={colors}
                   label={t("stats.requests")}
                   share={
-                    telemetry.session.errors > 0 || telemetry.session.retries > 0
+                    session.errors > 0 || session.retries > 0
                       ? t("bottom.speed.errorsAndRetries", {
-                          errors: integer(telemetry.session.errors, locale),
-                          retries: integer(telemetry.session.retries, locale),
+                          errors: integer(session.errors, locale),
+                          retries: integer(session.retries, locale),
                         })
                       : null
                   }
-                  value={integer(telemetry.session.requests, locale)}
+                  value={integer(session.requests, locale)}
                 />
                 <MetricRow
                   colors={colors}
                   label={t("bottom.speed.toolSteps")}
-                  value={integer(telemetry.time.toolSteps, locale)}
+                  value={integer(time.toolSteps, locale)}
                 />
                 <MetricRow
                   colors={colors}
                   label={t("bottom.speed.compactions")}
                   share={
-                    telemetry.compactions.lastAfterRequests !== null
+                    compactions.lastAfterRequests !== null
                       ? t("bottom.context.afterCalls", {
-                          count: telemetry.compactions.lastAfterRequests,
+                          count: compactions.lastAfterRequests,
                         })
                       : null
                   }
                   value={t("bottom.speed.callsCount", {
-                    count: telemetry.compactions.count,
+                    count: compactions.count,
                   })}
                 />
               </View>
 
               {/* By model */}
-              {telemetry.byModel.length > 0 ||
-              (telemetry.subagents !== null && telemetry.subagents.conversations > 0) ? (
+              {(byModel && byModel.length > 0) ||
+              (subagents !== null && subagents.conversations > 0) ? (
                 <View
                   style={{
                     borderWidth: 1,
@@ -790,7 +798,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                   <Text style={{ ...font.overline, color: colors.foregroundMuted }}>
                     {upper(t("stats.models"), locale)}
                   </Text>
-                  {telemetry.byModel.map((item, index) => (
+                  {(byModel ?? []).map((item, index) => (
                     <MetricRow
                       key={`${item.model ?? "unknown"}:${item.label}`}
                       colors={colors}
@@ -803,21 +811,21 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                       value={item.pricedRequests > 0 ? usd(item.cost, locale) : tokens(item.tokens)}
                     />
                   ))}
-                  {telemetry.subagents !== null && telemetry.subagents.conversations > 0 ? (
+                  {subagents !== null && subagents.conversations > 0 ? (
                     <MetricRow
                       colors={colors}
                       allowLabelWrap
-                      dotColor={palette[telemetry.byModel.length % palette.length]}
+                      dotColor={palette[(byModel?.length ?? 0) % palette.length]}
                       label={t("bottom.speed.subagentsRow", {
-                        count: telemetry.subagents.conversations,
+                        count: subagents.conversations,
                       })}
                       share={t("bottom.speed.callsCount", {
-                        count: telemetry.subagents.requests,
+                        count: subagents.requests,
                       })}
                       value={
-                        telemetry.subagents.pricedRequests > 0
-                          ? usd(telemetry.subagents.cost, locale)
-                          : tokens(telemetry.subagents.tokens)
+                        subagents.pricedRequests > 0
+                          ? usd(subagents.cost, locale)
+                          : tokens(subagents.tokens)
                       }
                     />
                   ) : null}
@@ -843,7 +851,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                   colors={colors}
                   label={t("bottom.speed.timeModel")}
                   share={modelTimeRatio !== null ? percent(modelTimeRatio, locale) : null}
-                  value={formatDurationCompact(telemetry.time.modelSeconds, locale)}
+                  value={formatDurationCompact(time.modelSeconds, locale)}
                 />
                 {toolSeconds !== null ? (
                   <>

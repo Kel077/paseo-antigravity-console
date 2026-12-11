@@ -1,4 +1,4 @@
-import type { ContextCategory, ContextUsage } from "../../shared/contracts";
+import type { AgentTelemetry, ContextCategory, ContextUsage } from "../../shared/contracts";
 import { percent, tokens } from "../format";
 
 export type ContextTone = "neutral" | "accent" | "warning" | "danger";
@@ -22,7 +22,10 @@ export interface ContextStatusSummary {
   pctText: string | null;
 }
 
-export function getContextStatus(usage: ContextUsage, locale: string): ContextStatusSummary {
+export function getContextStatus(
+  usage: Pick<ContextUsage, "used" | "size" | "sizeSource" | "compactedSinceLastCall">,
+  locale: string,
+): ContextStatusSummary {
   const fraction = usage.size ? usage.used / usage.size : null;
   const compacted = usage.compactedSinceLastCall;
   // While compactedSinceLastCall is true, `used` still reflects the pre-compaction size until the
@@ -40,6 +43,58 @@ export function getContextStatus(usage: ContextUsage, locale: string): ContextSt
     compacted,
     usedText: tokens(usage.used),
     pctText: fraction !== null ? percent(fraction, locale) : null,
+  };
+}
+
+export interface ContextPopoverSnapshot {
+  source: "telemetry" | "usage";
+  used: number;
+  size: number | null;
+  sizeSource: ContextUsage["sizeSource"];
+  compactedSinceLastCall: boolean;
+  breakdown: readonly ContextCategory[] | null;
+  compactionsCount: number;
+  lastAfterRequests: number | null;
+  modelLabel: string | null;
+  updatedAt: string | null;
+  conversationId: string | null;
+  fallbackUsage: { cached: number; input: number; output: number } | null;
+}
+
+/** Picks one coherent snapshot for the context popover: telemetry once loaded, else contextStore. */
+export function resolveContextPopoverSnapshot(
+  usage: ContextUsage,
+  telemetry: AgentTelemetry | null,
+): ContextPopoverSnapshot {
+  if (telemetry) {
+    return {
+      source: "telemetry",
+      used: telemetry.context.used,
+      size: telemetry.context.size,
+      sizeSource: telemetry.context.sizeSource,
+      compactedSinceLastCall: telemetry.context.compactedSinceLastCall,
+      breakdown: telemetry.context.breakdown,
+      compactionsCount: telemetry.compactions.count,
+      lastAfterRequests: telemetry.compactions.lastAfterRequests,
+      modelLabel: telemetry.byModel[0]?.label ?? null,
+      updatedAt: telemetry.updatedAt,
+      conversationId: telemetry.conversationId,
+      fallbackUsage: null,
+    };
+  }
+  return {
+    source: "usage",
+    used: usage.used,
+    size: usage.size,
+    sizeSource: usage.sizeSource,
+    compactedSinceLastCall: usage.compactedSinceLastCall,
+    breakdown: null,
+    compactionsCount: usage.session?.compactions ?? 0,
+    lastAfterRequests: null,
+    modelLabel: usage.model,
+    updatedAt: usage.updatedAt,
+    conversationId: null,
+    fallbackUsage: { cached: usage.cached, input: usage.input, output: usage.output },
   };
 }
 
