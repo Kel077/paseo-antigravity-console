@@ -223,18 +223,18 @@ test("request flags: every fixture flag maps to its label and tone", () => {
   ]);
   assert.deepEqual(
     descriptors.map((descriptor) => requestFlagText(descriptor, translate)),
-    ["Model changed", "Compaction", "Cache drop · 71s gap", "Retried ×2", "Error"],
+    ["Model switched", "Compaction", "Cache hit drop · 71s gap", "Retried ×2", "Error"],
   );
   assert.deepEqual(
     descriptors.map((descriptor) => requestFlagTone(descriptor.flag)),
     ["warning", "accent", "warning", "neutral", "danger"],
   );
-  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: null }, translate), "Cache drop");
+  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: null }, translate), "Cache hit drop");
 
   const zh = translator(loadLocale("zh-CN")) as unknown as InsightsTranslate;
   assert.equal(requestFlagText({ flag: "retried", retries: 2 }, zh), "重试 ×2");
-  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: 41.4 }, zh), "掉缓存 · 间隔 41 秒");
-  assert.equal(requestFlagText({ flag: "model-changed" }, zh), "模型变化");
+  assert.equal(requestFlagText({ flag: "cache-drop", gapSeconds: 41.4 }, zh), "缓存命中下降 · 间隔 41 秒");
+  assert.equal(requestFlagText({ flag: "model-changed" }, zh), "模型切换");
 });
 
 test("insights locales: en and zh-CN define the same keys", () => {
