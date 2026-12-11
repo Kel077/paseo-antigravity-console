@@ -1143,10 +1143,10 @@ const ModelHealthCard = memo(function ModelHealthCard({
     { key: "requests", label: t("model.col.requests"), width: 60, align: "right" },
     { key: "success", label: t("model.col.success"), width: 68, align: "right" },
     { key: "retries", label: t("model.col.retries"), width: 52, align: "right" },
-    { key: "firstToken", label: t("model.col.firstToken"), width: 78, align: "right" },
+    { key: "firstToken", label: t("model.col.firstToken"), width: 96, align: "right" },
     { key: "speed", label: t("model.col.speed"), width: 68, align: "right" },
     { key: "cache", label: t("model.col.cache"), width: 60, align: "right" },
-    { key: "status", label: t("model.col.status"), width: 132, align: "left" },
+    { key: "status", label: t("model.col.status"), width: 96, align: "left" },
   ];
   const cellsOf = (health: ModelHealth): Record<HealthColumnKey, string> => ({
     requests: integer(health.requests, locale),
@@ -1168,7 +1168,7 @@ const ModelHealthCard = memo(function ModelHealthCard({
           style={{
             flexDirection: "row",
             alignItems: "flex-end",
-            columnGap: space.xs,
+            columnGap: space.md,
             paddingHorizontal: space.sm,
             marginHorizontal: -space.sm,
             paddingBottom: space.sm,
@@ -1202,7 +1202,7 @@ const ModelHealthCard = memo(function ModelHealthCard({
                 minHeight: wide ? 40 : undefined,
                 flexDirection: wide ? "row" : "column",
                 alignItems: wide ? "center" : "stretch",
-                gap: space.xs,
+                gap: wide ? space.md : space.xs,
                 borderTopWidth: index === 0 ? 0 : 1,
                 borderTopColor: colors.border,
               }}
@@ -2703,7 +2703,7 @@ export const UsageSection = memo(function UsageSection({
                   onSelectModel={setSelectedModel}
                   onEditPricing={handleEditPricing}
                 />
-                <ModelHealthCard visual={visual} models={stats.models} locale={locale} wide={width >= 680} />
+                <ModelHealthCard visual={visual} models={stats.models} locale={locale} wide={width >= 720} />
               </>
             ) : null}
             {stats.topConversations.length > 0 ? (
