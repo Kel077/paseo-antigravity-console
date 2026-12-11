@@ -136,7 +136,7 @@ test("model health: ratios use timed requests, non-compaction output and zero-sa
   assert.equal(health.successRate, 1 - 31 / 1_420);
   assert.equal(health.retries, 41);
   assert.equal(health.firstTokenSeconds, 6_624 / 1_380);
-  assert.equal(health.tps, (920_000 - 345_000) / 10_100);
+  assert.equal(health.tps, (920_000 - 345_000) / (6_624 + 10_100));
   assert.equal(health.cacheHit, 15_200_000 / (3_100_000 + 15_200_000));
   assert.equal(health.state, "healthy");
 
@@ -158,8 +158,8 @@ test("model health: ratios use timed requests, non-compaction output and zero-sa
   assert.equal(empty.state, "low-sample");
 
   assert.equal(modelHealth(totals({ requests: 20, timedRequests: 0, firstTokenSeconds: 0 })).firstTokenSeconds, null);
-  assert.equal(modelHealth(totals({ generationSeconds: 0 })).tps, null);
-  assert.equal(modelHealth(totals({ output: 1_000, compactionOutput: 400, generationSeconds: 10 })).tps, 60);
+  assert.equal(modelHealth(totals({ generationSeconds: 0 })).tps, 50);
+  assert.equal(modelHealth(totals({ output: 1_000, compactionOutput: 400, generationSeconds: 10 })).tps, 20);
 });
 
 test("model health: four states and their exact boundaries", () => {
@@ -171,11 +171,41 @@ test("model health: four states and their exact boundaries", () => {
   assert.equal(modelHealth(totals({ requests: 20, timedRequests: 20, errors: 2, retries: 10 })).state, "errors");
 });
 
-test("request rows: speed and cache hit are null when their denominator is zero", () => {
+test("speed: first token plus streaming time covers sub-second streaming", () => {
+  const output = 11_333;
+  const firstTokenSeconds = 61.8;
+  const generationSeconds = 0.3;
+  const expected = output / 62.1;
+
+  const rowSpeed = requestTps({ output, firstTokenSeconds, generationSeconds });
+  assert.ok(rowSpeed !== null && Math.abs(rowSpeed - expected) < 1e-9);
+
+  const aggregate = modelHealth(
+    totals({ requests: 20, timedRequests: 20, output, firstTokenSeconds, generationSeconds, compactionOutput: 0 }),
+  );
+  assert.ok(aggregate.tps !== null && Math.abs(aggregate.tps - expected) < 1e-9);
+
+  // Streaming time alone can be 0 while first-token time still gives the call a speed.
+  assert.equal(requestTps({ output: 10, firstTokenSeconds: 5, generationSeconds: 0 }), 2);
+  assert.equal(modelHealth(totals({ output: 10, firstTokenSeconds: 5, generationSeconds: 0 })).tps, 2);
+
+  // Only a zero total time has no speed.
+  assert.equal(requestTps({ output: 10, firstTokenSeconds: 0, generationSeconds: 0 }), null);
+  assert.equal(modelHealth(totals({ output: 10, firstTokenSeconds: 0, generationSeconds: 0 })).tps, null);
+
+  // Aggregates subtract compaction output before dividing.
+  assert.equal(
+    modelHealth(totals({ output: 1_000, compactionOutput: 400, firstTokenSeconds: 20, generationSeconds: 10 })).tps,
+    20,
+  );
+});
+
+test("request rows: speed uses both timings; cache hit is zero-safe", () => {
   const row = sampleRequestRows[0]!;
-  assert.equal(requestTps(row), row.output / row.generationSeconds!);
-  assert.equal(requestTps({ output: 10, generationSeconds: 0 }), null);
-  assert.equal(requestTps({ output: 10, generationSeconds: null }), null);
+  assert.equal(requestTps(row), row.output / (row.firstTokenSeconds! + row.generationSeconds!));
+  assert.equal(requestTps({ output: 10, firstTokenSeconds: 5, generationSeconds: 0 }), 2);
+  assert.equal(requestTps({ output: 10, firstTokenSeconds: 5, generationSeconds: null }), null);
+  assert.equal(requestTps({ output: 10, firstTokenSeconds: null, generationSeconds: 5 }), null);
   assert.equal(requestCacheHit(row), row.cached / (row.input + row.cached));
   assert.equal(requestCacheHit({ input: 0, cached: 0 }), null);
   assert.equal(requestCacheHit({ input: 0, cached: 10 }), 1);
