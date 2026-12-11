@@ -45,7 +45,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
   const fetchTelemetry = useRpc(agentTelemetryRpc);
   const telemetryQuery = useQuery({
     queryKey: ["antigravity-accounts", "telemetry", agentId],
-    queryFn: () => fetchTelemetry({ agentId: agentId! }),
+    queryFn: () => (agentId ? fetchTelemetry({ agentId }) : Promise.resolve(null)),
     enabled: open && Boolean(agentId),
     refetchInterval: open ? 5000 : false,
   });
