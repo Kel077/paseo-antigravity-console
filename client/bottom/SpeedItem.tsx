@@ -58,7 +58,7 @@ function StatTile({
         borderWidth: 1,
         borderColor: colors.border,
         borderRadius: radius.md,
-        paddingHorizontal: 10,
+        paddingHorizontal: 8,
         paddingVertical: 8,
         gap: 2,
       }}
@@ -66,15 +66,35 @@ function StatTile({
       <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted }}>
         {label}
       </Text>
-      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 3 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "baseline",
+          gap: 3,
+        }}
+      >
         <Text
-          numberOfLines={1}
-          style={{ fontSize: 16, lineHeight: 20, fontWeight: "600", ...tabular, color: colors.foreground }}
+          style={{
+            fontSize: 16,
+            lineHeight: 20,
+            fontWeight: "600",
+            flexShrink: 0,
+            ...tabular,
+            color: colors.foreground,
+          }}
         >
           {value}
         </Text>
         {unit ? (
-          <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              fontSize: 11,
+              lineHeight: 14,
+              flexShrink: 1,
+              color: colors.foregroundMuted,
+            }}
+          >
             {unit}
           </Text>
         ) : null}
@@ -90,6 +110,7 @@ function MetricRow({
   value,
   dotColor,
   badge,
+  allowLabelWrap = false,
 }: {
   colors: PluginComposerItemProps["theme"]["colors"];
   label: string;
@@ -97,14 +118,27 @@ function MetricRow({
   value: string;
   dotColor?: string;
   badge?: string | null;
+  allowLabelWrap?: boolean;
 }) {
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View
+        style={
+          allowLabelWrap
+            ? { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }
+            : { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 }
+        }
+      >
         {dotColor ? (
-          <View style={{ width: 8, height: 8, borderRadius: 2, backgroundColor: dotColor }} />
+          <View style={{ width: 8, height: 8, borderRadius: 2, flexShrink: 0, backgroundColor: dotColor }} />
         ) : null}
-        <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
+        <Text
+          style={
+            allowLabelWrap
+              ? { ...font.small, color: colors.foreground, flexShrink: 1 }
+              : { ...font.small, color: colors.foreground, flexShrink: 0 }
+          }
+        >
           {label}
         </Text>
         {badge ? (
@@ -113,6 +147,7 @@ function MetricRow({
               paddingHorizontal: 6,
               paddingVertical: 1,
               borderRadius: radius.sm,
+              flexShrink: 0,
               backgroundColor: tint(colors.foreground, 0.07),
             }}
           >
@@ -123,18 +158,34 @@ function MetricRow({
         ) : null}
       </View>
       {share ? (
-        <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+        <Text
+          style={
+            allowLabelWrap
+              ? { ...font.caption, ...tabular, color: colors.foregroundMuted, flexShrink: 0 }
+              : {
+                  ...font.caption,
+                  ...tabular,
+                  color: colors.foregroundMuted,
+                  flex: 1,
+                  minWidth: 0,
+                  flexShrink: 1,
+                  textAlign: "right",
+                }
+          }
+        >
           {share}
         </Text>
-      ) : null}
+      ) : allowLabelWrap ? null : (
+        <View style={{ flex: 1 }} />
+      )}
       <Text
-        numberOfLines={1}
         style={{
           ...font.small,
           ...tabular,
           fontWeight: "500",
           color: colors.foreground,
-          minWidth: 64,
+          minWidth: 52,
+          flexShrink: 0,
           textAlign: "right",
         }}
       >
@@ -297,10 +348,10 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
           }}
         >
           <Icon icon={BRAND_MARK} size={18} color={colors.foreground} />
-          <Text style={{ ...font.heading, color: colors.foreground }}>
+          <Text style={{ ...font.heading, color: colors.foreground, flexShrink: 0 }}>
             {t("bottom.speed.title")}
           </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1, minWidth: 0 }}>
             {running ? (
               <View
                 style={{
@@ -311,7 +362,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                 }}
               />
             ) : null}
-            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+            <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
               {running ? t("bottom.speed.generating") : t("bottom.speed.idle")}
             </Text>
           </View>
@@ -325,6 +376,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
               flexDirection: "row",
               alignItems: "center",
               gap: 3,
+              flexShrink: 0,
               paddingHorizontal: 9,
               paddingVertical: 4,
               borderRadius: radius.md,
@@ -355,19 +407,23 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             backgroundColor: tint(colors.foreground, 0.025),
           }}
         >
-          <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>
+          <Text
+            numberOfLines={2}
+            style={{ ...font.caption, color: colors.foregroundMuted, flex: 1, minWidth: 0 }}
+          >
             {updatedAt
               ? `${t("bottom.speed.footerNote")} · ${relative(updatedAt, now, locale)}`
               : t("bottom.speed.footerNote")}
           </Text>
           <Pressable
             accessibilityRole="button"
+            style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
-              observation?.openAccountsScreen();
+              observation?.openAccountsScreen(telemetry?.conversationId);
             }}
           >
-            <Text style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
+            <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.accent }}>
               {t("bottom.conversationBill")}
             </Text>
           </Pressable>
@@ -507,16 +563,28 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
             share={accountMeta}
             value={session.pricedRequests > 0 ? usd(session.cost, locale) : "—"}
           />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text style={{ ...font.small, color: colors.foreground, flex: 1 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text style={{ ...font.small, color: colors.foreground, flexShrink: 0 }}>
               {t("bottom.speed.cacheStatus")}
             </Text>
-            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+            <Text
+              style={{
+                ...font.caption,
+                ...tabular,
+                color: colors.foregroundMuted,
+                flex: 1,
+                minWidth: 0,
+                flexShrink: 1,
+                textAlign: "right",
+              }}
+            >
               {t("bottom.speed.cacheAgeEst", {
                 time: formatDurationCompact(cacheStatus.ageSeconds, locale),
               })}
             </Text>
-            <Badge colors={colors} tone={cacheStatus.tone} label={cacheTierLabel} />
+            <View style={{ flexShrink: 0 }}>
+              <Badge colors={colors} tone={cacheStatus.tone} label={cacheTierLabel} />
+            </View>
           </View>
         </View>
       ) : null}
@@ -726,6 +794,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                     <MetricRow
                       key={`${item.model ?? "unknown"}:${item.label}`}
                       colors={colors}
+                      allowLabelWrap
                       dotColor={palette[index % palette.length]}
                       label={item.label}
                       share={t("bottom.speed.callsCount", {
@@ -737,6 +806,7 @@ export function AgentSpeedItem({ theme, layout }: PluginComposerItemProps) {
                   {telemetry.subagents !== null && telemetry.subagents.conversations > 0 ? (
                     <MetricRow
                       colors={colors}
+                      allowLabelWrap
                       dotColor={palette[telemetry.byModel.length % palette.length]}
                       label={t("bottom.speed.subagentsRow", {
                         count: telemetry.subagents.conversations,

@@ -89,6 +89,7 @@ export const sampleTelemetry: AgentTelemetry = {
     used: 231_957,
     size: 512_000,
     sizeSource: "limit",
+    compactedSinceLastCall: false,
     breakdown: [
       { label: "Chat Messages", tokens: 203_782, children: [{ label: "0: USER_INPUT", tokens: 687 }, { label: "3: GENERIC", tokens: 15_444 }] },
       { label: "Tools", tokens: 8_583, children: [{ label: "run_command", tokens: 691 }, { label: "update_steps", tokens: 778 }] },
@@ -116,7 +117,7 @@ export const sampleTelemetryEmpty: AgentTelemetry = {
   },
   byModel: [],
   time: { modelSeconds: 0, toolSeconds: null, toolSteps: 0 },
-  context: { used: 0, size: null, sizeSource: null, breakdown: null },
+  context: { used: 0, size: null, sizeSource: null, breakdown: null, compactedSinceLastCall: false },
   compactions: { count: 0, lastAt: null, lastAfterRequests: null },
   subagents: null,
 };

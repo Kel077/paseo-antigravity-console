@@ -20,13 +20,14 @@ import type { ConsoleVisualTheme } from "./consoleThemes";
 import { approxUsd, buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
 import { insightsMessages } from "./insightsMessages";
+import { shouldOpenFocusConversation } from "./insights/focusConversation";
 import { modelHealth, type ModelHealth, type ModelHealthState } from "./insights/modelHealth";
 import { requestFlagDescriptors, requestFlagText, requestFlagTone, type InsightsTranslate } from "./insights/requestFlags";
-import { requestCacheHit, requestTps } from "./insights/requestRows";
+import { requestCacheHit, requestTps, speedTps } from "./insights/requestRows";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
-import { font, mono, radius, remainingTone, space, tabular, tint, type Colors, type Tone } from "./theme";
+import { font, radius, remainingTone, space, tabular, tint, type Colors, type Tone } from "./theme";
 import { Badge, Button, Callout, ConsoleBar, ConsoleCard, ConsoleSectionHeader, consoleShadow, Divider, Muted } from "./ui";
 
 type PressState = { pressed: boolean; hovered?: boolean };
@@ -59,7 +60,8 @@ function derive(totals: UsageTotals) {
     costPerRequest: totals.pricedRequests > 0 ? totals.cost / totals.pricedRequests : null,
     prompt,
     totalTokens: prompt + totals.output,
-    tps: totals.generationSeconds > 0 ? (totals.output - totals.compactionOutput) / totals.generationSeconds : null,
+    // Speed is output over first-token plus streaming time; see speedTps and shared/contracts.ts.
+    tps: speedTps(totals.output, totals.firstTokenSeconds, totals.generationSeconds, totals.compactionOutput),
     cacheRate: prompt > 0 ? totals.cached / prompt : null,
     firstToken: totals.timedRequests > 0 ? totals.firstTokenSeconds / totals.timedRequests : null,
     context: totals.requests > 0 ? prompt / totals.requests : null,
@@ -1138,13 +1140,13 @@ const ModelHealthCard = memo(function ModelHealthCard({
   const { t } = useTranslation(insightsMessages);
   const { colors } = visual;
   const columns: ReadonlyArray<{ key: HealthColumnKey; label: string; width: number; align: "left" | "right" }> = [
-    { key: "requests", label: t("model.col.requests"), width: 64, align: "right" },
-    { key: "success", label: t("model.col.success"), width: 72, align: "right" },
-    { key: "retries", label: t("model.col.retries"), width: 56, align: "right" },
-    { key: "firstToken", label: t("model.col.firstToken"), width: 84, align: "right" },
-    { key: "speed", label: t("model.col.speed"), width: 72, align: "right" },
-    { key: "cache", label: t("model.col.cache"), width: 64, align: "right" },
-    { key: "status", label: t("model.col.status"), width: 92, align: "left" },
+    { key: "requests", label: t("model.col.requests"), width: 60, align: "right" },
+    { key: "success", label: t("model.col.success"), width: 68, align: "right" },
+    { key: "retries", label: t("model.col.retries"), width: 52, align: "right" },
+    { key: "firstToken", label: t("model.col.firstToken"), width: 96, align: "right" },
+    { key: "speed", label: t("model.col.speed"), width: 68, align: "right" },
+    { key: "cache", label: t("model.col.cache"), width: 60, align: "right" },
+    { key: "status", label: t("model.col.status"), width: 96, align: "left" },
   ];
   const cellsOf = (health: ModelHealth): Record<HealthColumnKey, string> => ({
     requests: integer(health.requests, locale),
@@ -1166,6 +1168,7 @@ const ModelHealthCard = memo(function ModelHealthCard({
           style={{
             flexDirection: "row",
             alignItems: "flex-end",
+            columnGap: space.md,
             paddingHorizontal: space.sm,
             marginHorizontal: -space.sm,
             paddingBottom: space.sm,
@@ -1199,7 +1202,7 @@ const ModelHealthCard = memo(function ModelHealthCard({
                 minHeight: wide ? 40 : undefined,
                 flexDirection: wide ? "row" : "column",
                 alignItems: wide ? "center" : "stretch",
-                gap: wide ? 0 : space.xs,
+                gap: wide ? space.md : space.xs,
                 borderTopWidth: index === 0 ? 0 : 1,
                 borderTopColor: colors.border,
               }}
@@ -1215,7 +1218,12 @@ const ModelHealthCard = memo(function ModelHealthCard({
                   {columns.map((column) =>
                     column.key === "status" ? (
                       <View key={column.key} style={{ width: column.width, alignItems: "flex-start" }}>
-                        <Badge colors={colors} tone={healthTone(health.state)} label={cells.status} />
+                        <Badge
+                          colors={colors}
+                          tone={healthTone(health.state)}
+                          label={cells.status}
+                          maxWidth={column.width}
+                        />
                       </View>
                     ) : (
                       <Text
@@ -1236,7 +1244,7 @@ const ModelHealthCard = memo(function ModelHealthCard({
                       {model.label}
                     </Text>
                     <View style={{ flex: 1 }} />
-                    <Badge colors={colors} tone={healthTone(health.state)} label={cells.status} />
+                    <Badge colors={colors} tone={healthTone(health.state)} label={cells.status} maxWidth={160} />
                   </View>
                   <Muted colors={colors} small>
                     {[
@@ -1540,11 +1548,23 @@ const AccountTable = memo(function AccountTable({
 
 type TopConvSort = "cost" | "tokens" | "requests";
 
-function RequestFlagBadges({ colors, row, t }: { colors: Colors; row: ConversationRequestRow; t: InsightsTranslate }) {
+function RequestFlagBadges({
+  colors,
+  row,
+  t,
+  label,
+}: {
+  colors: Colors;
+  row: ConversationRequestRow;
+  t: InsightsTranslate;
+  /** Optional visible label, used by the stacked card layout. */
+  label?: string;
+}) {
   const descriptors = requestFlagDescriptors(row);
   if (descriptors.length === 0) return null;
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
+      {label ? <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{label}</Text> : null}
       {descriptors.map((descriptor, index) => (
         <Badge
           key={`${descriptor.flag}-${index}`}
@@ -1580,6 +1600,7 @@ function ConversationAuditDialog({
   const readDetail = useRpc(conversationUsageDetailRpc);
   const [showAll, setShowAll] = useState(false);
   const [contentWidth, setContentWidth] = useState(0);
+  const [noteVisible, setNoteVisible] = useState(false);
   const query = useQuery({
     queryKey: ["antigravity-accounts", "stats", "email", "conversation-detail", conversationId, accountId, range, model],
     queryFn: () => readDetail({ conversationId, range, accountId: accountId ?? undefined, model: model ?? undefined }),
@@ -1609,6 +1630,14 @@ function ConversationAuditDialog({
     row.firstTokenSeconds === null ? "—" : `${row.firstTokenSeconds.toFixed(1)}s`;
   const costText = (row: ConversationRequestRow) =>
     row.priced && row.cost !== null ? usd(row.cost, locale) : t("pricing.unpriced");
+  const auditHeader = (label: string, width: number, align: "left" | "right" = "right") => (
+    <Text style={{ ...font.caption, color: colors.foregroundMuted, width, textAlign: align }}>{label}</Text>
+  );
+  const auditCell = (text: string, width: number, color = colors.foreground, align: "left" | "right" = "right") => (
+    <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color, width, textAlign: align }}>
+      {text}
+    </Text>
+  );
 
   return (
     <Modal open title={t("stats.auditTitle", { title })} onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -1648,7 +1677,29 @@ function ConversationAuditDialog({
                   label={t("stats.auditUnpricedCount", { count: detail.unpricedRequests })}
                 />
               ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={ti("request.note")}
+                onHoverIn={() => setNoteVisible(true)}
+                onHoverOut={() => setNoteVisible(false)}
+                onPress={() => setNoteVisible((shown) => !shown)}
+                hitSlop={6}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  height: 22,
+                  paddingHorizontal: space.xs,
+                  borderRadius: radius.pill,
+                  backgroundColor: tint(colors.foreground, 0.06),
+                }}
+              >
+                <Icon name="Info" size={13} color={colors.foregroundMuted} />
+                <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{ti("request.col.flags")}</Text>
+              </Pressable>
             </View>
+
+            {noteVisible ? <Muted colors={colors} small>{ti("request.note")}</Muted> : null}
 
             {detail.requests.length === 0 ? (
               <Muted colors={colors}>{t("stats.empty")}</Muted>
@@ -1666,15 +1717,24 @@ function ConversationAuditDialog({
                         borderBottomColor: colors.border,
                       }}
                     >
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 64 }}>{ti("request.col.time")}</Text>
+                      {auditHeader(ti("request.col.time"), 58, "left")}
                       <Text style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>{ti("request.col.model")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.input")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 48, textAlign: "right" }}>{ti("request.col.cache")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.output")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.speed")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 58, textAlign: "right" }}>{ti("request.col.firstToken")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 64, textAlign: "right" }}>{ti("request.col.cost")}</Text>
-                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 150 }}>{ti("request.col.flags")}</Text>
+                      {auditHeader(ti("request.col.input"), 52)}
+                      {auditHeader(ti("request.col.cache"), 46)}
+                      {auditHeader(ti("request.col.output"), 52)}
+                      {auditHeader(ti("request.col.speed"), 54)}
+                      {auditHeader(ti("request.col.firstToken"), 58)}
+                      {auditHeader(ti("request.col.cost"), 58)}
+                      <Text
+                        style={{
+                          ...font.caption,
+                          color: colors.foregroundMuted,
+                          width: 190,
+                          paddingLeft: space.xs,
+                        }}
+                      >
+                        {ti("request.col.flags")}
+                      </Text>
                     </View>
                     <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: 2 }}>
                       {visibleRequests.map((row, idx) => (
@@ -1690,9 +1750,12 @@ function ConversationAuditDialog({
                             backgroundColor: row.kind === "compaction" ? tint(colors.foreground, 0.05) : "transparent",
                           }}
                         >
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 64 }}>
-                            {clockTime(row.timestamp, locale, true, detail.timeZone)}
-                          </Text>
+                          {auditCell(
+                            clockTime(row.timestamp, locale, true, detail.timeZone),
+                            58,
+                            colors.foregroundMuted,
+                            "left",
+                          )}
                           <View style={{ flex: 1, minWidth: 0 }}>
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                               <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
@@ -1704,34 +1767,13 @@ function ConversationAuditDialog({
                               {accountText(row)}
                             </Text>
                           </View>
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
-                            {tokens(row.input)}
-                          </Text>
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 48, textAlign: "right" }}>
-                            {cacheText(row)}
-                          </Text>
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
-                            {tokens(row.output)}
-                          </Text>
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
-                            {speedText(row)}
-                          </Text>
-                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 58, textAlign: "right" }}>
-                            {firstTokenText(row)}
-                          </Text>
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              ...font.caption,
-                              ...tabular,
-                              color: row.priced ? colors.foreground : colors.statusWarning,
-                              width: 64,
-                              textAlign: "right",
-                            }}
-                          >
-                            {costText(row)}
-                          </Text>
-                          <View style={{ width: 150 }}>
+                          {auditCell(tokens(row.input), 52)}
+                          {auditCell(cacheText(row), 46)}
+                          {auditCell(tokens(row.output), 52)}
+                          {auditCell(speedText(row), 54)}
+                          {auditCell(firstTokenText(row), 58)}
+                          {auditCell(costText(row), 58, row.priced ? colors.foreground : colors.statusWarning)}
+                          <View style={{ width: 190, paddingLeft: space.xs }}>
                             <RequestFlagBadges colors={colors} row={row} t={ti} />
                           </View>
                         </View>
@@ -1765,15 +1807,11 @@ function ConversationAuditDialog({
                           }}
                         >
                           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                            <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
                               {`${dayLabel(new Date(row.timestamp), locale, detail.timeZone)} ${clockTime(row.timestamp, locale, true, detail.timeZone)}`}
                             </Text>
-                            <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.foreground, flex: 1 }}>
-                              {row.model}
-                            </Text>
-                            {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
+                            <View style={{ flex: 1 }} />
                             <Text
-                              numberOfLines={1}
                               style={{
                                 ...font.caption,
                                 ...tabular,
@@ -1784,16 +1822,30 @@ function ConversationAuditDialog({
                               {costText(row)}
                             </Text>
                           </View>
-                          <RequestFlagBadges colors={colors} row={row} t={ti} />
-                          <Text numberOfLines={1} style={{ ...font.caption, fontFamily: mono, color: colors.foregroundMuted }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                            <Text style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+                              {row.model}
+                            </Text>
+                            {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
+                          </View>
+                          <RequestFlagBadges colors={colors} row={row} t={ti} label={ti("request.col.flags")} />
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: space.md, rowGap: 2 }}>
                             {[
-                              `${ti("request.col.input")} ${tokens(row.input)}`,
-                              `${ti("request.col.cache")} ${cacheText(row)}`,
-                              `${ti("request.col.output")} ${tokens(row.output)}`,
-                              `${ti("request.col.speed")} ${speed === null ? "—" : `${speed.toFixed(1)} ${ti("request.speedUnit")}`}`,
-                              `${ti("request.col.firstToken")} ${firstTokenText(row)}`,
-                            ].join(" · ")}
-                          </Text>
+                              [ti("request.col.input"), tokens(row.input)],
+                              [ti("request.col.cache"), cacheText(row)],
+                              [ti("request.col.output"), tokens(row.output)],
+                              [
+                                ti("request.col.speed"),
+                                speed === null ? "—" : `${speed.toFixed(1)} ${ti("request.speedUnit")}`,
+                              ],
+                              [ti("request.col.firstToken"), firstTokenText(row)],
+                            ].map(([label, value]) => (
+                              <View key={label} style={{ flexDirection: "row", alignItems: "baseline", gap: 4 }}>
+                                <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{label}</Text>
+                                <Text style={{ ...font.caption, ...tabular, color: colors.foreground }}>{value}</Text>
+                              </View>
+                            ))}
+                          </View>
                           <Text selectable style={{ ...font.caption, color: colors.foreground }}>
                             {accountText(row)}
                           </Text>
@@ -1811,7 +1863,6 @@ function ConversationAuditDialog({
                     ) : null}
                   </ScrollView>
                 )}
-                <Muted colors={colors} small>{ti("request.note")}</Muted>
               </View>
             )}
           </View>
@@ -2269,12 +2320,23 @@ function AllAccountsEstimate({ visual, choices, estimatesByEmail, locale, t, onS
   );
 }
 
+type AuditTarget = {
+  conversationId: string;
+  fallbackTitle: string;
+  accountId: string | null;
+  range: StatsRange;
+  model: string | null;
+};
+
+type FocusConversationId = string;
+
 export const UsageSection = memo(function UsageSection({
   visual,
   modalColors,
   width,
   compact,
   accounts,
+  focusConversationId,
   onOpenAgent,
   onWeeklyEstimatesChange,
 }: {
@@ -2284,6 +2346,8 @@ export const UsageSection = memo(function UsageSection({
   width: number;
   compact: boolean;
   accounts: readonly AccountSummary[];
+  /** Conversation id from the console screen param; opens its bill once per distinct value. */
+  focusConversationId?: string | null;
   onOpenAgent?: (agentId: string) => void;
   onWeeklyEstimatesChange?: (estimates: WeeklyEstimates) => void;
 }) {
@@ -2296,7 +2360,8 @@ export const UsageSection = memo(function UsageSection({
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [metric, setMetric] = useState<ChartMetric>("tokens");
   const [pricingOpen, setPricingOpen] = useState<{ open: boolean; focusKey?: string | null }>({ open: false });
-  const [auditConv, setAuditConv] = useState<TopConversation | null>(null);
+  const [auditTarget, setAuditTarget] = useState<AuditTarget | null>(null);
+  const lastHandledFocusId = useRef<FocusConversationId | null>(null);
   const read = useRpc(usageStatsRpc);
   const query = useQuery({
     queryKey: ["antigravity-accounts", "stats", "email", range, scope, accountId ?? "", selectedModel ?? ""],
@@ -2313,6 +2378,19 @@ export const UsageSection = memo(function UsageSection({
     placeholderData: (previous) => previous,
   });
   const stats = query.data;
+  useEffect(() => {
+    if (!focusConversationId) return;
+    if (!shouldOpenFocusConversation(focusConversationId, lastHandledFocusId.current)) return;
+    lastHandledFocusId.current = focusConversationId;
+    const known = stats?.topConversations.find((conv) => conv.conversationId === focusConversationId);
+    setAuditTarget({
+      conversationId: focusConversationId,
+      fallbackTitle: known?.title ?? known?.workspaceName ?? focusConversationId.slice(0, 8),
+      accountId: null,
+      range: "30d",
+      model: null,
+    });
+  }, [focusConversationId, stats]);
   const gap = compact ? space.md : space.lg;
   // The console caps its content at 980 points, so six tiles never fit in one row.
   const columns = width >= 600 ? 3 : 2;
@@ -2356,6 +2434,15 @@ export const UsageSection = memo(function UsageSection({
     dispatchAccount({ type: "pick", accountId: next });
     setSelectedModel(null);
   }, []);
+  const handleInspectConversation = useCallback((conv: TopConversation) => {
+    setAuditTarget({
+      conversationId: conv.conversationId,
+      fallbackTitle: conv.title ?? conv.workspaceName ?? conv.conversationId.slice(0, 8),
+      accountId,
+      range,
+      model: selectedModel,
+    });
+  }, [accountId, range, selectedModel]);
   const hasSubagents = (stats?.breakdown.subagent.requests ?? 0) > 0;
   const catalog = stats?.availableAccounts;
   const activeEmail = stats?.activeEmail;
@@ -2627,7 +2714,7 @@ export const UsageSection = memo(function UsageSection({
                 locale={locale}
                 compact={compact || width < 640}
                 onOpenAgent={onOpenAgent}
-                onInspectConversation={setAuditConv}
+                onInspectConversation={handleInspectConversation}
               />
             ) : null}
           </>
@@ -2637,16 +2724,16 @@ export const UsageSection = memo(function UsageSection({
       {pricingOpen.open ? (
         <PricingDialog colors={modalColors} focusKey={pricingOpen.focusKey} onClose={() => setPricingOpen({ open: false })} />
       ) : null}
-      {auditConv ? (
+      {auditTarget ? (
         <ConversationAuditDialog
           colors={modalColors}
-          conversationId={auditConv.conversationId}
-          fallbackTitle={auditConv.title ?? auditConv.workspaceName ?? auditConv.conversationId.slice(0, 8)}
-          accountId={accountId}
-          range={range}
-          model={selectedModel}
+          conversationId={auditTarget.conversationId}
+          fallbackTitle={auditTarget.fallbackTitle}
+          accountId={auditTarget.accountId}
+          range={auditTarget.range}
+          model={auditTarget.model}
           locale={locale}
-          onClose={() => setAuditConv(null)}
+          onClose={() => setAuditTarget(null)}
         />
       ) : null}
     </View>

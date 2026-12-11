@@ -161,6 +161,22 @@ export function compactQuotaSummary(
   return parts.length > 0 ? parts.join(" / ") : null;
 }
 
+/**
+ * `poolRemainingFraction` of `model`'s pool on `account` (buckets past their reset count as full),
+ * formatted as a percent: the one number the composer toolbar shows. `compactQuotaSummary` has the
+ * full breakdown.
+ */
+export function tightestQuotaPercent(
+  account: AccountSummary,
+  model: string | null | undefined,
+  locale: string,
+  now = Date.now(),
+): string | null {
+  if (account.status !== "signed-in" || !account.quota?.length) return null;
+  const remaining = poolRemainingFraction(account.quota, quotaPoolForModel(model), now);
+  return remaining < 0 ? null : percent(remaining, locale);
+}
+
 /** Active cooldown affecting `model`'s quota pool on `account`, or null. */
 export function activeCooldownForModel(
   account: AccountSummary,

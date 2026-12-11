@@ -49,6 +49,17 @@ export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.created
  */
 export const AGENT_ID_METADATA_KEY = "antigravity-accounts.agentId";
 
+/**
+ * Screen param (string) that opens the console screen ("accounts") straight on one conversation's
+ * bill. Writer: the composer bottom items' "Conversation bill ›" links, via
+ * `openScreen({ screenId: "accounts", params: { [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: conversationId } })`
+ * with the conversation id from `agentTelemetryRpc`; without a known id they open the screen with no params.
+ * Reader: AccountsScreen passes it to UsageSection as `focusConversationId`; UsageSection opens the
+ * conversation bill dialog for it once per distinct value (widest range "30d", no account or model
+ * filter). Closing the dialog does not reopen it for the same value. Missing or empty: no dialog.
+ */
+export const ACCOUNTS_SCREEN_CONVERSATION_PARAM = "conversation";
+
 export interface PendingSwitchRecord {
   accountId: string;
   requestId: string;
@@ -770,7 +781,13 @@ export const sessionUsageSchema = z.object({
   pricedRequests: z.number().int().nonnegative(),
   /** Thinking tokens; already part of `output`, never add them to it again. */
   thinking: z.number().nonnegative(),
-  /** Compaction calls (CHECKPOINT steps); already counted in requests/tokens/cost above. */
+  /**
+   * Compactions: compaction CHECKPOINT steps (summary or done-with-compaction status) that recorded their own
+   * usage, so each one is also counted in requests/tokens/cost. A compaction step whose usage agy has not
+   * written yet is not counted here (it still moves `lastCompactionAt` / `compactedSinceLastCall`), and a
+   * CHECKPOINT that is not a compaction never counts, even when it has usage. Every RPC (context.usage,
+   * telemetry.agent, stats.*) applies this same rule.
+   */
   compactions: z.number().int().nonnegative(),
   /** Calls whose record carries an error. */
   errors: z.number().int().nonnegative(),
@@ -821,7 +838,10 @@ export const contextUsageSchema = z.object({
   session: sessionUsageSchema.nullable(),
   /** Latest timed call; null before the first one. */
   lastCall: lastCallSchema.nullable(),
-  /** Epoch ms the latest compaction started; null when the conversation was never compacted. */
+  /**
+   * Epoch ms the latest compaction CHECKPOINT started, whether or not agy has written its usage yet;
+   * null when the conversation was never compacted.
+   */
   lastCompactionAt: z.number().nonnegative().nullable(),
   /**
    * True when the latest compaction is newer than the latest timed call, so `used` still shows the
@@ -912,10 +932,17 @@ export const agentTelemetrySchema = z.object({
     sizeSource: z.enum(["limit", "agy", "model"]).nullable(),
     /** Categories from the newest call that recorded them, largest first; null when none did. */
     breakdown: z.array(contextCategorySchema).nullable(),
+    /**
+     * Same value and rule as contextUsageSchema.compactedSinceLastCall, computed from this snapshot.
+     * The popovers read it from here (not from the context.usage poll) so one popover never mixes two
+     * snapshots.
+     */
+    compactedSinceLastCall: z.boolean(),
   }),
   compactions: z.object({
+    /** Same rule as sessionUsageSchema.compactions (equals `session.compactions`). */
     count: z.number().int().nonnegative(),
-    /** Epoch ms the latest compaction started. */
+    /** Epoch ms the latest compaction started (same rule as contextUsageSchema.lastCompactionAt). */
     lastAt: z.number().nonnegative().nullable(),
     /** Model calls (compactions excluded) that happened before the latest compaction. */
     lastAfterRequests: z.number().int().nonnegative().nullable(),
@@ -1048,9 +1075,9 @@ export const usageTotalsSchema = z.object({
   thinking: z.number().nonnegative(),
   /** Calls with timing: every call except compaction calls. */
   timedRequests: z.number().int().nonnegative(),
-  /** Compaction calls; already counted in requests / tokens / cost. */
+  /** Compactions, same rule as sessionUsageSchema.compactions. */
   compactions: z.number().int().nonnegative(),
-  /** Output tokens of compaction calls; already part of `output`. */
+  /** Output tokens of CHECKPOINT-step calls (kind "compaction"); already part of `output`. */
   compactionOutput: z.number().nonnegative(),
   /** Calls whose record carries an error. */
   errors: z.number().int().nonnegative(),
@@ -1124,7 +1151,9 @@ export type UsageStats = z.infer<typeof usageStatsSchema>;
  *   input + cached ≥ 10 000. cacheHit = cached / (input + cached).
  * - "model-changed": a "call" row whose responseModel and the previous "call" row's responseModel are
  *   both non-null and differ.
- * - "retried": retries > 0. "error": the record carries an error. "compaction": kind is "compaction".
+ * - "retried": retries > 0. "error": the record carries an error. "compaction": kind is "compaction" AND the
+ *   CHECKPOINT is a compaction (a non-compaction CHECKPOINT with usage is a "compaction"-kind row without
+ *   this flag), so the flagged rows of a conversation always equal its `totals.compactions`.
  * Order inside `flags` follows REQUEST_FLAGS.
  */
 export const REQUEST_FLAGS = ["compaction", "error", "retried", "cache-drop", "model-changed"] as const;

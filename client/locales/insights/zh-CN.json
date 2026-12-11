@@ -1,10 +1,10 @@
 {
   "quota": {
     "pace": {
-      "onPace": "节奏充裕",
-      "ahead": "比匀速快 {{percent}}%"
+      "onPace": "未超出匀速",
+      "ahead": "超出匀速 {{percent}}%"
     },
-    "paceHint": "竖线 = 按剩余时间匀速使用时应剩的额度；色条在竖线左侧说明用得偏快。"
+    "paceHint": "竖线表示按剩余时间匀速使用时此刻应剩的额度；色条短于竖线表示用量快于匀速。"
   },
   "request": {
     "col": {
@@ -21,13 +21,13 @@
     "speedUnit": "tok/s",
     "flag": {
       "compaction": "压缩",
-      "error": "出错",
+      "error": "错误",
       "retried": "重试 ×{{count}}",
-      "cacheDrop": "掉缓存",
-      "cacheDropGap": "掉缓存 · 间隔 {{seconds}} 秒",
-      "modelChanged": "模型变化"
+      "cacheDrop": "缓存命中下降",
+      "cacheDropGap": "缓存命中下降 · 间隔 {{seconds}} 秒",
+      "modelChanged": "模型切换"
     },
-    "note": "掉缓存：距上一请求不足 5 分钟，但缓存命中骤降（估算判断）。压缩：agy 自动压缩，计入用量与费用。"
+    "note": "缓存命中下降：距上一请求不足 5 分钟，但缓存命中率明显下降（估算）。压缩：agy 自动压缩上下文的调用，计入用量与费用。"
   },
   "model": {
     "healthTitle": "模型健康",
@@ -43,7 +43,7 @@
       "status": "状态"
     },
     "status": {
-      "lowSample": "样本少",
+      "lowSample": "样本不足",
       "errors": "错误偏多",
       "retries": "重试偏多",
       "healthy": "正常"

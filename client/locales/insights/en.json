@@ -1,10 +1,10 @@
 {
   "quota": {
     "pace": {
-      "onPace": "On pace",
-      "ahead": "{{percent}}% ahead of pace"
+      "onPace": "Within pace",
+      "ahead": "{{percent}}% over pace"
     },
-    "paceHint": "The line marks the quota a uniform pace would leave by now; a bar left of it means usage is running fast."
+    "paceHint": "The line marks the quota a uniform pace would leave by now; a bar that ends left of it means usage is ahead of that pace."
   },
   "request": {
     "col": {
@@ -23,11 +23,11 @@
       "compaction": "Compaction",
       "error": "Error",
       "retried": "Retried ×{{count}}",
-      "cacheDrop": "Cache drop",
-      "cacheDropGap": "Cache drop · {{seconds}}s gap",
-      "modelChanged": "Model changed"
+      "cacheDrop": "Cache hit drop",
+      "cacheDropGap": "Cache hit drop · {{seconds}}s gap",
+      "modelChanged": "Model switched"
     },
-    "note": "Cache drop: the previous request started less than 5 minutes earlier but cache hits fell sharply (estimated). Compaction: agy's automatic compaction, counted in usage and cost."
+    "note": "Cache hit drop: the previous request started less than 5 minutes earlier, but the cache hit rate decreased sharply (estimated). Compaction: agy's automatic context compaction call, counted in usage and cost."
   },
   "model": {
     "healthTitle": "Model health",
@@ -43,7 +43,7 @@
       "status": "Status"
     },
     "status": {
-      "lowSample": "Low sample",
+      "lowSample": "Insufficient sample",
       "errors": "Too many errors",
       "retries": "Too many retries",
       "healthy": "Healthy"

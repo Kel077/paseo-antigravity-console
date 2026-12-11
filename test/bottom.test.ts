@@ -19,7 +19,9 @@ import {
   formatDurationCompact,
   speedVsAverage,
 } from "../client/bottom/speedLogic";
-import type { ContextUsage } from "../shared/contracts";
+import { focusConversationIdFromParams, openAccountsScreen } from "../client/bottom/navigation";
+import { upper } from "../client/format";
+import { ACCOUNTS_SCREEN_CONVERSATION_PARAM, type ContextUsage } from "../shared/contracts";
 import {
   sampleContextUsage,
   sampleContextUsageCompacted,
@@ -295,4 +297,53 @@ test("bottom components: no non-null assertions in client/bottom/**/*.tsx", () =
     })(source);
   }
   assert.deepEqual(violations, []);
+});
+
+test("upper preserves CJK locales (zh, ja, ko) and uppercases other locales", () => {
+  assert.equal(upper("首 Token", "zh-CN"), "首 Token");
+  assert.equal(upper("Token 构成", "zh"), "Token 构成");
+  assert.equal(upper("Token 構成", "zh_TW"), "Token 構成");
+  assert.equal(upper("トークン構成", "ja"), "トークン構成");
+  assert.equal(upper("最初の Token", "ja-JP"), "最初の Token");
+  assert.equal(upper("토큰 구성", "ko"), "토큰 구성");
+  assert.equal(upper("첫 Token", "ko-KR"), "첫 Token");
+  assert.equal(upper("Token breakdown", "en"), "TOKEN BREAKDOWN");
+  assert.equal(upper("Token breakdown", "en-US"), "TOKEN BREAKDOWN");
+  assert.equal(upper("Token breakdown"), "TOKEN BREAKDOWN");
+});
+
+test("openAccountsScreen passes conversation param only for non-empty conversationId", () => {
+  const calls: Array<{ screenId: string; params?: Record<string, string> }> = [];
+  const stubClient = {
+    openScreen(input: { screenId: string; params?: Record<string, string> }) {
+      calls.push(input);
+    },
+  };
+
+  openAccountsScreen(stubClient, sampleTelemetry.conversationId);
+  openAccountsScreen(stubClient);
+  openAccountsScreen(stubClient, null);
+  openAccountsScreen(stubClient, "");
+  openAccountsScreen(stubClient, "   ");
+
+  assert.deepEqual(calls, [
+    {
+      screenId: "accounts",
+      params: { [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: sampleTelemetry.conversationId },
+    },
+    { screenId: "accounts" },
+    { screenId: "accounts" },
+    { screenId: "accounts" },
+    { screenId: "accounts" },
+  ]);
+
+  assert.equal(
+    focusConversationIdFromParams({ [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: sampleTelemetry.conversationId }),
+    sampleTelemetry.conversationId,
+  );
+  assert.equal(focusConversationIdFromParams({ [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: "" }), null);
+  assert.equal(focusConversationIdFromParams({ [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: "   " }), null);
+  assert.equal(focusConversationIdFromParams({}), null);
+  assert.equal(focusConversationIdFromParams(undefined), null);
+  assert.equal(focusConversationIdFromParams(null), null);
 });

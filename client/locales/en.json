@@ -678,12 +678,12 @@
     "context": {
       "title": "Context",
       "compactedTag": "Compacted",
-      "compactedNotice": "Just compacted — context details update after the next model call.",
+      "compactedNotice": "Context compacted; usage updates after the next model call.",
       "nearCompactionTitle": "Approaching automatic compaction",
       "nearCompactionBody": "Used {{used}} / {{size}} ({{pct}}). agy summarizes earlier messages near the limit; consider compacting manually or starting a new conversation for long tasks.",
       "usedOverLimit": "Used / Compaction ceiling",
       "usedOverWindow": "Used / Window",
-      "sourceLimit": "Ceiling from agy compaction limit",
+      "sourceLimit": "Ceiling from agy compaction threshold",
       "compactedSummary": "Compacted {{count}}× in this conversation",
       "categoriesTitle": "Categories",
       "categories": {
@@ -705,7 +705,6 @@
       "lastCompaction": "Last compaction",
       "afterCalls": "After call {{count}}",
       "compactedCountBadge": "Compacted {{count}}×",
-      "paseoInjectedTitle": "About Paseo injected",
       "paseoInjectedBody": "“Paseo injected” is the system prompt appended by Paseo and plugins via ACP, listed separately for inspection.",
       "footerNote": "Updates after each model call"
     },
@@ -735,8 +734,8 @@
       "estCost": "Est. API cost",
       "cacheStatus": "Cache status",
       "cacheAgeEst": "{{time}} ago · est.",
-      "cacheWarm": "Warm",
-      "cacheCooling": "Cooling",
+      "cacheWarm": "Active",
+      "cacheCooling": "Expiring",
       "cacheStale": "Likely expired",
       "moreStats": "More stats",
       "tokenComposition": "Token breakdown",

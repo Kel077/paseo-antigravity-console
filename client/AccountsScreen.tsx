@@ -1,4 +1,4 @@
-import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation, type PluginScreenParams, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -34,6 +34,7 @@ import {
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
+import { focusConversationIdFromParams } from "./bottom/navigation";
 import { resolveConsoleTheme, type ConsoleVisualTheme } from "./consoleThemes";
 import {
   AccountAgentsDialog,
@@ -304,7 +305,8 @@ function ManageAgentsDialogHost({
   );
 }
 
-export function AccountsScreen({ theme, layout, navigation, host, observation }: PluginSurfaceProps & { observation: AgentObservation }) {
+export function AccountsScreen({ theme, layout, navigation, host, observation, params }: PluginSurfaceProps & { observation: AgentObservation; params?: PluginScreenParams }) {
+  const focusConversationId = focusConversationIdFromParams(params);
   const { colors } = theme;
   const { t } = useTranslation(messages);
   const toast = useToast();
@@ -620,6 +622,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               width={contentWidth}
               compact={compact}
               accounts={data?.accounts ?? EMPTY_ACCOUNTS}
+              focusConversationId={focusConversationId}
               onOpenAgent={openAgent}
               onWeeklyEstimatesChange={setWeeklyEstimatesByEmail}
             />
