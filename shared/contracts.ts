@@ -49,6 +49,17 @@ export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.created
  */
 export const AGENT_ID_METADATA_KEY = "antigravity-accounts.agentId";
 
+/**
+ * Screen param (string) that opens the console screen ("accounts") straight on one conversation's
+ * bill. Writer: the composer bottom items' "Conversation bill ›" links, via
+ * `openScreen({ screenId: "accounts", params: { [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: conversationId } })`
+ * with the conversation id from `agentTelemetryRpc`; without a known id they open the screen with no params.
+ * Reader: AccountsScreen passes it to UsageSection as `focusConversationId`; UsageSection opens the
+ * conversation bill dialog for it once per distinct value (widest range "30d", no account or model
+ * filter). Closing the dialog does not reopen it for the same value. Missing or empty: no dialog.
+ */
+export const ACCOUNTS_SCREEN_CONVERSATION_PARAM = "conversation";
+
 export interface PendingSwitchRecord {
   accountId: string;
   requestId: string;
