@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { shouldOpenFocusConversation } from "../client/insights/focusConversation";
 import { modelHealth } from "../client/insights/modelHealth";
 import { requestFlagDescriptors, requestFlagText, requestFlagTone } from "../client/insights/requestFlags";
 import type { InsightsTranslate } from "../client/insights/requestFlags";
@@ -243,6 +244,15 @@ test("insights locales: en and zh-CN define the same keys", () => {
   assert.ok(en.length > 0);
   assert.deepEqual(en.filter((key) => !zh.includes(key)), [], "keys only in en.json");
   assert.deepEqual(zh.filter((key) => !en.includes(key)), [], "keys only in zh-CN.json");
+});
+
+test("focus conversation: opens once per distinct non-empty id", () => {
+  assert.equal(shouldOpenFocusConversation("a", null), true);
+  assert.equal(shouldOpenFocusConversation("a", "a"), false);
+  assert.equal(shouldOpenFocusConversation("", null), false);
+  assert.equal(shouldOpenFocusConversation(null, null), false);
+  assert.equal(shouldOpenFocusConversation(undefined, "a"), false);
+  assert.equal(shouldOpenFocusConversation("b", "a"), true);
 });
 
 test("tightestQuotaPercent: the toolbar shows only the lowest enabled bucket of the model's pool", () => {
