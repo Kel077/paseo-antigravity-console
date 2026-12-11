@@ -250,11 +250,12 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           }}
         >
           <Text
-            numberOfLines={1}
+            numberOfLines={2}
             style={{
               ...font.caption,
               color: colors.foregroundMuted,
               flex: 1,
+              minWidth: 0,
             }}
           >
             {usage.updatedAt
@@ -263,12 +264,14 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
           </Text>
           <Pressable
             accessibilityRole="button"
+            style={{ flexShrink: 0 }}
             onPress={() => {
               closePopover(popoverKey);
               observation?.openAccountsScreen();
             }}
           >
             <Text
+              numberOfLines={1}
               style={{
                 ...font.caption,
                 fontWeight: "600",
@@ -430,8 +433,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                   }}
                 />
                 <Text
-                  numberOfLines={1}
-                  style={{ ...font.small, color: colors.foreground, flex: 1 }}
+                  style={{ ...font.small, color: colors.foreground, flex: 1, minWidth: 0 }}
                 >
                   {label}
                 </Text>
@@ -440,6 +442,7 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                     ...font.caption,
                     ...tabular,
                     color: colors.foregroundMuted,
+                    flexShrink: 0,
                   }}
                 >
                   {share}
@@ -450,7 +453,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                     ...tabular,
                     fontWeight: "500",
                     color: colors.foreground,
-                    minWidth: 60,
+                    minWidth: 52,
+                    flexShrink: 0,
                     textAlign: "right",
                   }}
                 >
@@ -479,12 +483,20 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                 }}
               />
               <Text
-                numberOfLines={1}
-                style={{ ...font.small, color: colors.foregroundMuted, flex: 1 }}
+                style={{ ...font.small, color: colors.foregroundMuted, flexShrink: 0 }}
               >
                 {t("bottom.context.remaining")}
               </Text>
-              <Text style={{ ...font.caption, color: colors.foregroundMuted }}>
+              <Text
+                style={{
+                  ...font.caption,
+                  color: colors.foregroundMuted,
+                  flex: 1,
+                  minWidth: 0,
+                  flexShrink: 1,
+                  textAlign: "right",
+                }}
+              >
                 {sizeSource === "limit"
                   ? t("bottom.context.toLimit")
                   : t("bottom.context.toWindow")}
@@ -495,7 +507,8 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
                   ...tabular,
                   fontWeight: "500",
                   color: colors.foreground,
-                  minWidth: 60,
+                  minWidth: 52,
+                  flexShrink: 0,
                   textAlign: "right",
                 }}
               >
@@ -551,19 +564,33 @@ export function AgentContextItem({ theme, layout }: PluginComposerItemProps) {
             borderTopColor: colors.border,
           }}
         >
-          <Text style={{ ...font.small, color: colors.foregroundMuted, flex: 1 }}>
+          <Text style={{ ...font.small, color: colors.foregroundMuted, flexShrink: 0 }}>
             {t("bottom.context.lastCompaction")}
           </Text>
           {lastAfterRequests !== null ? (
-            <Text style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+            <Text
+              style={{
+                ...font.caption,
+                ...tabular,
+                color: colors.foregroundMuted,
+                flex: 1,
+                minWidth: 0,
+                flexShrink: 1,
+                textAlign: "right",
+              }}
+            >
               {t("bottom.context.afterCalls", { count: lastAfterRequests })}
             </Text>
-          ) : null}
-          <Badge
-            colors={colors}
-            tone="accent"
-            label={t("bottom.context.compactedCountBadge", { count: compactionsCount })}
-          />
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          <View style={{ flexShrink: 0 }}>
+            <Badge
+              colors={colors}
+              tone="accent"
+              label={t("bottom.context.compactedCountBadge", { count: compactionsCount })}
+            />
+          </View>
         </View>
       ) : null}
 

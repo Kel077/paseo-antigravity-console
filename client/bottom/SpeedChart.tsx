@@ -40,9 +40,17 @@ export function SpeedChart({
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-        <Text style={{ ...font.overline, color: colors.foregroundMuted }}>{title}</Text>
+        <Text style={{ ...font.overline, color: colors.foregroundMuted, flexShrink: 0 }}>{title}</Text>
         {summary ? (
-          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, flexShrink: 1 }}>
+          <Text
+            style={{
+              ...font.caption,
+              ...tabular,
+              color: colors.foregroundMuted,
+              flexShrink: 1,
+              textAlign: "right",
+            }}
+          >
             {summary}
           </Text>
         ) : null}
