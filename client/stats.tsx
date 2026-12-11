@@ -72,6 +72,12 @@ function sumTotals(list: readonly UsageTotals[]): UsageTotals {
     firstTokenSeconds: 0,
     cost: 0,
     pricedRequests: 0,
+    thinking: 0,
+    timedRequests: 0,
+    compactions: 0,
+    compactionOutput: 0,
+    errors: 0,
+    retries: 0,
   };
   for (const item of list) {
     sum.requests += item.requests;
@@ -1089,6 +1095,12 @@ const ZERO_TOTALS: UsageTotals = {
   firstTokenSeconds: 0,
   cost: 0,
   pricedRequests: 0,
+  thinking: 0,
+  timedRequests: 0,
+  compactions: 0,
+  compactionOutput: 0,
+  errors: 0,
+  retries: 0,
 };
 
 const AccountTable = memo(function AccountTable({
