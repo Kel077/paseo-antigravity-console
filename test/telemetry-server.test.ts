@@ -621,8 +621,20 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
     ["ag-live-missing", {}],
     ["ag-live-wrong", { [AGENT_ID_METADATA_KEY]: "wrong-id" }],
     ["ag-live-ok", { [AGENT_ID_METADATA_KEY]: "ag-live-ok" }],
+    ["ag-closed", {}],
+    ["ag-just-closed", {}],
     ["ag-archived", {}],
     ["codex-other", {}],
+  ]);
+  const statusMap = new Map<string, string>([
+    ["ag-live-missing", "idle"],
+    ["ag-live-wrong", "running"],
+    ["ag-live-ok", "idle"],
+    ["ag-closed", "closed"],
+    // Simulates an agent that was idle in listAllAgents() but closed before refresh().
+    ["ag-just-closed", "closed"],
+    ["ag-archived", "closed"],
+    ["codex-other", "idle"],
   ]);
   const writes: Array<{ id: string; patch: Record<string, unknown> }> = [];
   let releaseOpenWrite: (() => void) | null = null;
@@ -631,11 +643,13 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
     agents: {
       list: async () => ({
         entries: [
-          { agent: { id: "ag-live-missing", provider: "antigravity", archivedAt: null, metadata: metadataMap.get("ag-live-missing") } },
-          { agent: { id: "ag-live-wrong", provider: "antigravity/gemini-4-neon", archivedAt: null, metadata: metadataMap.get("ag-live-wrong") } },
-          { agent: { id: "ag-live-ok", provider: "antigravity", archivedAt: null, metadata: metadataMap.get("ag-live-ok") } },
-          { agent: { id: "ag-archived", provider: "antigravity", archivedAt: "2026-12-01T00:00:00Z", metadata: metadataMap.get("ag-archived") } },
-          { agent: { id: "codex-other", provider: "codex", archivedAt: null, metadata: metadataMap.get("codex-other") } },
+          { agent: { id: "ag-live-missing", provider: "antigravity", status: "idle", archivedAt: null, metadata: metadataMap.get("ag-live-missing") } },
+          { agent: { id: "ag-live-wrong", provider: "antigravity/gemini-4-neon", status: "running", archivedAt: null, metadata: metadataMap.get("ag-live-wrong") } },
+          { agent: { id: "ag-live-ok", provider: "antigravity", status: "idle", archivedAt: null, metadata: metadataMap.get("ag-live-ok") } },
+          { agent: { id: "ag-closed", provider: "antigravity", status: "closed", archivedAt: null, metadata: metadataMap.get("ag-closed") } },
+          { agent: { id: "ag-just-closed", provider: "antigravity", status: "idle", archivedAt: null, metadata: metadataMap.get("ag-just-closed") } },
+          { agent: { id: "ag-archived", provider: "antigravity", status: "closed", archivedAt: "2026-12-01T00:00:00Z", metadata: metadataMap.get("ag-archived") } },
+          { agent: { id: "codex-other", provider: "codex", status: "idle", archivedAt: null, metadata: metadataMap.get("codex-other") } },
         ],
         pageInfo: { hasMore: false, nextCursor: null },
       }),
@@ -645,7 +659,7 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
             id,
             provider: id === "codex-other" ? "codex" : "antigravity",
             model: "gemini-4-neon",
-            status: "idle",
+            status: statusMap.get(id) ?? "idle",
             archivedAt: id === "ag-archived" ? "2026-12-01T00:00:00Z" : null,
             updatedAt: new Date().toISOString(),
             metadata: metadataMap.get(id) ?? {},
@@ -664,7 +678,7 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
     },
   };
 
-  // Startup sweep stamps only live unarchived Antigravity agents whose value is missing/different.
+  // Startup sweep stamps only loaded (status !== "closed") unarchived Antigravity agents whose value is missing/different.
   stamper.stampAllLiveOnce(fakePaseo as never);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(
@@ -674,14 +688,34 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
       ["ag-live-wrong", "ag-live-wrong"],
     ],
   );
+  assert.equal(metadataMap.get("ag-closed")?.[AGENT_ID_METADATA_KEY], undefined);
+  assert.equal(metadataMap.get("ag-just-closed")?.[AGENT_ID_METADATA_KEY], undefined);
   // Calling again does not re-scan.
   stamper.stampAllLiveOnce(fakePaseo as never);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(writes.length, 2);
 
+  // agent.open.before still stamps a closed agent when opened.
+  const openHook = hooks.get("agent.open.before")!;
+  await openHook(
+    {
+      request: {
+        agentId: "ag-closed",
+        provider: "antigravity",
+        reason: "resume",
+        purpose: "interactive",
+        workspaceId: null,
+        metadata: {},
+        env: {},
+      },
+    },
+    { paseo: fakePaseo },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(metadataMap.get("ag-closed")?.[AGENT_ID_METADATA_KEY], "ag-closed");
+
   // agent.open.before must NOT await setMetadata (returns immediately even when setMetadata hangs).
   metadataMap.set("ag-open-slow", {});
-  const openHook = hooks.get("agent.open.before")!;
   await openHook(
     {
       request: {
