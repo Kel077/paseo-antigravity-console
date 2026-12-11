@@ -40,8 +40,10 @@ export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.created
  * Agent metadata key holding the agent's own Paseo id (a string equal to the agent id).
  * Composer items only see `composer.agent.metadata`, not the agent id, so the daemon stamps it.
  * Writer: the daemon only (server/hooks.ts), for Antigravity agents, fire-and-forget from
- * `agent.create.after` and `agent.open.before`, plus once for every live unarchived Antigravity
- * agent when the plugin starts; it writes only when the value is missing or different.
+ * `agent.create.after` and `agent.open.before`, plus once at plugin start for unarchived Antigravity
+ * agents that are loaded (status other than "closed"); it writes only when the value is missing or
+ * different. The host bumps an agent's `updatedAt` (its "last activity") on every metadata write,
+ * so the startup pass must never touch closed agents: they get stamped when they are next opened.
  * Readers (composer items): a missing or non-string value means "not stamped yet": render nothing,
  * never guess an agent.
  */
@@ -745,6 +747,13 @@ export const watchAccountsSubscription = defineSubscription({
  *   132 GENERIC (tool step). `steps.metadata`: 1 created, 7 finished, 8 completed (Timestamps),
  *   9 = usage of a CHECKPOINT's own model call (same field numbers as chat usage). Compaction calls
  *   have NO gen_metadata row; their usage exists only in the CHECKPOINT step's metadata 9.
+ * - Speed (tok/s) is ALWAYS output / (first-token seconds + streaming seconds). agy's streaming time
+ *   (11/12 above) starts at the first streamed chunk, but thinking and large tool-call arguments are
+ *   produced before it: 2026-12-10 sample of 2126 calls had 23% with < 0.5 s streaming (e.g. 11,333
+ *   output tokens in 0.30 s after 61.8 s to first token), so output / streaming seconds reached
+ *   158,635 tok/s, while output / (first-token + streaming) stayed within 17–313 tok/s. Every speed
+ *   field and every client-side speed ratio uses this one definition; a call or sum whose
+ *   first-token + streaming seconds is 0 has no speed (null).
  * External-input validation owner for all of the above: the daemon (server/*). It decodes agy's
  * protobuf, drops records it cannot read, and emits only values that satisfy these schemas.
  * Clients trust the RPC output types and never re-validate or default them.
@@ -782,7 +791,7 @@ export const lastCallSchema = z.object({
   at: z.number().nonnegative(),
   /** Epoch ms the call finished: `at` + first-token time + streaming time. */
   endAt: z.number().nonnegative(),
-  /** output / streaming seconds; null when streaming time is 0. */
+  /** Speed (see agy record facts): output / (first-token + streaming seconds); null when both are 0. */
   tps: z.number().nonnegative().nullable(),
   /** cached / (input + cached), 0..1; null when both are 0. */
   cacheHit: z.number().min(0).max(1).nullable(),
@@ -838,7 +847,7 @@ export const callSampleSchema = z.object({
   thinking: z.number().nonnegative(),
   firstTokenSeconds: z.number().nonnegative(),
   generationSeconds: z.number().nonnegative(),
-  /** output / generationSeconds; null when generationSeconds is 0. */
+  /** Speed: output / (firstTokenSeconds + generationSeconds); null when both are 0. */
   tps: z.number().nonnegative().nullable(),
   /** cached / (input + cached), 0..1; null when both are 0. */
   cacheHit: z.number().min(0).max(1).nullable(),
@@ -863,11 +872,11 @@ export const agentTelemetrySchema = z.object({
   /** The last MAX_RECENT_CALLS timed calls of this conversation, oldest first. */
   recent: z.array(callSampleSchema).max(MAX_RECENT_CALLS),
   averages: z.object({
-    /** Σ output / Σ streaming seconds over every timed call; null when no streaming time. */
+    /** Σ output / Σ (first-token + streaming seconds) over every timed call; null when that sum is 0. */
     tps: z.number().nonnegative().nullable(),
     /** Same ratio over `recent` only. */
     recentTps: z.number().nonnegative().nullable(),
-    /** Highest per-call tps in the conversation; null when no call has one. */
+    /** Highest per-call speed (same definition) in the conversation; null when no call has one. */
     peakTps: z.number().nonnegative().nullable(),
     /** Σ first-token seconds / timed calls; null without timed calls. */
     firstTokenSeconds: z.number().nonnegative().nullable(),
@@ -1017,9 +1026,10 @@ export type StatsScope = z.infer<typeof statsScopeSchema>;
  * Token, timing, and estimated API cost sums for a set of model calls; ratios are derived by the client.
  * Compaction calls (CHECKPOINT steps, see the agy record notes above) count in requests, tokens, cost
  * and pricedRequests like any call, but have no timing: average first-token time is
- * firstTokenSeconds / timedRequests (not / requests), and TPS stays output of timed calls / generationSeconds,
- * so the daemon keeps compaction output out of `generationSeconds`-based ratios by reporting it only
- * through `output` (clients compute TPS as (output − compactionOutput) / generationSeconds).
+ * firstTokenSeconds / timedRequests (not / requests), and speed covers timed calls only, so the daemon
+ * keeps compaction output out of timing-based ratios by reporting it only through `output`. Clients
+ * compute speed as (output − compactionOutput) / (firstTokenSeconds + generationSeconds) (see the
+ * speed definition in the agy record facts); null when that time sum is 0.
  */
 export const usageTotalsSchema = z.object({
   requests: z.number().int().nonnegative(),

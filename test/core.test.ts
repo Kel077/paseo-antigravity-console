@@ -1705,7 +1705,7 @@ test("server/store & accounts: legacy accounts.json migration, hiddenUi merge se
     );
     warnings.length = 0;
     const healed = await new AccountStore(() => file).load();
-    assert.deepEqual(healed.hiddenUi, { account: false, context: true, sidebarUsage: false });
+    assert.deepEqual(healed.hiddenUi, { ...DEFAULT_HIDDEN_UI, context: true });
     assert.equal(healed.systemHidden, false);
     assert.equal(healed.accounts.length, 1);
     assert.ok(warnings.some((line) => line.includes("hiddenUi.account was invalid and reset")));
@@ -1716,18 +1716,18 @@ test("server/store & accounts: legacy accounts.json migration, hiddenUi merge se
     await fs.writeFile(file, JSON.stringify({ version: 1, accounts: persisted.accounts }), "utf8");
     (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
     await service.init();
-    assert.deepEqual((await service.state()).hiddenUi, { account: false, context: false, sidebarUsage: false });
+    assert.deepEqual((await service.state()).hiddenUi, DEFAULT_HIDDEN_UI);
 
     await service.setHiddenUi({ account: true });
-    assert.deepEqual((await service.state()).hiddenUi, { account: true, context: false, sidebarUsage: false });
+    assert.deepEqual((await service.state()).hiddenUi, { ...DEFAULT_HIDDEN_UI, account: true });
 
     await service.setHiddenUi({ sidebarUsage: true });
-    assert.deepEqual((await service.state()).hiddenUi, { account: true, context: false, sidebarUsage: true });
+    assert.deepEqual((await service.state()).hiddenUi, { ...DEFAULT_HIDDEN_UI, account: true, sidebarUsage: true });
 
     await service.setHiddenUi({ account: false, context: true });
-    assert.deepEqual((await service.state()).hiddenUi, { account: false, context: true, sidebarUsage: true });
+    assert.deepEqual((await service.state()).hiddenUi, { ...DEFAULT_HIDDEN_UI, context: true, sidebarUsage: true });
     assert.deepEqual((await new AccountStore(() => file).load()).hiddenUi, {
-      account: false,
+      ...DEFAULT_HIDDEN_UI,
       context: true,
       sidebarUsage: true,
     });

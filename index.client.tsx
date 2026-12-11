@@ -1,6 +1,7 @@
 import {
   useTranslation,
   type PluginClientContext,
+  type PluginComposerItemProps,
   type PluginSidebarItemProps,
   type PluginSurfaceProps,
   type PluginWorkspaceRowBadgeItemProps,
@@ -10,6 +11,9 @@ import { useSyncExternalStore } from "react";
 import { AccountsScreen } from "./client/AccountsScreen";
 import { observeAgents } from "./client/agents";
 import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } from "./client/artifacts";
+import { AgentContextItem } from "./client/bottom/ContextItem";
+import { ObservationContext } from "./client/bottom/ObservationContext";
+import { AgentSpeedItem } from "./client/bottom/SpeedItem";
 import { ComposerAccount } from "./client/composer";
 import { antigravityLogoSvg } from "./client/logo";
 import { errorMessage, messages } from "./client/messages";
@@ -62,11 +66,31 @@ export default function contribute(client: PluginClientContext) {
       </AccountsClientContext.Provider>
     );
   }
-  function Composer() {
+  function AccountComposerItem(props: PluginComposerItemProps) {
     observation.useNotifications();
     return (
       <AccountsClientContext.Provider value={client}>
-        <ComposerAccount />
+        <ObservationContext.Provider value={observation}>
+          <ComposerAccount {...props} />
+        </ObservationContext.Provider>
+      </AccountsClientContext.Provider>
+    );
+  }
+  function ContextComposerItem(props: PluginComposerItemProps) {
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <ObservationContext.Provider value={observation}>
+          <AgentContextItem {...props} />
+        </ObservationContext.Provider>
+      </AccountsClientContext.Provider>
+    );
+  }
+  function SpeedComposerItem(props: PluginComposerItemProps) {
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <ObservationContext.Provider value={observation}>
+          <AgentSpeedItem {...props} />
+        </ObservationContext.Provider>
       </AccountsClientContext.Provider>
     );
   }
@@ -164,7 +188,9 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       onSelect: ({ openPanel }) => openPanel(ARTIFACTS_PANEL_ID),
     }),
-    client.addComposerItem({ id: "account", Component: Composer }),
+    client.addComposerItem({ id: "account", Component: AccountComposerItem }),
+    client.addComposerItem({ id: "context", Component: ContextComposerItem }),
+    client.addComposerItem({ id: "speed", Component: SpeedComposerItem }),
     client.addAttachmentSource(artifactsAttachmentSource),
     client.addTimelineRenderer({ kind: FALLBACK_TIMELINE_KIND, version: 1, schema: fallbackEventSchema, Component: FallbackNote }),
     client.addTimelineRenderer({ kind: SUBAGENT_TIMELINE_KIND, version: 1, schema: subagentCardSchema, Component: subagents.SubagentCardRow }),

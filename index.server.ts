@@ -3,6 +3,7 @@ import {
   SYSTEM_ACCOUNT_ID,
   accountRemovalPreviewRpc,
   agentTasksRpc,
+  agentTelemetryRpc,
   cancelPendingSwitchRpc,
   cancelSignInRpc,
   clearCooldownRpc,
@@ -56,6 +57,7 @@ import { ArtifactReader } from "./server/artifacts";
 import { ContextReader } from "./server/context";
 import { FallbackController } from "./server/fallback";
 import {
+  AgentIdStamper,
   PendingSwitches,
   cancelPendingSwitch,
   countActiveAgentsOnAccount,
@@ -70,11 +72,15 @@ import { UsageStatsReader } from "./server/stats";
 import { AccountHistory } from "./server/accountHistory";
 import { SubagentReader } from "./server/subagents";
 import { createUsageSource } from "./server/usage";
+import type { PaseoApi } from "./server/types";
 
 export default function contribute(server: PluginServerContext) {
   const history = new AccountHistory();
   const service = new AccountService(history);
   const pending = new PendingSwitches(() => service.store.isWritable());
+  const stamper = new AgentIdStamper(pending);
+  const hostPaseo = (server as { paseo?: PaseoApi }).paseo;
+  if (hostPaseo) stamper.stampAllLiveOnce(hostPaseo);
   const accountState = async () => {
     const state = await service.state();
     return { ...state, problems: [...state.problems, ...pending.problems()] };
@@ -168,6 +174,7 @@ export default function contribute(server: PluginServerContext) {
 
   const fallback = new FallbackController(service, pending, orchestrator);
   const removers: Array<() => void | Promise<void>> = [fallback.register(server, () => registerHooks(server, service, pending, fallback, {
+    stamper,
     onTurnStart: at => service.syncUsageIdentity(at),
     onConversationAccount: (conversationId, accountId, at = Date.now()) => {
       const label = service.labelOf(accountId);
@@ -184,7 +191,8 @@ export default function contribute(server: PluginServerContext) {
   removers.push(...orchestrator.register());
   server.registerUsageSource(createUsageSource(service));
 
-  server.handle(listAccountsRpc, async ({ refresh }) => {
+  server.handle(listAccountsRpc, async ({ refresh }, { paseo }) => {
+    stamper.stampAllLiveOnce(paseo);
     await ready;
     if (refresh) service.startRefreshAll({ forcePlan: true });
     return accountState();
@@ -440,8 +448,17 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(contextUsageRpc, async ({ agentIds }, { paseo }) => {
+    stamper.stampAllLiveOnce(paseo);
     await ready;
     return context.usage(paseo, agentIds, pricing.snapshot());
+  });
+
+  server.handle(agentTelemetryRpc, async ({ agentId }, { paseo }) => {
+    stamper.stampAllLiveOnce(paseo);
+    await ready;
+    return context.telemetry(paseo, agentId, pricing.snapshot(), (conversationId) =>
+      stats.subagentTotals(conversationId, pricing.snapshot()),
+    );
   });
 
   server.handle(listSubagentsRpc, async ({ agentId }, { paseo }) => subagents.list(paseo, agentId));
@@ -488,7 +505,8 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // Must return synchronously: a returned promise closes the subscription when it settles.
-  server.handle(watchAccountsSubscription, (_input, { push, signal }) => {
+  server.handle(watchAccountsSubscription, (_input, { paseo, push, signal }) => {
+    stamper.stampAllLiveOnce(paseo);
     const stop = service.onChange((revision) => {
       void push({ revision }).catch(() => undefined);
     });
