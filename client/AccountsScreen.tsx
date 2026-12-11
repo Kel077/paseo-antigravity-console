@@ -893,6 +893,30 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                 </ConsoleSettingsRow>
                 <ConsoleSettingsRow
                   visual={visual}
+                  label={t("settings.showNativeContext")}
+                  hint={t("settings.showNativeContextHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showNativeContext")}
+                    value={!data.hiddenUi.nativeContext}
+                    onValueChange={(shown) => updateHiddenUi({ nativeContext: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showSpeedItem")}
+                  hint={t("settings.showSpeedItemHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showSpeedItem")}
+                    value={!data.hiddenUi.speed}
+                    onValueChange={(shown) => updateHiddenUi({ speed: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
                   label={t("settings.showSidebarUsage")}
                   hint={t("settings.showSidebarUsageHint")}
                 >

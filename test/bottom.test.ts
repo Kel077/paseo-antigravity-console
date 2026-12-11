@@ -1,0 +1,254 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  buildDualChartLayout,
+  computeSegment,
+  computeSpeedBounds,
+} from "../client/bottom/chartGeometry";
+import {
+  contextCategoryKey,
+  getContextStatus,
+  normalizeContextBreakdown,
+} from "../client/bottom/contextLogic";
+import { computePopoverRect, isSheetLayout } from "../client/bottom/geometry";
+import {
+  classifyCacheStatus,
+  formatDurationCompact,
+  speedVsAverage,
+} from "../client/bottom/speedLogic";
+import type { ContextUsage } from "../shared/contracts";
+import {
+  sampleContextUsage,
+  sampleContextUsageCompacted,
+  sampleTelemetry,
+  sampleTelemetryEmpty,
+} from "./fixtures/telemetry";
+
+test("context status: label, tone, compaction state, and near-compaction threshold", () => {
+  const normal = getContextStatus(sampleContextUsage, "en-US");
+  assert.equal(normal.usedText, "232K");
+  assert.equal(normal.pctText, "45%");
+  assert.equal(normal.tone, "accent");
+  assert.equal(normal.nearCompaction, false);
+  assert.equal(normal.compacted, false);
+
+  const atLimitThreshold: ContextUsage = {
+    ...sampleContextUsage,
+    used: 435_200, // 85% of 512,000
+    size: 512_000,
+    sizeSource: "limit",
+  };
+  const near = getContextStatus(atLimitThreshold, "en-US");
+  assert.equal(near.tone, "danger");
+  assert.equal(near.nearCompaction, true);
+  assert.equal(near.pctText, "85%");
+
+  const highWithoutLimit: ContextUsage = {
+    ...sampleContextUsage,
+    used: 900_000,
+    size: 1_000_000,
+    sizeSource: "agy",
+  };
+  const highAgy = getContextStatus(highWithoutLimit, "en-US");
+  assert.equal(highAgy.tone, "danger");
+  assert.equal(highAgy.nearCompaction, false);
+
+  const warningBand: ContextUsage = {
+    ...sampleContextUsage,
+    used: 600_000,
+    size: 1_000_000,
+    sizeSource: "limit",
+  };
+  assert.equal(getContextStatus(warningBand, "en-US").tone, "warning");
+  assert.equal(getContextStatus(warningBand, "en-US").nearCompaction, false);
+
+  const compacted = getContextStatus(sampleContextUsageCompacted, "zh-CN");
+  assert.equal(compacted.compacted, true);
+  assert.equal(compacted.nearCompaction, false);
+
+  const noSize: ContextUsage = {
+    ...sampleContextUsage,
+    size: null,
+    sizeSource: null,
+  };
+  const unknown = getContextStatus(noSize, "en-US");
+  assert.equal(unknown.tone, "neutral");
+  assert.equal(unknown.pctText, null);
+  assert.equal(unknown.nearCompaction, false);
+});
+
+test("context breakdown: extracts acp_system_prompt, drops empty Unspecified, localizes labels", () => {
+  const normalized = normalizeContextBreakdown(sampleTelemetry.context.breakdown!);
+  assert.equal(normalized.some((item) => item.key === "unspecified"), false);
+
+  const paseo = normalized.find((item) => item.isPaseoInjected);
+  assert.ok(paseo);
+  assert.equal(paseo.key, "paseoInjected");
+  assert.equal(paseo.tokens, 3158);
+
+  // Descending order by tokens
+  for (let i = 1; i < normalized.length; i += 1) {
+    assert.ok(normalized[i - 1]!.tokens >= normalized[i]!.tokens);
+  }
+
+  // Partial deduction leaves remaining Unspecified row
+  const partial = normalizeContextBreakdown([
+    {
+      label: "Unspecified",
+      tokens: 5000,
+      children: [{ label: "acp_system_prompt", tokens: 3158 }],
+    },
+  ]);
+  assert.equal(partial.length, 2);
+  assert.equal(partial[0]!.key, "paseoInjected");
+  assert.equal(partial[0]!.tokens, 3158);
+  assert.equal(partial[1]!.key, "unspecified");
+  assert.equal(partial[1]!.tokens, 1842);
+
+  // Category label mappings + unknown passthrough
+  assert.equal(contextCategoryKey("Chat Messages"), "chatMessages");
+  assert.equal(contextCategoryKey("Tools"), "tools");
+  assert.equal(contextCategoryKey("Mcp Tools"), "mcpTools");
+  assert.equal(contextCategoryKey("MCP Tools"), "mcpTools");
+  assert.equal(contextCategoryKey("Skills"), "skills");
+  assert.equal(contextCategoryKey("Rules"), "rules");
+  assert.equal(contextCategoryKey("System Prompt"), "systemPrompt");
+  assert.equal(contextCategoryKey("Subagents"), "subagents");
+  assert.equal(contextCategoryKey("Plugins"), "plugins");
+  assert.equal(contextCategoryKey("Memories"), "memories");
+  assert.equal(contextCategoryKey("Memory files"), "memories");
+  assert.equal(contextCategoryKey("Unspecified"), "unspecified");
+  assert.equal(contextCategoryKey("Custom Unknown"), null);
+});
+
+test("speed logic: cache freshness boundaries and speed-vs-average delta", () => {
+  const endAt = sampleContextUsage.lastCall!.endAt;
+
+  assert.deepEqual(classifyCacheStatus(endAt, endAt), { tier: "warm", tone: "success", ageSeconds: 0 });
+  assert.deepEqual(classifyCacheStatus(endAt, endAt + 179_999), {
+    tier: "warm",
+    tone: "success",
+    ageSeconds: 179.999,
+  });
+  assert.deepEqual(classifyCacheStatus(endAt, endAt + 180_000), {
+    tier: "cooling",
+    tone: "warning",
+    ageSeconds: 180,
+  });
+  assert.deepEqual(classifyCacheStatus(endAt, endAt + 299_999), {
+    tier: "cooling",
+    tone: "warning",
+    ageSeconds: 299.999,
+  });
+  assert.deepEqual(classifyCacheStatus(endAt, endAt + 300_000), {
+    tier: "stale",
+    tone: "neutral",
+    ageSeconds: 300,
+  });
+  // Clock skew protection
+  assert.deepEqual(classifyCacheStatus(endAt, endAt - 5000), {
+    tier: "warm",
+    tone: "success",
+    ageSeconds: 0,
+  });
+
+  // Fixture comparison: 114.6 vs 122.2 -> 6% below avg
+  assert.deepEqual(
+    speedVsAverage(sampleContextUsage.lastCall!.tps, sampleTelemetry.averages.tps),
+    { direction: "below", pct: 6, tone: "warning" },
+  );
+  assert.deepEqual(speedVsAverage(146.64, 122.2), { direction: "above", pct: 20, tone: "success" });
+  assert.deepEqual(speedVsAverage(122.2, 122.2), { direction: "even", pct: 0, tone: "neutral" });
+  assert.equal(speedVsAverage(null, 122.2), null);
+  assert.equal(speedVsAverage(114.6, null), null);
+  assert.equal(speedVsAverage(114.6, 0), null);
+
+  assert.equal(formatDurationCompact(72, "zh-CN"), "1分12秒");
+  assert.equal(formatDurationCompact(72, "en-US"), "1m 12s");
+});
+
+test("chart geometry: segment length, angle, single-point fallback, and dual-axis layout", () => {
+  const horiz = computeSegment(0, 10, 100, 10, 2);
+  assert.equal(horiz.length, 100);
+  assert.equal(horiz.angleDeg, 0);
+  assert.equal(horiz.mx, 50);
+  assert.equal(horiz.my, 10);
+  assert.equal(horiz.left, 0);
+  assert.equal(horiz.top, 9);
+
+  const diag = computeSegment(0, 0, 30, 40, 2);
+  assert.equal(diag.length, 50);
+  assert.ok(Math.abs(diag.angleDeg - (Math.atan2(40, 30) * 180) / Math.PI) < 1e-9);
+  assert.equal(diag.mx, 15);
+  assert.equal(diag.my, 20);
+
+  // Single sample: only point, zero segments
+  const single = buildDualChartLayout(sampleTelemetry.recent.slice(0, 1), 300, 84);
+  assert.equal(single.speedPoints.length, 1);
+  assert.equal(single.speedSegments.length, 0);
+  assert.equal(single.cachePoints.length, 1);
+  assert.equal(single.cacheSegments.length, 0);
+  assert.equal(single.speedPoints[0]!.x, 150);
+
+  // 20 samples: 19 segments each, 3 grid lines, adaptive bounds
+  const multi = buildDualChartLayout(sampleTelemetry.recent, 300, 84);
+  assert.equal(multi.gridYs.length, 3);
+  assert.equal(multi.speedPoints.length, 20);
+  assert.equal(multi.speedSegments.length, 19);
+  assert.equal(multi.cachePoints.length, 20);
+  assert.equal(multi.cacheSegments.length, 19);
+
+  const bounds = computeSpeedBounds(sampleTelemetry.recent.map((s) => s.tps!));
+  assert.ok(bounds.min < 96 && bounds.min >= 0);
+  assert.ok(bounds.max > 162);
+
+  const empty = buildDualChartLayout(sampleTelemetryEmpty.recent, 300, 84);
+  assert.equal(empty.speedPoints.length, 0);
+  assert.equal(empty.speedSegments.length, 0);
+  assert.equal(empty.gridYs.length, 3);
+});
+
+test("popover geometry: left alignment, right-edge pullback, clamping, and maxHeight", () => {
+  // Plenty of space on right -> left-aligned to anchor.x
+  const normal = computePopoverRect(
+    { x: 240, y: 700, width: 96, height: 28 },
+    { width: 1200, height: 800 },
+    340,
+  );
+  assert.equal(normal.left, 240);
+  assert.equal(normal.width, 340);
+  assert.equal(normal.bottom, 108); // 800 - 700 + 8
+  assert.equal(normal.maxHeight, 684); // 700 - 16
+
+  // Overflows right edge -> pulls back right-aligned with anchor
+  const rightAligned = computePopoverRect(
+    { x: 900, y: 700, width: 90, height: 28 },
+    { width: 1000, height: 800 },
+    340,
+  );
+  assert.equal(rightAligned.left, 650); // 900 + 90 - 340
+  assert.ok(rightAligned.left + rightAligned.width <= 1000 - 8);
+
+  // Extreme right edge -> clamped inside 8px window margin
+  const clampedRight = computePopoverRect(
+    { x: 970, y: 700, width: 60, height: 28 },
+    { width: 1000, height: 800 },
+    340,
+  );
+  assert.equal(clampedRight.left, 652); // 1000 - 8 - 340
+
+  // Narrow window -> clamps panel width and keeps 8px margins
+  const narrow = computePopoverRect(
+    { x: 20, y: 500, width: 80, height: 28 },
+    { width: 300, height: 600 },
+    356,
+  );
+  assert.equal(narrow.width, 284);
+  assert.equal(narrow.left, 8);
+  assert.equal(narrow.maxHeight, 484);
+
+  assert.equal(isSheetLayout({ compact: false, platform: "web" }), false);
+  assert.equal(isSheetLayout({ compact: true, platform: "web" }), true);
+  assert.equal(isSheetLayout({ compact: false, platform: "ios" }), true);
+  assert.equal(isSheetLayout({ compact: false, platform: "android" }), true);
+});

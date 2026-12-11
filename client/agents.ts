@@ -1,7 +1,6 @@
 import type {
   PluginButton,
   PluginButtonContentProps,
-  PluginButtonMenuEntry,
   PluginButtonRegistration,
   PluginClientContext,
   PluginText,
@@ -23,14 +22,12 @@ import {
   switchAgentAccountRpc,
   type AccountsState,
   type AccountSummary,
-  type ContextUsage,
   type PendingQuestionInfo,
 } from "../shared/contracts";
-import { ContextPopover, contextStore } from "./context";
-import { percent, tokens, usd } from "./format";
-import { displayLabel, shortPlan } from "./labels";
+import { contextStore } from "./context";
+import { displayLabel } from "./labels";
 import { errorMessage, messages } from "./messages";
-import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary } from "./quota";
+import { compactQuotaSummary } from "./quota";
 import { TasksPopover, countSteps, tasksStore } from "./tools";
 import { subscribeAccountRevisions } from "./useAccounts";
 
@@ -108,12 +105,8 @@ export function observeAgents(
 ) {
   const lifetime = new AbortController();
   const agents = new Map<string, ObservedAgent>();
-  const accountPills = new Map<string, PluginButtonRegistration<PluginText>>();
-  const contextPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const subagentPills = new Map<string, PluginButtonRegistration<PluginText>>();
   const tasksPills = new Map<string, PluginButtonRegistration<PluginText>>();
-  const accountPillSigs = new Map<string, string>();
-  const contextPillSigs = new Map<string, string>();
   const subagentPillSigs = new Map<string, string>();
   const tasksPillSigs = new Map<string, string>();
   const subagentCounts = new Map<string, { total: number; running: number }>();
@@ -125,7 +118,6 @@ export function observeAgents(
   const lastRecoveryToastByAccount = new Map<string, number>();
   let stopped = false;
   let seededRecoveries = false;
-  const nativeContext = new Set<string>();
   const listeners = new Set<() => void>();
   const presenters = new Map<symbol, ToastApi>();
   let pendingNotice: string | undefined;
@@ -214,8 +206,7 @@ export function observeAgents(
       const result = await client.rpc(switchAgentAccountRpc, { agentId, accountId: account.id, when });
       if (result.result === "scheduled") scheduledSwitches.set(agentId, account.id);
       else scheduledSwitches.delete(agentId);
-      const tracked = agents.get(agentId);
-      if (tracked) renderAccountPill(tracked);
+      emit();
       notify(client.i18n.t(messages, result.result, { label: nameOf(result.accountLabel, account.kind) }));
     } catch (reason) {
       notify(errorMessage(reason));
@@ -229,195 +220,13 @@ export function observeAgents(
       const tracked = agents.get(agentId);
       if (tracked) {
         tracked.pendingAccount = null;
-        renderAccountPill(tracked);
       }
+      emit();
       if (result.cancelled) {
         notify(client.i18n.t(messages, "pendingSwitchCancelled"));
       }
     } catch (reason) {
       notify(errorMessage(reason));
-    }
-  }
-
-  // ---- Account pill -------------------------------------------------------------------------
-
-  function renderAccountPill(agent: ObservedAgent) {
-    if (!agent.workspace || !accounts || accounts.hiddenUi.account) {
-      accountPills.get(agent.id)?.remove();
-      accountPills.delete(agent.id);
-      accountPillSigs.delete(agent.id);
-      return;
-    }
-    const list = accounts.accounts;
-    const current = list.find((account) => account.id === agent.account);
-    const healthy = !current || (current.usable && current.status !== "signed-out");
-    const scheduledTarget = agent.pendingAccount ?? scheduledSwitches.get(agent.id);
-    const labelCounts = new Map<string, number>();
-    for (const account of list) {
-      const display = nameOf(account.label, account.kind).toLowerCase();
-      labelCounts.set(display, (labelCounts.get(display) ?? 0) + 1);
-    }
-    const choices: PluginButtonMenuEntry<PluginText>[] = list.map((account) => {
-      const selected = account.id === agent.account;
-      const queuedHere = scheduledTarget === account.id;
-      const unavailable = !account.usable || account.status === "signed-out";
-      const display = nameOf(account.label, account.kind);
-      const duplicateName = (labelCounts.get(display.toLowerCase()) ?? 0) > 1;
-      const disambiguator = duplicateName ? (account.email ?? account.id) : null;
-      const planTag = shortPlan(account.plan, display);
-      const quota = compactQuotaSummary(account, agent.model, client.i18n.locale);
-      const cooling = activeCooldownForModel(account, agent.model);
-      const supported = accountSupportsModel(account, agent.model);
-      const action = (when: "now" | "after-turn") => ({
-        kind: "action" as const,
-        onPress: () => switchTo(agent.id, account, when),
-      });
-      return {
-        kind: "item",
-        id: account.id,
-        title: [
-          display,
-          disambiguator,
-          account.note,
-          quota,
-          supported === false ? client.i18n.t(messages, "modelUnsupported") : null,
-          cooling ? client.i18n.t(messages, "coolingShort") : null,
-          planTag,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        icon: selected
-          ? "Check"
-          : queuedHere
-            ? "Clock"
-            : unavailable
-              ? "UserX"
-              : supported === false || cooling
-                ? "TriangleAlert"
-                : "UserRound",
-        disabled: (selected && !scheduledTarget) || unavailable,
-        behavior:
-          agent.running && !selected
-            ? {
-                kind: "menu",
-                items: [
-                  { kind: "item", id: "now", title: messages.message("now"), icon: "Zap", behavior: action("now") },
-                  { kind: "item", id: "after", title: messages.message("after"), icon: "Clock", behavior: action("after-turn") },
-                ],
-              }
-            : action("now"),
-      };
-    });
-    if (scheduledTarget && scheduledTarget !== agent.account) {
-      choices.push({ kind: "separator", id: "pending-separator" });
-      choices.push({
-        kind: "item",
-        id: "cancel-pending",
-        title: messages.message("cancelPendingSwitch", {
-          label: accountNameOf(scheduledTarget, list),
-        }),
-        icon: "X",
-        behavior: { kind: "action", onPress: () => cancelScheduledSwitch(agent.id) },
-      });
-    }
-    if (choices.length) choices.push({ kind: "separator", id: "separator" });
-    choices.push({
-      kind: "item",
-      id: "manage",
-      title: messages.message("manage"),
-      icon: "Settings2",
-      behavior: { kind: "action", onPress: () => client.openScreen({ screenId: "accounts" }) },
-    });
-    const baseLabel = accountNameOf(agent.account, list);
-    const label =
-      scheduledTarget && scheduledTarget !== agent.account
-        ? `${baseLabel} → ${accountNameOf(scheduledTarget, list)}`
-        : baseLabel;
-    const choiceSig = choices
-      .map((entry) =>
-        entry.kind === "separator"
-          ? "-"
-          : `${entry.id}:${typeof entry.title === "string" ? entry.title : ""}:${typeof entry.icon === "string" ? entry.icon : ""}:${entry.disabled ? 1 : 0}`,
-      )
-      .join("|");
-    const sig = `${agent.workspace}|${healthy ? 1 : 0}|${agent.running ? 1 : 0}|${scheduledTarget ?? ""}|${label}|${client.i18n.locale}|${choiceSig}`;
-    const pill = accountPills.get(agent.id);
-    if (pill && accountPillSigs.get(agent.id) === sig) return;
-    accountPillSigs.set(agent.id, sig);
-    const button: PluginButton<PluginText> = {
-      icon: healthy ? "UserRound" : "UserX",
-      title: healthy ? messages.message("pill") : messages.message("pillSignedOut"),
-      label,
-      behavior: { kind: "menu", items: choices },
-    };
-    if (pill) pill.update(button);
-    else {
-      accountPills.set(
-        agent.id,
-        client.addComposerPill({ id: "account", agentId: agent.id, workspaceId: agent.workspace, button }),
-      );
-    }
-  }
-
-  // ---- Context & Session totals pill --------------------------------------------------------
-
-  function contextLabel(usage: ContextUsage | null | undefined, isNative: boolean): PluginText | null {
-    if (isNative) {
-      const session = usage?.session;
-      if (!session || session.requests <= 0) return null;
-      const totalTokens = session.input + session.cached + session.output;
-      if (session.pricedRequests > 0) {
-        return `${usd(session.cost, client.i18n.locale)} · ${tokens(totalTokens)}`;
-      }
-      return tokens(totalTokens);
-    }
-    if (!usage) return messages.message("context.labelEmpty");
-    if (!usage.size) return messages.message("context.labelNoSize", { used: tokens(usage.used) });
-    return messages.message("context.label", {
-      used: tokens(usage.used),
-      size: tokens(usage.size),
-      pct: percent(usage.used / usage.size, client.i18n.locale),
-    });
-  }
-
-  function renderContextPill(agent: ObservedAgent) {
-    if (!agent.workspace || !accounts || accounts.hiddenUi.context) {
-      contextPills.get(agent.id)?.remove();
-      contextPills.delete(agent.id);
-      contextPillSigs.delete(agent.id);
-      return;
-    }
-    const isNative = nativeContext.has(agent.id);
-    const usage = contextStore.get(agent.id);
-    const label = contextLabel(usage, isNative);
-    if (label === null) {
-      contextPills.get(agent.id)?.remove();
-      contextPills.delete(agent.id);
-      contextPillSigs.delete(agent.id);
-      return;
-    }
-    const session = usage?.session;
-    const sessionSig = session
-      ? `${session.requests}:${session.input}:${session.cached}:${session.output}:${session.pricedRequests}:${session.cost}`
-      : "";
-    const sig = usage
-      ? `${agent.workspace}|${isNative ? 1 : 0}|${usage.used}|${usage.size ?? ""}|${sessionSig}|${client.i18n.locale}`
-      : `${agent.workspace}|${isNative ? 1 : 0}|empty|${client.i18n.locale}`;
-    const pill = contextPills.get(agent.id);
-    if (pill && contextPillSigs.get(agent.id) === sig) return;
-    contextPillSigs.set(agent.id, sig);
-    const button: PluginButton<PluginText> = {
-      icon: isNative ? "Activity" : "Gauge",
-      title: isNative ? messages.message("context.sessionTitle") : messages.message("context.title"),
-      label,
-      behavior: { kind: "popover", Content: ContextPopover },
-    };
-    if (pill) pill.update({ icon: button.icon, title: button.title, label: button.label });
-    else {
-      contextPills.set(
-        agent.id,
-        client.addComposerPill({ id: "context", agentId: agent.id, workspaceId: agent.workspace, button }),
-      );
     }
   }
 
@@ -591,42 +400,9 @@ export function observeAgents(
           const agent = agents.get(id);
           if (!agent || (sessionGen.get(id) ?? 0) !== startGen.get(id)) continue;
           lastPolledAt.set(id, Date.now());
-          const prevNative = nativeContext.has(id);
           const nextNative = nativeSet.has(id);
-          const nativeChanged = prevNative !== nextNative;
-          if (nextNative) nativeContext.add(id);
-          else nativeContext.delete(id);
-
-          const prevUsage = contextStore.get(id) ?? null;
           const nextUsage = contextRes.usage[id] ?? null;
-          const prevSession = prevUsage?.session ?? null;
-          const nextSession = nextUsage?.session ?? null;
-          const sessionChanged =
-            (prevSession === null) !== (nextSession === null) ||
-            (prevSession !== null &&
-              nextSession !== null &&
-              (prevSession.requests !== nextSession.requests ||
-                prevSession.input !== nextSession.input ||
-                prevSession.cached !== nextSession.cached ||
-                prevSession.output !== nextSession.output ||
-                prevSession.cost !== nextSession.cost ||
-                prevSession.pricedRequests !== nextSession.pricedRequests));
-          const usageChanged =
-            (prevUsage === null) !== (nextUsage === null) ||
-            sessionChanged ||
-            (prevUsage !== null &&
-              nextUsage !== null &&
-              (prevUsage.used !== nextUsage.used ||
-                prevUsage.size !== nextUsage.size ||
-                prevUsage.input !== nextUsage.input ||
-                prevUsage.cached !== nextUsage.cached ||
-                prevUsage.output !== nextUsage.output ||
-                prevUsage.sizeSource !== nextUsage.sizeSource ||
-                prevUsage.updatedAt !== nextUsage.updatedAt ||
-                prevUsage.model !== nextUsage.model));
-          if (usageChanged || nativeChanged) {
-            contextStore.set(id, nextUsage, nextNative);
-          }
+          contextStore.set(id, nextUsage, nextNative);
 
           // Only overwrite subagent counts when the RPC succeeded, avoiding flicker on transient failures.
           let subagentChanged = false;
@@ -647,9 +423,6 @@ export function observeAgents(
             const pendingInfo = pendingRes.pending[id];
             if (pendingInfo) pendingQuestionsByAgent.set(id, pendingInfo);
             else pendingQuestionsByAgent.delete(id);
-          }
-          if (nativeChanged || usageChanged || (!nextNative && !contextPills.has(id))) {
-            renderContextPill(agent);
           }
           if (subagentChanged) {
             renderSubagentPill(agent);
@@ -673,34 +446,16 @@ export function observeAgents(
 
   // ---- Accounts -----------------------------------------------------------------------------
 
-  let cooldownTimer: Timer | undefined;
-  function scheduleCooldownRefresh() {
-    clearTimeout(cooldownTimer);
-    if (lifetime.signal.aborted || !accounts) return;
-    const now = Date.now();
-    let earliest = Infinity;
-    for (const account of accounts.accounts) {
-      for (const cooldown of account.cooldowns) {
-        const until = Date.parse(cooldown.until);
-        if (Number.isFinite(until) && until > now && until < earliest) earliest = until;
-      }
-    }
-    if (!Number.isFinite(earliest)) return;
-    const waitMs = Math.min(2_147_483_647, Math.max(250, earliest - now + 250));
-    cooldownTimer = setTimeout(() => {
-      if (lifetime.signal.aborted) return;
-      agents.forEach(renderAccountPill);
-      scheduleCooldownRefresh();
-    }, waitMs);
-  }
-
   function applyAccounts(next: AccountsState) {
     if (lifetime.signal.aborted || (accounts && accounts.revision > next.revision)) return;
-    const prevHiddenContext = accounts?.hiddenUi.context;
     accounts = next;
+    let switchesChanged = false;
     for (const [agentId, targetId] of scheduledSwitches.entries()) {
       const target = next.accounts.find((entry) => entry.id === targetId);
-      if (!target || !target.usable || target.status === "signed-out") scheduledSwitches.delete(agentId);
+      if (!target || !target.usable || target.status === "signed-out") {
+        scheduledSwitches.delete(agentId);
+        switchesChanged = true;
+      }
     }
     const recoveries = next.recentRecoveries ?? [];
     if (!seededRecoveries) {
@@ -727,11 +482,7 @@ export function observeAgents(
         );
       }
     }
-    agents.forEach(renderAccountPill);
-    if (prevHiddenContext !== next.hiddenUi.context) {
-      agents.forEach(renderContextPill);
-    }
-    scheduleCooldownRefresh();
+    if (switchesChanged) emit();
   }
 
   let retry: Timer | undefined;
@@ -776,12 +527,6 @@ export function observeAgents(
     if (had) sessionGen.set(id, (sessionGen.get(id) ?? 0) + 1);
     confirmAfterSwitch.delete(id);
     pendingTaskAgents.delete(id);
-    accountPills.get(id)?.remove();
-    accountPills.delete(id);
-    accountPillSigs.delete(id);
-    contextPills.get(id)?.remove();
-    contextPills.delete(id);
-    contextPillSigs.delete(id);
     subagentPills.get(id)?.remove();
     subagentPills.delete(id);
     subagentPillSigs.delete(id);
@@ -792,7 +537,6 @@ export function observeAgents(
     pendingQuestionsByAgent.delete(id);
     scheduledSwitches.delete(id);
     lastPolledAt.delete(id);
-    nativeContext.delete(id);
     contextStore.delete(id);
     tasksStore.delete(id);
     return had;
@@ -841,8 +585,6 @@ export function observeAgents(
     }
     renderTasksPill(member);
     if (sessionChanged) void refreshTasks([row.id]);
-    renderAccountPill(member);
-    renderContextPill(member);
     renderSubagentPill(member);
     return true;
   }
@@ -1056,6 +798,10 @@ export function observeAgents(
     refreshContext: () => pollContext(true),
     /** Debounced fast sync triggered when a timeline `update_steps` call completes. */
     syncTasksSoon,
+    switchTo,
+    cancelScheduledSwitch,
+    scheduledSwitchFor: (agentId: string) => scheduledSwitches.get(agentId) ?? null,
+    openAccountsScreen: () => client.openScreen({ screenId: "accounts" }),
     stop() {
       if (stopped) return;
       stopped = true;
@@ -1065,23 +811,16 @@ export function observeAgents(
       clearTimeout(retry);
       clearTimeout(reconnect);
       clearTimeout(soon);
-      clearTimeout(cooldownTimer);
       clearTimeout(tasksTimer);
       pendingTaskAgents.clear();
       confirmAfterSwitch.clear();
       readingTasks.clear();
       clearInterval(contextTimer);
       slashAccount();
-      accountPills.forEach((pill) => pill.remove());
-      contextPills.forEach((pill) => pill.remove());
       subagentPills.forEach((pill) => pill.remove());
       tasksPills.forEach((pill) => pill.remove());
-      accountPills.clear();
-      contextPills.clear();
       subagentPills.clear();
       tasksPills.clear();
-      accountPillSigs.clear();
-      contextPillSigs.clear();
       subagentPillSigs.clear();
       tasksPillSigs.clear();
       subagentCounts.clear();
