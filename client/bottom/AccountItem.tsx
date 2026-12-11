@@ -17,7 +17,7 @@ import {
 } from "../../shared/contracts";
 import { displayLabel, shortPlan } from "../labels";
 import { messages } from "../messages";
-import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary } from "../quota";
+import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary, tightestQuotaPercent } from "../quota";
 import { font, radius, space, tabular, tint } from "../theme";
 import { Divider } from "../ui";
 import { useAccounts } from "../useAccounts";
@@ -74,7 +74,8 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
     scheduledTarget && scheduledTarget !== currentAccountId
       ? `${baseLabel} → ${accountNameOf(scheduledTarget)}`
       : baseLabel;
-  const buttonQuota = current && healthy ? compactQuotaSummary(current, model, locale) : null;
+  const buttonQuota = current && healthy ? tightestQuotaPercent(current, model, locale) : null;
+  const fullQuota = current && healthy ? compactQuotaSummary(current, model, locale) : null;
 
   const labelCounts = new Map<string, number>();
   for (const account of list) {
@@ -93,7 +94,7 @@ export function AgentAccountItem({ theme, layout }: PluginComposerItemProps) {
       theme={theme}
       layout={layout}
       preferredWidth={320}
-      accessibilityLabel={healthy ? t("pill") : t("pillSignedOut")}
+      accessibilityLabel={healthy ? [t("pill"), label, fullQuota].filter(Boolean).join(", ") : t("pillSignedOut")}
       closeLabel={t("dialog.close")}
       trigger={() => (
         <>

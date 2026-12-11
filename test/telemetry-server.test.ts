@@ -330,7 +330,7 @@ test("compaction calls count in session & totals, stay out of timedRequests/last
   assert.equal(usage1.compactedSinceLastCall, false); // g2 at t0+60s > t0+30s
   assert.equal(usage1.lastCall?.at, t0 + 60_000);
   assert.equal(usage1.lastCall?.endAt, t0 + 66_000);
-  assert.equal(usage1.lastCall?.tps, 100);
+  assert.equal(usage1.lastCall?.tps, 500 / 6);
   assert.equal(usage1.lastCall?.cacheHit, 0.7);
   assert.equal(usage1.lastCall?.model, "gemini-4-hydrogen");
 
@@ -350,8 +350,8 @@ test("compaction calls count in session & totals, stay out of timedRequests/last
     await readConversationTelemetry(conv1, "gemini-4-hydrogen", {}, () => null, cli),
   );
   assert.equal(tel1.recent.length, 2);
-  assert.equal(tel1.averages.tps, 1500 / 15);
-  assert.equal(tel1.averages.peakTps, 100); // g1=100, g2=100
+  assert.equal(tel1.averages.tps, 1500 / 18);
+  assert.equal(tel1.averages.peakTps, 500 / 6); // g1=1000/12, g2=500/6
   assert.equal(tel1.averages.firstTokenSeconds, 1.5);
   assert.equal(tel1.time.modelSeconds, 18);
   assert.equal(tel1.time.toolSteps, 3);
@@ -742,4 +742,100 @@ test("AGENT_ID_METADATA_KEY stamping: fire-and-forget on open/create and once on
   await createAfter({ agent: { id: "ag-created", provider: "antigravity", metadata: {} } }, { paseo: fakePaseo });
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(metadataMap.get("ag-created")?.[AGENT_ID_METADATA_KEY], "ag-created");
+});
+
+test("speed (tok/s) uses output / (firstTokenSeconds + generationSeconds) across lastCall, recent, and averages", async (t) => {
+  const dir = tempRoot(t);
+  const cli = path.join(dir, "cli");
+  const t0 = Date.UTC(2026, 11, 10, 16, 0, 0);
+  const conv = uuid(20);
+
+  createConvDb(
+    path.join(cli, "conversations", `${conv}.db`),
+    [
+      // Short streaming tail after long thinking/pre-stream: 11333 / (61.8 + 0.3) ≈ 182.496 tok/s
+      {
+        id: "s1",
+        input: 1_000,
+        cached: 0,
+        output: 11_333,
+        modelId: "gemini-4-neon",
+        label: "Gemini 4 Neon (High)",
+        firstTokenSeconds: 61.8,
+        generationSeconds: 0.3,
+      },
+      // generationSeconds === 0 but firstTokenSeconds > 0 -> must still produce non-null speed (200 / 4 = 50)
+      {
+        id: "s2",
+        input: 500,
+        cached: 0,
+        output: 200,
+        modelId: "gemini-4-neon",
+        label: "Gemini 4 Neon (High)",
+        firstTokenSeconds: 4,
+        generationSeconds: 0,
+      },
+      // Both firstTokenSeconds === 0 and generationSeconds === 0 -> tps must be null
+      {
+        id: "s3",
+        input: 100,
+        cached: 0,
+        output: 100,
+        modelId: "gemini-4-neon",
+        label: "Gemini 4 Neon (High)",
+        firstTokenSeconds: 0,
+        generationSeconds: 0,
+      },
+    ],
+    [
+      { idx: 0, stepType: 15, createdMs: t0, requestId: "s1" },
+      { idx: 1, stepType: 15, createdMs: t0 + 70_000, requestId: "s2" },
+      {
+        idx: 2,
+        stepType: STEP_TYPE_CHECKPOINT,
+        status: 5,
+        createdMs: t0 + 80_000,
+        ckptUsage: { input: 500, output: 999, cached: 0, id7: "c-speed" },
+      },
+      { idx: 3, stepType: 15, createdMs: t0 + 90_000, requestId: "s3" },
+    ],
+  );
+
+  const tel = agentTelemetrySchema.parse(
+    await readConversationTelemetry(conv, "gemini-4-neon", {}, () => null, cli),
+  );
+  const expectedS1 = 11_333 / 62.1;
+  assert.ok(Math.abs((tel.recent[0]?.tps ?? 0) - expectedS1) < 1e-6);
+  assert.equal(tel.recent[1]?.tps, 50);
+  assert.equal(tel.recent[2]?.tps, null);
+  assert.ok(tel.averages.peakTps !== null && tel.averages.peakTps <= expectedS1 + 1e-9);
+  assert.ok(Math.abs(tel.averages.peakTps! - expectedS1) < 1e-6);
+  // Compaction output (999) is excluded from averages.tps and recentTps
+  const expectedAvg = (11_333 + 200 + 100) / (61.8 + 0.3 + 4);
+  assert.ok(Math.abs((tel.averages.tps ?? 0) - expectedAvg) < 1e-6);
+  assert.ok(Math.abs((tel.averages.recentTps ?? 0) - expectedAvg) < 1e-6);
+
+  const usage = contextUsageSchema.parse(await readConversationUsage(conv, "gemini-4-neon", {}, cli));
+  assert.equal(usage.lastCall?.tps, null); // s3 has 0 + 0
+
+  // Verify lastCall.tps when latest call has generationSeconds === 0 and firstTokenSeconds > 0
+  const conv2 = uuid(21);
+  createConvDb(
+    path.join(cli, "conversations", `${conv2}.db`),
+    [
+      {
+        id: "t1",
+        input: 500,
+        cached: 0,
+        output: 200,
+        modelId: "gemini-4-neon",
+        label: "Gemini 4 Neon (High)",
+        firstTokenSeconds: 4,
+        generationSeconds: 0,
+      },
+    ],
+    [{ idx: 0, stepType: 15, createdMs: t0, requestId: "t1" }],
+  );
+  const usage2 = contextUsageSchema.parse(await readConversationUsage(conv2, "gemini-4-neon", {}, cli));
+  assert.equal(usage2.lastCall?.tps, 50);
 });

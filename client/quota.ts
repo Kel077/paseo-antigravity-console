@@ -161,6 +161,26 @@ export function compactQuotaSummary(
   return parts.length > 0 ? parts.join(" / ") : null;
 }
 
+/**
+ * The lowest remaining fraction among `model`'s enabled quota buckets on `account`, formatted as a
+ * percent: the one number the composer toolbar shows. `compactQuotaSummary` has the full breakdown.
+ */
+export function tightestQuotaPercent(
+  account: AccountSummary,
+  model: string | null | undefined,
+  locale: string,
+): string | null {
+  if (account.status !== "signed-in" || !account.quota?.length) return null;
+  const group = groupForPool(account.quota, quotaPoolForModel(model));
+  if (!group) return null;
+  let lowest: number | null = null;
+  for (const bucket of group.buckets) {
+    if (bucket.disabled || bucket.remainingFraction === null) continue;
+    if (lowest === null || bucket.remainingFraction < lowest) lowest = bucket.remainingFraction;
+  }
+  return lowest === null ? null : percent(lowest, locale);
+}
+
 /** Active cooldown affecting `model`'s quota pool on `account`, or null. */
 export function activeCooldownForModel(
   account: AccountSummary,
