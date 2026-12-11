@@ -1157,11 +1157,11 @@ export class UsageStatsReader {
       const gapSeconds = prevTimestamp !== null ? Math.max(0, (record.at - prevTimestamp) / 1000) : null;
       prevTimestamp = record.at;
 
-      const isCompaction = record.kind === "compaction";
-      const responseModel = isCompaction ? null : record.modelId;
+      const isCheckpoint = record.kind === "compaction";
+      const responseModel = isCheckpoint ? null : record.modelId;
       const flags: RequestFlag[] = [];
-      if (isCompaction) {
-        flags.push("compaction");
+      if (isCheckpoint) {
+        if (record.isCompaction) flags.push("compaction");
       } else {
         if (record.error) flags.push("error");
         if (record.retries > 0) flags.push("retried");
@@ -1212,10 +1212,10 @@ export class UsageStatsReader {
         kind: record.kind,
         responseModel,
         thinking: record.thinking,
-        firstTokenSeconds: isCompaction ? null : record.firstTokenSeconds,
-        generationSeconds: isCompaction ? null : record.generationSeconds,
-        retries: isCompaction ? 0 : record.retries,
-        error: isCompaction ? false : record.error,
+        firstTokenSeconds: isCheckpoint ? null : record.firstTokenSeconds,
+        generationSeconds: isCheckpoint ? null : record.generationSeconds,
+        retries: isCheckpoint ? 0 : record.retries,
+        error: isCheckpoint ? false : record.error,
         gapSeconds,
         flags: flags.sort((a, b) => REQUEST_FLAGS.indexOf(a) - REQUEST_FLAGS.indexOf(b)),
       });

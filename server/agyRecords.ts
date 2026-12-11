@@ -441,8 +441,8 @@ export function resolveConversationCalls(
   for (const ckpt of orderedCheckpoints) {
     const at = ckpt.createdAtMs ?? fallbackAt;
     if (ckpt.isCompaction) {
-      compactionsCount += 1;
       if (lastCompactionAt === null || at > lastCompactionAt) lastCompactionAt = at;
+      if (ckpt.hasUsage) compactionsCount += 1;
     }
     if (!ckpt.hasUsage) continue;
     const attributed = attributeGen(at);
@@ -750,7 +750,10 @@ export function buildAgentTelemetry(input: {
     }
   }
 
-  const hasRecords = summary.session.requests > 0 || summary.session.compactions > 0 || steps.toolSteps.size > 0;
+  const hasRecords =
+    summary.session.requests > 0 ||
+    summary.resolved.lastCompactionAt !== null ||
+    steps.toolSteps.size > 0;
   return {
     conversationId,
     updatedAt: hasRecords ? new Date(updatedAtMs).toISOString() : null,
@@ -768,6 +771,7 @@ export function buildAgentTelemetry(input: {
       size: summary.size,
       sizeSource: summary.sizeSource,
       breakdown: latestCategories,
+      compactedSinceLastCall: summary.compactedSinceLastCall,
     },
     compactions: {
       count: summary.session.compactions,
