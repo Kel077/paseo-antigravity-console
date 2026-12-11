@@ -1,7 +1,7 @@
 {
   "name": "paseo-antigravity-console",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Multiple Google accounts with smart auto-routing and fallback, quick quota popover, usage & per-session cost analytics, artifacts & subagent views, question and task cards, Orchestrator model choices, and built-in console themes for Paseo's built-in Antigravity provider.",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,9 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./test/ts-loader.mjs --test test/*.test.ts"
+    "test": "node --import ./test/ts-loader.mjs --test test/*.test.ts",
+    "typecheck:client": "tsc --noEmit -p tsconfig.client.json",
+    "typecheck:server": "tsc --noEmit -p tsconfig.server.json"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.1",

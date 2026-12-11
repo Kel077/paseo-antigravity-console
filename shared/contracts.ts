@@ -36,6 +36,30 @@ export const CREATED_REDIRECT_METADATA_KEY = "antigravity-accounts.createdRedire
 /** Set at `agent.create.before` when the account came from global fallback without workspaceId, so initial `agent.open.before` can apply a workspace default on Paseo 0.17.1-0.17.4. */
 export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.createdDefaultSource";
 
+/**
+ * Agent metadata key holding the agent's own Paseo id (a string equal to the agent id).
+ * Composer items only see `composer.agent.metadata`, not the agent id, so the daemon stamps it.
+ * Writer: the daemon only (server/hooks.ts), for Antigravity agents, fire-and-forget from
+ * `agent.create.after` and `agent.open.before`, plus once at plugin start for unarchived Antigravity
+ * agents that are loaded (status other than "closed"); it writes only when the value is missing or
+ * different. The host bumps an agent's `updatedAt` (its "last activity") on every metadata write,
+ * so the startup pass must never touch closed agents: they get stamped when they are next opened.
+ * Readers (composer items): a missing or non-string value means "not stamped yet": render nothing,
+ * never guess an agent.
+ */
+export const AGENT_ID_METADATA_KEY = "antigravity-accounts.agentId";
+
+/**
+ * Screen param (string) that opens the console screen ("accounts") straight on one conversation's
+ * bill. Writer: the composer bottom items' "Conversation bill ›" links, via
+ * `openScreen({ screenId: "accounts", params: { [ACCOUNTS_SCREEN_CONVERSATION_PARAM]: conversationId } })`
+ * with the conversation id from `agentTelemetryRpc`; without a known id they open the screen with no params.
+ * Reader: AccountsScreen passes it to UsageSection as `focusConversationId`; UsageSection opens the
+ * conversation bill dialog for it once per distinct value (widest range "30d", no account or model
+ * filter). Closing the dialog does not reopen it for the same value. Missing or empty: no dialog.
+ */
+export const ACCOUNTS_SCREEN_CONVERSATION_PARAM = "conversation";
+
 export interface PendingSwitchRecord {
   accountId: string;
   requestId: string;
@@ -326,21 +350,35 @@ export type ConsoleThemeId = z.infer<typeof consoleThemeIdSchema>;
 export const DEFAULT_CONSOLE_THEME: ConsoleThemeId = "host";
 
 /**
- * Plugin UI the user chose to hide. Every flag defaults to false (shown). Persisted in accounts.json;
- * the daemon is the only writer, clients read it from AccountsState and never re-validate it.
+ * Plugin UI the user chose to hide. Persisted in accounts.json; the daemon is the only writer
+ * (server/store.ts fills every missing key from DEFAULT_HIDDEN_UI when loading an older file), clients
+ * read it from AccountsState and never re-validate it.
  */
 export const hiddenUiSchema = z
   .object({
-    /** The account pill above the composer of Antigravity agents. */
+    /** The account item in the composer toolbar (below the input) of running Antigravity agents. */
     account: z.boolean(),
-    /** The context / session cost pill above the composer of Antigravity agents. */
+    /** The context item in the composer toolbar of running Antigravity agents. */
     context: z.boolean(),
     /** The plugin's quota row in the sidebar footer (Paseo's own usage bar is unaffected). */
     sidebarUsage: z.boolean(),
+    /** The generation speed (tok/s) item in the composer toolbar of running Antigravity agents. */
+    speed: z.boolean(),
+    /**
+     * Hides the context item for agents whose provider already reports context usage to Paseo
+     * (`native` in context.usage), since Paseo then shows its own meter. `context: true` hides it always.
+     */
+    nativeContext: z.boolean(),
   })
   .strict();
 export type HiddenUi = z.infer<typeof hiddenUiSchema>;
-export const DEFAULT_HIDDEN_UI: HiddenUi = { account: false, context: false, sidebarUsage: false };
+export const DEFAULT_HIDDEN_UI: HiddenUi = {
+  account: false,
+  context: false,
+  sidebarUsage: false,
+  speed: false,
+  nativeContext: true,
+};
 
 /** Automatic account fallback when an Antigravity turn fails. */
 export const fallbackSettingsSchema = z.object({
@@ -708,15 +746,76 @@ export const watchAccountsSubscription = defineSubscription({
   event: z.object({ revision: z.number().int().nonnegative() }),
 });
 
+/*
+ * agy record facts these contracts rely on (verified on agy 1.5.x conversation DBs, 2026-12-10):
+ * - `gen_metadata.data` root: 1 = chat call, 5 = error string (non-empty when the call failed).
+ *   Chat call: 4 = usage (2 new input, 3 output = thinking + response, 5 cache reads, 7 response id,
+ *   9 thinking, 10 response), 11 / 12 = time to first token / streaming time (Durations),
+ *   14 = automatic retries, 19 = response model id, 21 = display label,
+ *   9.10 = context window metadata (1 used, 4 compaction ceiling, 3.1[] = categories
+ *   { 1 label, 4 tokens, 5[] = children { 1 label, 3 tokens } }).
+ * - `steps`: step_type 14 USER_INPUT, 15 PLANNER_RESPONSE, 23 CHECKPOINT (compaction), 101 SYSTEM_MESSAGE,
+ *   132 GENERIC (tool step). `steps.metadata`: 1 created, 7 finished, 8 completed (Timestamps),
+ *   9 = usage of a CHECKPOINT's own model call (same field numbers as chat usage). Compaction calls
+ *   have NO gen_metadata row; their usage exists only in the CHECKPOINT step's metadata 9.
+ * - Speed (tok/s) is ALWAYS output / (first-token seconds + streaming seconds). agy's streaming time
+ *   (11/12 above) starts at the first streamed chunk, but thinking and large tool-call arguments are
+ *   produced before it: 2026-12-10 sample of 2126 calls had 23% with < 0.5 s streaming (e.g. 11,333
+ *   output tokens in 0.30 s after 61.8 s to first token), so output / streaming seconds reached
+ *   158,635 tok/s, while output / (first-token + streaming) stayed within 17–313 tok/s. Every speed
+ *   field and every client-side speed ratio uses this one definition; a call or sum whose
+ *   first-token + streaming seconds is 0 has no speed (null).
+ * External-input validation owner for all of the above: the daemon (server/*). It decodes agy's
+ * protobuf, drops records it cannot read, and emits only values that satisfy these schemas.
+ * Clients trust the RPC output types and never re-validate or default them.
+ */
+
 export const sessionUsageSchema = z.object({
+  /** Model calls in this conversation, compaction calls included. */
   requests: z.number().int().nonnegative(),
   input: z.number().nonnegative(),
   cached: z.number().nonnegative(),
+  /** Output tokens (thinking + response), compaction calls included. */
   output: z.number().nonnegative(),
   cost: z.number().nonnegative(),
   pricedRequests: z.number().int().nonnegative(),
+  /** Thinking tokens; already part of `output`, never add them to it again. */
+  thinking: z.number().nonnegative(),
+  /**
+   * Compactions: compaction CHECKPOINT steps (summary or done-with-compaction status) that recorded their own
+   * usage, so each one is also counted in requests/tokens/cost. A compaction step whose usage agy has not
+   * written yet is not counted here (it still moves `lastCompactionAt` / `compactedSinceLastCall`), and a
+   * CHECKPOINT that is not a compaction never counts, even when it has usage. Every RPC (context.usage,
+   * telemetry.agent, stats.*) applies this same rule.
+   */
+  compactions: z.number().int().nonnegative(),
+  /** Calls whose record carries an error. */
+  errors: z.number().int().nonnegative(),
+  /** Sum of automatic retries agy recorded. */
+  retries: z.number().int().nonnegative(),
+  /** Calls with timing (every call except compaction calls). Divide the two sums below by this. */
+  timedRequests: z.number().int().nonnegative(),
+  /** Seconds from request to first token, summed over timed calls. */
+  firstTokenSeconds: z.number().nonnegative(),
+  /** Seconds spent streaming output, summed over timed calls. */
+  generationSeconds: z.number().nonnegative(),
 });
 export type SessionUsage = z.infer<typeof sessionUsageSchema>;
+
+/** The latest model call that has timing (compaction calls never qualify). */
+export const lastCallSchema = z.object({
+  /** Epoch ms the call started (its step's created time). */
+  at: z.number().nonnegative(),
+  /** Epoch ms the call finished: `at` + first-token time + streaming time. */
+  endAt: z.number().nonnegative(),
+  /** Speed (see agy record facts): output / (first-token + streaming seconds); null when both are 0. */
+  tps: z.number().nonnegative().nullable(),
+  /** cached / (input + cached), 0..1; null when both are 0. */
+  cacheHit: z.number().min(0).max(1).nullable(),
+  /** Response model id agy recorded (for example "gemini-4-neon"); null when absent. */
+  model: z.string().nullable(),
+});
+export type LastCall = z.infer<typeof lastCallSchema>;
 
 export const contextUsageSchema = z.object({
   /** Tokens in the context window after the latest model call (new input + cache reads + output). */
@@ -726,16 +825,155 @@ export const contextUsageSchema = z.object({
   input: z.number().nonnegative(),
   cached: z.number().nonnegative(),
   output: z.number().nonnegative(),
-  /** "agy": the window agy recorded for the call. "model": inferred from the model name. */
-  sizeSource: z.enum(["agy", "model"]).nullable(),
+  /**
+   * Where `size` came from, in the daemon's order of preference:
+   * "limit": agy's compaction ceiling for this session (chat 9.10.4); agy compacts near it.
+   * "agy": the model window agy recorded (root 3.13.2.22). "model": inferred from the model name.
+   */
+  sizeSource: z.enum(["limit", "agy", "model"]).nullable(),
   /** ISO time of the latest model call's record. */
   updatedAt: z.string().nullable(),
   model: z.string().nullable(),
   /** Cumulative token & estimated API cost totals across all calls in this conversation. */
   session: sessionUsageSchema.nullable(),
+  /** Latest timed call; null before the first one. */
+  lastCall: lastCallSchema.nullable(),
+  /**
+   * Epoch ms the latest compaction CHECKPOINT started, whether or not agy has written its usage yet;
+   * null when the conversation was never compacted.
+   */
+  lastCompactionAt: z.number().nonnegative().nullable(),
+  /**
+   * True when the latest compaction is newer than the latest timed call, so `used` still shows the
+   * pre-compaction size until the next call.
+   */
+  compactedSinceLastCall: z.boolean(),
 });
 
 export type ContextUsage = z.infer<typeof contextUsageSchema>;
+
+/** One timed model call, for the speed chart. */
+export const callSampleSchema = z.object({
+  /** Epoch ms the call started. */
+  at: z.number().nonnegative(),
+  /** Response model id; null when agy did not record it. */
+  model: z.string().nullable(),
+  /** Display label as agy shows it (for example "Gemini 4 Neon (High)"); falls back to the model id. */
+  label: z.string(),
+  input: z.number().nonnegative(),
+  cached: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  /** Part of `output`. */
+  thinking: z.number().nonnegative(),
+  firstTokenSeconds: z.number().nonnegative(),
+  generationSeconds: z.number().nonnegative(),
+  /** Speed: output / (firstTokenSeconds + generationSeconds); null when both are 0. */
+  tps: z.number().nonnegative().nullable(),
+  /** cached / (input + cached), 0..1; null when both are 0. */
+  cacheHit: z.number().min(0).max(1).nullable(),
+});
+export type CallSample = z.infer<typeof callSampleSchema>;
+
+export const contextCategorySchema = z.object({
+  /** agy's raw category label, for example "Chat Messages", "Tools", "Unspecified". Clients localize. */
+  label: z.string(),
+  tokens: z.number().nonnegative(),
+  /** agy's raw child labels, for example "acp_system_prompt" (Paseo's injected system prompt). */
+  children: z.array(z.object({ label: z.string(), tokens: z.number().nonnegative() })),
+});
+export type ContextCategory = z.infer<typeof contextCategorySchema>;
+
+export const MAX_RECENT_CALLS = 20;
+
+export const agentTelemetrySchema = z.object({
+  conversationId: z.string(),
+  /** ISO time of the newest record read. */
+  updatedAt: z.string().nullable(),
+  /** The last MAX_RECENT_CALLS timed calls of this conversation, oldest first. */
+  recent: z.array(callSampleSchema).max(MAX_RECENT_CALLS),
+  averages: z.object({
+    /** Σ output / Σ (first-token + streaming seconds) over every timed call; null when that sum is 0. */
+    tps: z.number().nonnegative().nullable(),
+    /** Same ratio over `recent` only. */
+    recentTps: z.number().nonnegative().nullable(),
+    /** Highest per-call speed (same definition) in the conversation; null when no call has one. */
+    peakTps: z.number().nonnegative().nullable(),
+    /** Σ first-token seconds / timed calls; null without timed calls. */
+    firstTokenSeconds: z.number().nonnegative().nullable(),
+    /** Session cached / (input + cached); null when both are 0. */
+    cacheHit: z.number().min(0).max(1).nullable(),
+  }),
+  session: sessionUsageSchema,
+  /**
+   * Calls of this conversation grouped by response model (compaction calls count under the model of
+   * the closest preceding call, or the following one when none precedes), most requests first.
+   */
+  byModel: z.array(
+    z.object({
+      model: z.string().nullable(),
+      label: z.string(),
+      requests: z.number().int().nonnegative(),
+      tokens: z.number().nonnegative(),
+      cost: z.number().nonnegative(),
+      pricedRequests: z.number().int().nonnegative(),
+    }),
+  ),
+  time: z.object({
+    /** Σ (first-token + streaming seconds) over timed calls. */
+    modelSeconds: z.number().nonnegative(),
+    /** Σ (completed or finished − created) over GENERIC (tool) steps; null when no tool step has both times. */
+    toolSeconds: z.number().nonnegative().nullable(),
+    /** GENERIC (tool) steps in the conversation, compacted ones included. */
+    toolSteps: z.number().int().nonnegative(),
+  }),
+  context: z.object({
+    used: z.number().int().nonnegative(),
+    size: z.number().int().positive().nullable(),
+    sizeSource: z.enum(["limit", "agy", "model"]).nullable(),
+    /** Categories from the newest call that recorded them, largest first; null when none did. */
+    breakdown: z.array(contextCategorySchema).nullable(),
+    /**
+     * Same value and rule as contextUsageSchema.compactedSinceLastCall, computed from this snapshot.
+     * The popovers read it from here (not from the context.usage poll) so one popover never mixes two
+     * snapshots.
+     */
+    compactedSinceLastCall: z.boolean(),
+  }),
+  compactions: z.object({
+    /** Same rule as sessionUsageSchema.compactions (equals `session.compactions`). */
+    count: z.number().int().nonnegative(),
+    /** Epoch ms the latest compaction started (same rule as contextUsageSchema.lastCompactionAt). */
+    lastAt: z.number().nonnegative().nullable(),
+    /** Model calls (compactions excluded) that happened before the latest compaction. */
+    lastAfterRequests: z.number().int().nonnegative().nullable(),
+  }),
+  /**
+   * Totals of the subagent / worker conversations this conversation spawned (any depth).
+   * null while the daemon has not built its usage snapshot yet; zeros when it spawned none.
+   */
+  subagents: z
+    .object({
+      conversations: z.number().int().nonnegative(),
+      requests: z.number().int().nonnegative(),
+      tokens: z.number().nonnegative(),
+      cost: z.number().nonnegative(),
+      pricedRequests: z.number().int().nonnegative(),
+    })
+    .nullable(),
+});
+export type AgentTelemetry = z.infer<typeof agentTelemetrySchema>;
+
+/**
+ * Detailed telemetry of one Antigravity agent's conversation, for the speed and context popovers.
+ * Clients call it only while such a popover is open (poll every 5 s at most).
+ * Returns null for agents that are not Antigravity agents or have no agy conversation yet.
+ * Throws only for daemon faults (the client shows the error); unreadable agy records are skipped.
+ */
+export const agentTelemetryRpc = defineRpc({
+  name: "telemetry.agent",
+  input: z.object({ agentId: z.string().min(1) }).strict(),
+  output: agentTelemetrySchema.nullable(),
+});
 
 /**
  * Context window usage of Antigravity agents, read from agy's own conversation records.
@@ -811,20 +1049,40 @@ export type WeeklyPoolEstimate = z.infer<typeof weeklyPoolEstimateSchema>;
 export const statsScopeSchema = z.enum(["all", "main", "subagent"]);
 export type StatsScope = z.infer<typeof statsScopeSchema>;
 
-/** Token, timing, and estimated API cost sums for a set of model calls; ratios are derived by the client. */
+/**
+ * Token, timing, and estimated API cost sums for a set of model calls; ratios are derived by the client.
+ * Compaction calls (CHECKPOINT steps, see the agy record notes above) count in requests, tokens, cost
+ * and pricedRequests like any call, but have no timing: average first-token time is
+ * firstTokenSeconds / timedRequests (not / requests), and speed covers timed calls only, so the daemon
+ * keeps compaction output out of timing-based ratios by reporting it only through `output`. Clients
+ * compute speed as (output − compactionOutput) / (firstTokenSeconds + generationSeconds) (see the
+ * speed definition in the agy record facts); null when that time sum is 0.
+ */
 export const usageTotalsSchema = z.object({
   requests: z.number().int().nonnegative(),
   input: z.number().nonnegative(),
   cached: z.number().nonnegative(),
   output: z.number().nonnegative(),
-  /** Seconds spent streaming output (TPS = output / generationSeconds). */
+  /** Seconds spent streaming output, summed over timed calls. */
   generationSeconds: z.number().nonnegative(),
-  /** Seconds from request to first token, summed. */
+  /** Seconds from request to first token, summed over timed calls. */
   firstTokenSeconds: z.number().nonnegative(),
   /** Estimated API cost in USD across priced requests. */
   cost: z.number().nonnegative(),
   /** Number of requests that matched an official or custom price entry. */
   pricedRequests: z.number().int().nonnegative(),
+  /** Thinking tokens; already part of `output`. */
+  thinking: z.number().nonnegative(),
+  /** Calls with timing: every call except compaction calls. */
+  timedRequests: z.number().int().nonnegative(),
+  /** Compactions, same rule as sessionUsageSchema.compactions. */
+  compactions: z.number().int().nonnegative(),
+  /** Output tokens of CHECKPOINT-step calls (kind "compaction"); already part of `output`. */
+  compactionOutput: z.number().nonnegative(),
+  /** Calls whose record carries an error. */
+  errors: z.number().int().nonnegative(),
+  /** Sum of automatic retries agy recorded. */
+  retries: z.number().int().nonnegative(),
 });
 
 export type UsageTotals = z.infer<typeof usageTotalsSchema>;
@@ -885,8 +1143,26 @@ export const usageStatsSchema = z.object({
 
 export type UsageStats = z.infer<typeof usageStatsSchema>;
 
+/**
+ * Flags the daemon computes per request row (clients only render them):
+ * - "cache-drop": a "call" row whose previous "call" row in the same conversation started at most
+ *   300 s before it (this is the distance to that previous call row, which can differ from `gapSeconds`
+ *   when a compaction row sits in between) and had cacheHit ≥ 0.7, while this row has cacheHit < 0.5 and
+ *   input + cached ≥ 10 000. cacheHit = cached / (input + cached).
+ * - "model-changed": a "call" row whose responseModel and the previous "call" row's responseModel are
+ *   both non-null and differ.
+ * - "retried": retries > 0. "error": the record carries an error. "compaction": kind is "compaction" AND the
+ *   CHECKPOINT is a compaction (a non-compaction CHECKPOINT with usage is a "compaction"-kind row without
+ *   this flag), so the flagged rows of a conversation always equal its `totals.compactions`.
+ * Order inside `flags` follows REQUEST_FLAGS.
+ */
+export const REQUEST_FLAGS = ["compaction", "error", "retried", "cache-drop", "model-changed"] as const;
+export const requestFlagSchema = z.enum(REQUEST_FLAGS);
+export type RequestFlag = z.infer<typeof requestFlagSchema>;
+
 export const conversationRequestRowSchema = z.object({
   timestamp: z.number(),
+  /** Display label; for compaction rows, the label of the model they are attributed to. */
   model: z.string(),
   pricingKey: z.string(),
   accountId: z.string().nullable(),
@@ -897,6 +1173,21 @@ export const conversationRequestRowSchema = z.object({
   cost: z.number().nonnegative().nullable(),
   priced: z.boolean(),
   longContext: z.boolean(),
+  /** "call": a gen_metadata model call. "compaction": a CHECKPOINT step's own model call. */
+  kind: z.enum(["call", "compaction"]),
+  /** Response model id agy recorded; null when absent (always null for compaction rows). */
+  responseModel: z.string().nullable(),
+  /** Part of `output`. */
+  thinking: z.number().nonnegative(),
+  /** null for compaction rows. */
+  firstTokenSeconds: z.number().nonnegative().nullable(),
+  /** null for compaction rows. */
+  generationSeconds: z.number().nonnegative().nullable(),
+  retries: z.number().int().nonnegative(),
+  error: z.boolean(),
+  /** Seconds since the previous row (any kind) of this conversation started; null for the first row. */
+  gapSeconds: z.number().nonnegative().nullable(),
+  flags: z.array(requestFlagSchema),
 });
 export type ConversationRequestRow = z.infer<typeof conversationRequestRowSchema>;
 

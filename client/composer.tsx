@@ -1,7 +1,13 @@
-import { useComposer, useTranslation, type PluginComposer } from "@getpaseo/plugin/client";
+import {
+  useComposer,
+  useTranslation,
+  type PluginComposer,
+  type PluginComposerItemProps,
+} from "@getpaseo/plugin/client";
 import { Select } from "@getpaseo/plugin/client/ui";
 import { useEffect } from "react";
 import { ACCOUNT_METADATA_KEY, AUTO_ACCOUNT_ID, SYSTEM_ACCOUNT_ID, isAntigravityProvider } from "../shared/contracts";
+import { AgentAccountItem } from "./bottom/AccountItem";
 import { displayLabel, shortPlan } from "./labels";
 import { messages } from "./messages";
 import { accountSupportsModel, activeCooldownForModel, compactQuotaSummary, pickBestLocal } from "./quota";
@@ -126,9 +132,10 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
   );
 }
 
-/** Account picker for drafts and the New workspace composer; running agents use the pill. */
-export function ComposerAccount() {
+/** Account picker for drafts and the New workspace composer; running agents use the bottom toolbar button. */
+export function ComposerAccount(props: PluginComposerItemProps) {
   const composer = useComposer();
-  if (composer.context === "agent" || !isAntigravityProvider(composer.agent.provider)) return null;
+  if (!isAntigravityProvider(composer.agent.provider)) return null;
+  if (composer.context === "agent") return <AgentAccountItem {...props} />;
   return <DraftAccount composer={composer} />;
 }

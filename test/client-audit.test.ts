@@ -316,20 +316,31 @@ test("sidebar hiddenUi: QuotaSidebarItem returns null before loaded and only aft
   }
 });
 
-test("hiddenUi cold start: account and context pills wait for accounts state before registering", () => {
-  const file = parseClient("agents.ts");
-  for (const [fnName, flag] of [
-    ["renderAccountPill", "account"],
-    ["renderContextPill", "context"],
+test("hiddenUi cold start: bottom toolbar items wait for accounts state after all hooks", () => {
+  const agentsText = fs.readFileSync(path.resolve("client/agents.ts"), "utf8");
+  assert.doesNotMatch(agentsText, /\brenderAccountPill\b|\brenderContextPill\b/);
+
+  for (const [relPath, fnName, flag] of [
+    ["bottom/AccountItem.tsx", "AgentAccountItem", "account"],
+    ["bottom/ContextItem.tsx", "AgentContextItem", "context"],
+    ["bottom/SpeedItem.tsx", "AgentSpeedItem", "speed"],
   ] as const) {
-    const fn = findFunction(file, fnName);
-    const statements = fn.body?.statements ?? [];
-    assert.ok(statements.length > 0, `${fnName} must have statements`);
-    const first = statements[0]!;
-    assert.ok(ts.isIfStatement(first), `${fnName} must lead with a visibility guard`);
-    const cond = first.expression.getText(file);
-    assert.match(cond, /!accounts\b/, `${fnName} must return early while accounts state is unloaded`);
-    assert.match(cond, new RegExp(`accounts\\.hiddenUi\\.${flag}\\b`), `${fnName} must check accounts.hiddenUi.${flag}`);
-    assert.match(first.thenStatement.getText(file), /\breturn;/, `${fnName} guard must return before registering a pill`);
+    const file = parseClient(relPath);
+    const body = findFunction(file, fnName);
+    const text = body.getText(file);
+    const guardStmt = body.body?.statements.find((statement): statement is ts.IfStatement =>
+      ts.isIfStatement(statement) && /!data\b/.test(statement.expression.getText(file)),
+    );
+    assert.ok(guardStmt, `${fnName} must wait for data and guard on hiddenUi.${flag}`);
+    const cond = guardStmt.expression.getText(file);
+    assert.match(cond, new RegExp(`data\\.hiddenUi\\.${flag}\\b`), `${fnName} must guard on hiddenUi.${flag}`);
+    const earlyReturn = guardStmt.getStart(file) - body.getStart(file);
+    for (const hook of ["useComposer", "useAccounts", "useTranslation", "useSyncExternalStore", "usePopoverOpen"]) {
+      const lastHook = text.lastIndexOf(hook);
+      assert.ok(lastHook >= 0 && lastHook < earlyReturn, `${fnName}: ${hook} must appear before hiddenUi.${flag} guard`);
+    }
+    if (flag === "context") {
+      assert.match(cond, /data\.hiddenUi\.nativeContext\b/, "AgentContextItem must also guard on hiddenUi.nativeContext");
+    }
   }
 });

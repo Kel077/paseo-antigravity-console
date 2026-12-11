@@ -2,7 +2,7 @@
   "id": "antigravity-accounts",
   "name": "Antigravity Console",
   "icon": "assets/icon.png",
-  "description": "Multiple Google accounts with smart auto-routing and fallback, quick quota popover, usage & per-session cost analytics, artifacts & subagent views, question and task cards, Orchestrator model choices, and built-in console themes for Paseo's built-in Antigravity provider.",
+  "description": "Multiple Google accounts with smart auto-routing and fallback, quick quota popover, context and generation speed in the composer toolbar, usage & per-session cost analytics with model health, artifacts & subagent views, question and task cards, Orchestrator model choices, and built-in console themes for Paseo's built-in Antigravity provider.",
   "media": [
     "assets/hero.png",
     "assets/console.png",
@@ -19,7 +19,7 @@
   "translations": {
     "zh-CN": {
       "name": "Antigravity 控制台",
-      "description": "为 Paseo 内置的 Antigravity provider 提供多账号智能路由与自动切换、侧边栏快捷额度浮层、用量与单对话账单、产物与子代理视图、提问与任务卡片、Orchestrator 设置以及内置控制台主题。",
+      "description": "为 Paseo 内置的 Antigravity provider 提供多账号智能路由与自动切换、侧边栏快捷额度浮层、输入框工具栏的上下文与生成速度、用量与单对话账单及模型健康、产物与子代理视图、提问与任务卡片、Orchestrator 设置以及内置控制台主题。",
       "media": [
         "assets/zh-CN/hero.png",
         "assets/zh-CN/console.png",

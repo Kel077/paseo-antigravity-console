@@ -5,11 +5,14 @@ import os from "node:os";
 import { pathToFileURL } from "node:url";
 import {
   DAILY_HISTORY_DAYS,
+  REQUEST_FLAGS,
   SYSTEM_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
   isAntigravityProvider,
+  type AgentTelemetry,
   type ConversationRequestRow,
   type ConversationUsageDetail,
+  type RequestFlag,
   type StatsRange,
   type StatsScope,
   type TopConversation,
@@ -21,47 +24,33 @@ import {
 import {
   estimateRequestCost,
   resolveEffectiveRates,
-  resolvePricingKey,
   type ModelRates,
 } from "../shared/pricing";
-import { readSafeRelativeFile } from "./artifacts";
 import {
-  conversationIdFrom,
-  readStepTimestampsIncremental,
-  type StepTimestampCache,
-} from "./context";
+  parseGenerationRecord,
+  readStepRecordsIncremental,
+  resolveConversationCalls,
+  type ParsedGeneration,
+  type ResolvedConversationCall,
+  type StepRecordsCache,
+} from "./agyRecords";
+import { readSafeRelativeFile } from "./artifacts";
+import { conversationIdFrom } from "./context";
 import { readTranscriptHead } from "./transcriptHead";
 import { REAL_CLI_DIR, REAL_GEMINI, dataDir } from "./paths";
 import { AccountHistory, type QuotaCycleRecord, type QuotaSnapshot } from "./accountHistory";
 import { normalizeEmail } from "./activeEmail";
 import { estimateWeeklyPools, resolveWeeklyQuotaWindow, weeklyBillingTime, type EstimateCallInput } from "./weeklyQuota";
-import { decode, int, message, seconds, text } from "./protobuf";
 import { parseSwarmMembersJson } from "./subagents";
 import type { PaseoApi } from "./types";
 
 /**
- * Aggregates model calls from agy's conversation databases. Each generation record
- * (`gen_metadata`) carries usage (1.4: 2 input, 3 output, 5 cache reads, 7 response id),
- * time to first token (1.11) and streaming time (1.12) as Durations, the model id (1.19),
- * and the display label (1.21). The step that issued the call (`steps.metadata`,
- * 9.7 = response id) carries its start time (1).
+ * Aggregates model calls from agy's conversation databases (both `gen_metadata` chat calls and
+ * `steps` CHECKPOINT compaction calls, via `server/agyRecords.ts`).
  */
 
-interface Generation {
-  index: number;
-  responseId: string | null;
-  modelId: string | null;
-  label: string;
-  pricingKey: string;
-  input: number;
-  cached: number;
-  output: number;
-  firstToken: number;
-  generation: number;
-}
-
-interface CallRecord extends Generation {
-  source: Generation;
+interface CallRecord extends ResolvedConversationCall {
+  source: ResolvedConversationCall;
   at: number;
   conversationId: string;
   isSubagent: boolean;
@@ -81,8 +70,9 @@ interface FileCache {
   conversationId: string;
   signature: string;
   lastGenIndex: number;
-  generations: Generation[];
-  steps: StepTimestampCache;
+  generations: ParsedGeneration[];
+  steps: StepRecordsCache;
+  calls: ResolvedConversationCall[];
   fallback: number;
 }
 
@@ -347,33 +337,6 @@ export async function readConversationMeta(
   }
 }
 
-function parseGeneration(data: Uint8Array, index: number): Generation | null {
-  const root = decode(data);
-  const request = message(root, [1]);
-  const usage = message(request, [4]);
-  if (!usage) return null;
-  const input = int(usage, 2);
-  const output = int(usage, 3);
-  const cached = int(usage, 5);
-  if (input + output + cached === 0) return null;
-  const modelId = text(request, 19)?.trim() || text(message(root, [3]), 28)?.trim() || null;
-  const rawLabel =
-    text(request, 21) ?? text(message(root, [3]), 28) ?? text(request, 19) ?? "Unknown model";
-  const label = rawLabel.trim() || "Unknown model";
-  return {
-    index,
-    responseId: text(usage, 7),
-    modelId,
-    label,
-    pricingKey: resolvePricingKey(modelId, label),
-    input,
-    cached,
-    output,
-    firstToken: seconds(message(request, [11])),
-    generation: seconds(message(request, [12])),
-  };
-}
-
 function emptyTotals(): UsageTotals {
   return {
     requests: 0,
@@ -384,6 +347,12 @@ function emptyTotals(): UsageTotals {
     firstTokenSeconds: 0,
     cost: 0,
     pricedRequests: 0,
+    thinking: 0,
+    timedRequests: 0,
+    compactions: 0,
+    compactionOutput: 0,
+    errors: 0,
+    retries: 0,
   };
 }
 
@@ -392,8 +361,17 @@ function add(totals: UsageTotals, record: CallRecord, requestCost: number | null
   totals.input += record.input;
   totals.cached += record.cached;
   totals.output += record.output;
-  totals.generationSeconds += record.generation;
-  totals.firstTokenSeconds += record.firstToken;
+  totals.thinking += record.thinking;
+  if (record.kind === "compaction") {
+    if (record.isCompaction) totals.compactions += 1;
+    totals.compactionOutput += record.output;
+  } else {
+    totals.timedRequests += 1;
+    totals.generationSeconds += record.generationSeconds;
+    totals.firstTokenSeconds += record.firstTokenSeconds;
+    if (record.error) totals.errors += 1;
+    totals.retries += record.retries;
+  }
   if (requestCost !== null) {
     totals.cost += requestCost;
     totals.pricedRequests += 1;
@@ -486,13 +464,14 @@ function rangeFor(range: StatsRange, now: number, accountId: string | null, hist
 }
 
 function rangeTime(record: CallRecord, range: ReturnType<typeof rangeFor>): number | null {
-  if (range.weekly) return weeklyBillingTime(range.weekly, record.at, record.generation,
+  if (range.weekly) return weeklyBillingTime(range.weekly, record.at, record.generationSeconds,
     record.label + " " + (record.modelId ?? ""));
   return record.at >= range.start && record.at <= range.end ? record.at : null;
 }
 
-function requestKey(generation: Generation) {
-  return generation.responseId ? "r:" + generation.responseId : "i:" + generation.index;
+function requestKey(call: ResolvedConversationCall): string {
+  if (call.responseId) return "r:" + call.responseId;
+  return (call.kind === "call" ? "i:" : "cs:") + call.orderIndex;
 }
 
 export interface StatsFilter {
@@ -521,7 +500,7 @@ export class UsageStatsReader {
     ino: number; size: number; mtimeMs: number; complete: boolean; isSubagent: boolean; parentId: string | null;
   }>();
   private readonly swarmMemberCache = new Map<string, { mtimeMs: number; size: number; members: string[] }>();
-  private readonly costs = new WeakMap<Generation, { signature: string; at: number; cost: number | null }>();
+  private readonly costs = new WeakMap<ResolvedConversationCall, { signature: string; at: number; cost: number | null }>();
   /** Raw timestamped account observations, compacted only outside the reorder window. */
   private readonly conversationAccounts = new Map<string, { spans: AccountSpan[]; watermark: number }>();
   /** Preserves display labels for accounts that were later removed so historical stats avoid raw IDs. */
@@ -806,7 +785,7 @@ export class UsageStatsReader {
       }
       const nextGenerations = previous?.generations ?? [];
       let nextLastGenIndex = previous?.lastGenIndex ?? -1;
-      const appended: Generation[] = [];
+      const appended: ParsedGeneration[] = [];
       // Generation records are written once per call, so only new rows need reading.
       const rows = db
         .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
@@ -814,17 +793,22 @@ export class UsageStatsReader {
       for (const row of rows) {
         nextLastGenIndex = Math.max(nextLastGenIndex, row.idx);
         if (!row.data) continue;
-        const generation = parseGeneration(new Uint8Array(row.data), row.idx);
+        const generation = parseGenerationRecord(row.idx, new Uint8Array(row.data));
         if (generation) appended.push(generation);
       }
-      // Incrementally read new `steps` rows only when new generations arrived or timestamps were missing.
       const prev = previous;
-      const needsSteps =
-        !prev ||
-        rows.length > 0 ||
-        prev.generations.some((generation) => generation.responseId !== null && !prev.steps.started.has(generation.responseId));
-      const steps = needsSteps ? readStepTimestampsIncremental(db, prev?.steps).cache : prev.steps;
+      const stepUpdate = readStepRecordsIncremental(db, prev?.steps);
       for (const generation of appended) nextGenerations.push(generation);
+      const fallback = prev?.fallback ?? (stat.birthtimeMs || stat.mtimeMs);
+      const callsChanged =
+        !prev ||
+        appended.length > 0 ||
+        stepUpdate.rebuilt ||
+        stepUpdate.changedIds.size > 0 ||
+        stepUpdate.checkpointsChanged;
+      const calls = callsChanged
+        ? resolveConversationCalls(nextGenerations, stepUpdate.cache, fallback).calls
+        : prev.calls;
       const next: FileCache = {
         ino: stat.ino,
         size: stat.size,
@@ -832,8 +816,9 @@ export class UsageStatsReader {
         signature,
         lastGenIndex: nextLastGenIndex,
         generations: nextGenerations,
-        steps,
-        fallback: previous?.fallback ?? (stat.birthtimeMs || stat.mtimeMs),
+        steps: stepUpdate.cache,
+        calls,
+        fallback,
       };
       this.files.delete(file);
       this.files.set(file, next);
@@ -980,17 +965,13 @@ export class UsageStatsReader {
         }
         if (Number.isFinite(earliest)) subagentSpawnAt = earliest;
       }
-      // A call whose step is missing takes the time of the call before it.
-      let last = cache.fallback;
       const ids = requests.get(conversationId) ?? new Set<string>();
       requests.set(conversationId, ids);
-      for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
-        last = at;
-        const key = requestKey(generation);
+      for (const call of cache.calls) {
+        const key = requestKey(call);
         if (ids.has(key)) continue;
         ids.add(key);
-        records.push({ ...generation, source: generation, at, conversationId, isSubagent, subagentSpawnAt, origin });
+        records.push({ ...call, source: call, conversationId, isSubagent, subagentSpawnAt, origin });
       }
     }
   }
@@ -1034,11 +1015,84 @@ export class UsageStatsReader {
     const { records } = await this.snapshot();
     const seen = new Map<string, string>();
     for (const record of records) {
+      if (!record.priceable) continue;
       if (!seen.has(record.pricingKey)) {
         seen.set(record.pricingKey, record.label.replace(/\s*\([^()]+\)\s*$/, "").trim() || record.label);
       }
     }
     return seen;
+  }
+
+  /**
+   * Non-blocking descendant subagent totals for `telemetry.agent`.
+   * Returns null (and kicks off a background scan) when no stats snapshot exists yet.
+   */
+  subagentTotals(
+    conversationId: string,
+    customPricing: Readonly<Record<string, ModelRates>> = {},
+  ): AgentTelemetry["subagents"] {
+    if (!this.cachedSnapshot) {
+      void this.snapshot().catch(() => undefined);
+      return null;
+    }
+    if (Date.now() - this.cachedSnapshot.at >= COLLECT_CACHE_TTL_MS) {
+      void this.snapshot().catch(() => undefined);
+    }
+    const { records, parentById } = this.cachedSnapshot.snapshot;
+    const rootKey = conversationId.toLowerCase();
+    const descendants = new Set<string>();
+    const memo = new Map<string, boolean>();
+    const isDescendant = (key: string): boolean => {
+      if (key === rootKey) return false;
+      const cached = memo.get(key);
+      if (cached !== undefined) return cached;
+      const seen = new Set<string>([key]);
+      let cur = parentById.get(key)?.toLowerCase();
+      let depth = 0;
+      let matched = false;
+      while (cur && depth < 16) {
+        if (cur === rootKey) {
+          matched = true;
+          break;
+        }
+        if (seen.has(cur)) break;
+        seen.add(cur);
+        const known = memo.get(cur);
+        if (known !== undefined) {
+          matched = known;
+          break;
+        }
+        cur = parentById.get(cur)?.toLowerCase();
+        depth += 1;
+      }
+      memo.set(key, matched);
+      return matched;
+    };
+    for (const childKey of parentById.keys()) {
+      if (isDescendant(childKey)) descendants.add(childKey);
+    }
+    if (descendants.size === 0) {
+      return { conversations: 0, requests: 0, tokens: 0, cost: 0, pricedRequests: 0 };
+    }
+    const signature = JSON.stringify(customPricing);
+    const convIds = new Set<string>();
+    let requests = 0;
+    let tokens = 0;
+    let cost = 0;
+    let pricedRequests = 0;
+    for (const record of records) {
+      const key = record.conversationId.toLowerCase();
+      if (!descendants.has(key)) continue;
+      convIds.add(key);
+      requests += 1;
+      tokens += record.input + record.cached + record.output;
+      const c = this.requestCost(record, signature, customPricing);
+      if (c !== null) {
+        cost += c;
+        pricedRequests += 1;
+      }
+    }
+    return { conversations: convIds.size, requests, tokens, cost, pricedRequests };
   }
 
   /** Subagent views only need one conversation, including its unique calls from both stores. */
@@ -1058,14 +1112,11 @@ export class UsageStatsReader {
       if (cache?.signature !== signature) cache = await this.readFile(file, conversationId, signature, stat) ?? undefined;
       if (!cache) continue;
       found = true;
-      let last = cache.fallback;
-      for (const generation of cache.generations) {
-        const at = (generation.responseId && cache.steps.started.get(generation.responseId)) || last;
-        last = at;
-        const key = requestKey(generation);
+      for (const call of cache.calls) {
+        const key = requestKey(call);
         if (seen.has(key)) continue;
         seen.add(key);
-        const c = this.requestCost({ ...generation, source: generation, at, conversationId, isSubagent: false, origin: "cli" }, pricingSig, customPricing);
+        const c = this.requestCost({ ...call, source: call, conversationId, isSubagent: false, origin: "cli" }, pricingSig, customPricing);
         if (c !== null) { cost += c; pricedRequests += 1; }
         else unpricedRequests += 1;
       }
@@ -1089,28 +1140,92 @@ export class UsageStatsReader {
     const totals = emptyTotals();
     const requests: ConversationRequestRow[] = [];
     let unpricedRequests = 0;
-    for (const record of records) {
-      if (record.conversationId !== conversationId || (filter.model && record.label !== filter.model)) continue;
+
+    const convRecords = records
+      .filter((record) => record.conversationId === conversationId)
+      .sort(
+        (a, b) =>
+          a.at - b.at ||
+          (a.kind === "call" ? 0 : 1) - (b.kind === "call" ? 0 : 1) ||
+          a.orderIndex - b.orderIndex,
+      );
+
+    let prevTimestamp: number | null = null;
+    let prevCall: { timestamp: number; responseModel: string | null; cacheHit: number | null } | null = null;
+
+    for (const record of convRecords) {
+      const gapSeconds = prevTimestamp !== null ? Math.max(0, (record.at - prevTimestamp) / 1000) : null;
+      prevTimestamp = record.at;
+
+      const isCheckpoint = record.kind === "compaction";
+      const responseModel = isCheckpoint ? null : record.modelId;
+      const flags: RequestFlag[] = [];
+      if (isCheckpoint) {
+        if (record.isCompaction) flags.push("compaction");
+      } else {
+        if (record.error) flags.push("error");
+        if (record.retries > 0) flags.push("retried");
+        const denom = record.input + record.cached;
+        const cacheHit = denom > 0 ? record.cached / denom : null;
+        if (
+          prevCall !== null &&
+          record.at - prevCall.timestamp <= 300_000 &&
+          prevCall.cacheHit !== null &&
+          prevCall.cacheHit >= 0.7 &&
+          denom >= 10_000 &&
+          cacheHit !== null &&
+          cacheHit < 0.5
+        ) {
+          flags.push("cache-drop");
+        }
+        if (
+          prevCall !== null &&
+          responseModel !== null &&
+          prevCall.responseModel !== null &&
+          responseModel !== prevCall.responseModel
+        ) {
+          flags.push("model-changed");
+        }
+        prevCall = { timestamp: record.at, responseModel, cacheHit };
+      }
+
+      if (filter.model && record.label !== filter.model) continue;
       if (period && rangeTime(record, period) === null) continue;
       const accountId = this.accountForConversationCall(conversationId, record.at, parentById, record.subagentSpawnAt);
       if (selected && accountId !== selected) continue;
-      const rates = resolveEffectiveRates(record.pricingKey, record.at, customPricing);
+      const rates = record.priceable ? resolveEffectiveRates(record.pricingKey, record.at, customPricing) : null;
       const cost = rates ? estimateRequestCost(record, rates) : null;
       add(totals, record, cost);
       if (cost === null) unpricedRequests += 1;
       requests.push({
-        timestamp: record.at, model: record.label, pricingKey: record.pricingKey,
-        accountId, accountLabel: this.resolveAccountLabel(accountId, labelOf),
-        input: record.input, cached: record.cached, output: record.output, cost, priced: cost !== null,
+        timestamp: record.at,
+        model: record.label,
+        pricingKey: record.pricingKey,
+        accountId,
+        accountLabel: this.resolveAccountLabel(accountId, labelOf),
+        input: record.input,
+        cached: record.cached,
+        output: record.output,
+        cost,
+        priced: cost !== null,
         longContext: Boolean(rates?.longContextThreshold && record.input + record.cached > rates.longContextThreshold),
+        kind: record.kind,
+        responseModel,
+        thinking: record.thinking,
+        firstTokenSeconds: isCheckpoint ? null : record.firstTokenSeconds,
+        generationSeconds: isCheckpoint ? null : record.generationSeconds,
+        retries: isCheckpoint ? 0 : record.retries,
+        error: isCheckpoint ? false : record.error,
+        gapSeconds,
+        flags: flags.sort((a, b) => REQUEST_FLAGS.indexOf(a) - REQUEST_FLAGS.indexOf(b)),
       });
     }
-    requests.sort((a, b) => a.timestamp - b.timestamp);
     return { conversationId, title: meta?.title ?? null, workspaceName: meta?.workspaceName ?? null,
       timeZone: DAEMON_TIME_ZONE, totals, unpricedRequests, requests };
   }
 
   private requestCost(record: CallRecord, signature: string, pricing: Readonly<Record<string, ModelRates>>): number | null {
+    if (!record.priceable) return null;
     const cached = this.costs.get(record.source);
     if (cached?.signature === signature && cached.at === record.at) return cached.cost;
     const rates = resolveEffectiveRates(record.pricingKey, record.at, pricing);
@@ -1125,6 +1240,7 @@ export class UsageStatsReader {
     costAtRecordTime: number | null,
     pricing: Readonly<Record<string, ModelRates>>,
   ): number | null {
+    if (!record.priceable) return null;
     const ratesAtRecord = resolveEffectiveRates(record.pricingKey, record.at, pricing);
     const ratesAtNow = resolveEffectiveRates(record.pricingKey, at, pricing);
     if (ratesAtRecord === ratesAtNow) return costAtRecordTime;
@@ -1194,7 +1310,7 @@ export class UsageStatsReader {
       const estimateBucket = estimateInputs.get(recordAccountId);
       const inEstimateRange = Boolean(
         estimateBucket &&
-        record.at + Math.max(0, record.generation) * 1000 >= estimateCutoff &&
+        record.at + Math.max(0, record.generationSeconds) * 1000 >= estimateCutoff &&
         record.at <= now,
       );
       if (at === null && !inEstimateRange) continue;
@@ -1202,7 +1318,7 @@ export class UsageStatsReader {
       if (inEstimateRange && estimateBucket) {
         estimateBucket.calls.push({
           at: record.at,
-          generationSeconds: record.generation,
+          generationSeconds: record.generationSeconds,
           modelText: record.label + " " + (record.modelId ?? ""),
           input: record.input,
           cached: record.cached,

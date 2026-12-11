@@ -20,6 +20,55 @@ export function isBucketResetExpired(bucket: QuotaBucket | null | undefined, now
   return Number.isFinite(at) && at <= now;
 }
 
+/** Lengths of the quota windows agy names, matching server/usage.ts WINDOW_SECONDS. */
+const QUOTA_WINDOW_MS: Readonly<Record<string, number>> = {
+  "5h": 5 * 3_600_000,
+  daily: 86_400_000,
+  weekly: 7 * 86_400_000,
+  monthly: 30 * 86_400_000,
+};
+
+/** Absorbs binary rounding when the remaining fraction lands exactly on the 2% tolerance. */
+const PACE_TOLERANCE = 1e-9;
+
+export interface QuotaPace {
+  /** Fraction of the window still ahead, clamped to 0..1: the quota a uniform pace would leave. */
+  timeLeft: number;
+  /** remainingFraction − timeLeft; negative means usage is ahead of a uniform pace. */
+  delta: number;
+  /** Rounded percentage points ahead of pace; 0 while on pace. */
+  aheadPercent: number;
+  status: "on-pace" | "ahead";
+  /** Success while on pace, warning under 20% ahead, danger from 20% ahead. */
+  tone: "success" | "warning" | "danger";
+}
+
+/**
+ * Compares a bucket's remaining quota with the quota a uniform pace would leave by `now`.
+ * Returns null when there is nothing to draw: unknown window, missing reset or remaining value,
+ * disabled bucket, or a reset time that already passed.
+ */
+export function quotaPace(bucket: QuotaBucket | null | undefined, now = Date.now()): QuotaPace | null {
+  if (!bucket || bucket.disabled || bucket.remainingFraction === null || !bucket.resetTime) return null;
+  if (isBucketResetExpired(bucket, now)) return null;
+  const duration = QUOTA_WINDOW_MS[bucket["window"].trim().toLowerCase()];
+  if (!duration) return null;
+  const resetAt = Date.parse(bucket.resetTime);
+  const timeLeft = Math.max(0, Math.min(1, (resetAt - now) / duration));
+  const delta = bucket.remainingFraction - timeLeft;
+  if (delta >= -0.02 - PACE_TOLERANCE) {
+    return { timeLeft, delta, aheadPercent: 0, status: "on-pace", tone: "success" };
+  }
+  const aheadPercent = Math.round(-delta * 100);
+  return {
+    timeLeft,
+    delta,
+    aheadPercent,
+    status: "ahead",
+    tone: aheadPercent >= 20 ? "danger" : "warning",
+  };
+}
+
 /**
  * Finds the most constrained active bucket for a named window ("5h", "weekly", "daily", "monthly"),
  * matching the server router's minimum-remaining aggregation so summaries never contradict routing.
@@ -110,6 +159,22 @@ export function compactQuotaSummary(
     }
   }
   return parts.length > 0 ? parts.join(" / ") : null;
+}
+
+/**
+ * `poolRemainingFraction` of `model`'s pool on `account` (buckets past their reset count as full),
+ * formatted as a percent: the one number the composer toolbar shows. `compactQuotaSummary` has the
+ * full breakdown.
+ */
+export function tightestQuotaPercent(
+  account: AccountSummary,
+  model: string | null | undefined,
+  locale: string,
+  now = Date.now(),
+): string | null {
+  if (account.status !== "signed-in" || !account.quota?.length) return null;
+  const remaining = poolRemainingFraction(account.quota, quotaPoolForModel(model), now);
+  return remaining < 0 ? null : percent(remaining, locale);
 }
 
 /** Active cooldown affecting `model`'s quota pool on `account`, or null. */

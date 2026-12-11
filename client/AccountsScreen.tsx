@@ -1,4 +1,4 @@
-import { useRpc, useTranslation, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, useTranslation, type PluginScreenParams, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -34,6 +34,7 @@ import {
 } from "../shared/contracts";
 import { AccountCard, type CardAction } from "./AccountCard";
 import type { AgentObservation } from "./agents";
+import { focusConversationIdFromParams } from "./bottom/navigation";
 import { resolveConsoleTheme, type ConsoleVisualTheme } from "./consoleThemes";
 import {
   AccountAgentsDialog,
@@ -304,7 +305,8 @@ function ManageAgentsDialogHost({
   );
 }
 
-export function AccountsScreen({ theme, layout, navigation, host, observation }: PluginSurfaceProps & { observation: AgentObservation }) {
+export function AccountsScreen({ theme, layout, navigation, host, observation, params }: PluginSurfaceProps & { observation: AgentObservation; params?: PluginScreenParams }) {
+  const focusConversationId = focusConversationIdFromParams(params);
   const { colors } = theme;
   const { t } = useTranslation(messages);
   const toast = useToast();
@@ -620,6 +622,7 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
               width={contentWidth}
               compact={compact}
               accounts={data?.accounts ?? EMPTY_ACCOUNTS}
+              focusConversationId={focusConversationId}
               onOpenAgent={openAgent}
               onWeeklyEstimatesChange={setWeeklyEstimatesByEmail}
             />
@@ -889,6 +892,30 @@ export function AccountsScreen({ theme, layout, navigation, host, observation }:
                     label={t("settings.showContextPill")}
                     value={!data.hiddenUi.context}
                     onValueChange={(shown) => updateHiddenUi({ context: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showNativeContext")}
+                  hint={t("settings.showNativeContextHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showNativeContext")}
+                    value={!data.hiddenUi.nativeContext}
+                    onValueChange={(shown) => updateHiddenUi({ nativeContext: !shown })}
+                  />
+                </ConsoleSettingsRow>
+                <ConsoleSettingsRow
+                  visual={visual}
+                  label={t("settings.showSpeedItem")}
+                  hint={t("settings.showSpeedItemHint")}
+                >
+                  <ConsoleSwitch
+                    visual={visual}
+                    label={t("settings.showSpeedItem")}
+                    value={!data.hiddenUi.speed}
+                    onValueChange={(shown) => updateHiddenUi({ speed: !shown })}
                   />
                 </ConsoleSettingsRow>
                 <ConsoleSettingsRow

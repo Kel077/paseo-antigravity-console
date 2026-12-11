@@ -19,7 +19,9 @@ import { percent, relative } from "./format";
 import { displayLabel, shortPlan } from "./labels";
 import { antigravityBrandMark } from "./logo";
 import { errorMessage, messages } from "./messages";
-import { bucketForWindow, groupForPool, isBucketResetExpired } from "./quota";
+import { insightsMessages } from "./insightsMessages";
+import { inlinePaceFits } from "./insights/pace";
+import { bucketForWindow, groupForPool, isBucketResetExpired, quotaPace } from "./quota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors } from "./theme";
 import { Badge, Bar, Button, Muted } from "./ui";
 import { useAccounts } from "./useAccounts";
@@ -79,11 +81,12 @@ function Meter({
   const fraction = expired ? null : (bucket?.remainingFraction ?? null);
   const tone = expired ? "neutral" : remainingTone(fraction);
   const warn = !expired && (tone === "warning" || tone === "danger");
+  const pace = quotaPace(bucket, now);
   return (
     <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
       <Text style={{ fontSize: FONT_SIZE, fontWeight: "600", color: colors.foregroundMuted }}>{label}</Text>
       <View style={{ flex: 1, minWidth: 16 }}>
-        <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={6} />
+        <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={6} marker={pace?.timeLeft} />
       </View>
       <Text
         numberOfLines={1}
@@ -115,10 +118,18 @@ function PopoverMeter({
   locale: string;
 }) {
   const { t } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [footerWidth, setFooterWidth] = useState(0);
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : (bucket?.remainingFraction ?? null);
   const tone = expired ? "neutral" : remainingTone(fraction);
   const warn = !expired && (tone === "warning" || tone === "danger");
+  const pace = quotaPace(bucket, now);
+  const paceLabel = pace
+    ? pace.status === "on-pace"
+      ? ti("quota.pace.onPace")
+      : ti("quota.pace.ahead", { percent: pace.aheadPercent })
+    : null;
   const resetText =
     bucket?.resetTime && !bucket.disabled
       ? expired
@@ -143,11 +154,21 @@ function PopoverMeter({
           {expired || fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={4} />
-      {resetText ? (
-        <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted }}>
-          {resetText}
-        </Text>
+      <Bar colors={colors} fraction={fraction ?? 0} tone={fraction === null ? "neutral" : tone} height={4} marker={pace?.timeLeft} />
+      {resetText || paceLabel ? (
+        <View
+          onLayout={(event) => setFooterWidth(event.nativeEvent.layout.width)}
+          style={{ flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: 14 }}
+        >
+          <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, color: colors.foregroundMuted, flexShrink: 1 }}>
+            {resetText ?? ""}
+          </Text>
+          {pace && paceLabel && inlinePaceFits(resetText ?? "", paceLabel, footerWidth, 11) ? (
+            <Text numberOfLines={1} style={{ fontSize: 11, lineHeight: 14, fontWeight: "500", color: toneColor(colors, pace.tone) }}>
+              {paceLabel}
+            </Text>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
@@ -183,6 +204,8 @@ function PopoverAccountRow({
   onSelectDefault(): void;
 }) {
   const { t } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [paceHint, setPaceHint] = useState(false);
   const name = displayLabel(account.label, t, account.kind);
   const planTag = shortPlan(account.plan, name);
   const group = groupForPool(account.quota, "gemini");
@@ -193,6 +216,9 @@ function PopoverAccountRow({
   const signedIn = account.status === "signed-in";
   const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
   const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
+  // Only the two meters this row draws can carry a pace line.
+  const hasPace =
+    signedIn && [fiveHour, weekly].some((bucket) => quotaPace(bucket, now) !== null);
 
   return (
     <View
@@ -229,6 +255,19 @@ function PopoverAccountRow({
             {subLabel}
           </Text>
         ) : null}
+        {hasPace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={ti("quota.paceHint")}
+            onHoverIn={() => setPaceHint(true)}
+            onHoverOut={() => setPaceHint(false)}
+            onPress={() => setPaceHint((shown) => !shown)}
+            hitSlop={6}
+            style={{ padding: 2 }}
+          >
+            <Icon name="Info" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
         <View style={{ flex: 1 }} />
         {singleAccount ? null : isResolvedAuto ? (
           <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>{t("auto.badge")}</Text>
@@ -261,9 +300,14 @@ function PopoverAccountRow({
       </View>
 
       {signedIn && group ? (
-        <View style={{ flexDirection: "row", gap: space.md }}>
-          <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
-          <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+        <View style={{ gap: space.xs }}>
+          <View style={{ flexDirection: "row", gap: space.md }}>
+            <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
+            <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+          </View>
+          {hasPace && paceHint ? (
+            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{ti("quota.paceHint")}</Text>
+          ) : null}
         </View>
       ) : (
         <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>

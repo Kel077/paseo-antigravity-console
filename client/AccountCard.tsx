@@ -1,6 +1,6 @@
 import { useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
-import { memo } from "react";
+import { memo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   isWeeklyQuotaBucket,
@@ -15,7 +15,9 @@ import { approxUsd, percent, relative, upper } from "./format";
 import { displayLabel } from "./labels";
 import { antigravityBrandLogoSvg } from "./logo";
 import { messages } from "./messages";
-import { isBucketResetExpired } from "./quota";
+import { insightsMessages } from "./insightsMessages";
+import { inlinePaceFits } from "./insights/pace";
+import { isBucketResetExpired, quotaPace } from "./quota";
 import { font, radius, remainingTone, space, tabular, tint, toneColor, type Colors, type Tone } from "./theme";
 import { Avatar, Badge, Button, Callout, Card, ConsoleBar, ConsoleCard, Divider, hueFor, IconButton, Muted } from "./ui";
 
@@ -74,12 +76,20 @@ function Meter({
   estimate?: WeeklyPoolEstimate | null;
 }) {
   const { t } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [footerWidth, setFooterWidth] = useState(0);
   const colors = visual.colors;
   // An empty slot keeps a lone meter at half width, so groups line up across cards.
   if (!bucket) return <View style={{ flex: 1 }} />;
   const expired = isBucketResetExpired(bucket, now);
   const fraction = expired ? null : bucket.remainingFraction;
   const tone = bucket.disabled || expired ? "neutral" : remainingTone(fraction);
+  const pace = quotaPace(bucket, now);
+  const paceLabel = pace
+    ? pace.status === "on-pace"
+      ? ti("quota.pace.onPace")
+      : ti("quota.pace.ahead", { percent: pace.aheadPercent })
+    : null;
   const valueText =
     estimate && estimate.estimatedLimitUsd !== null && estimate.remainingUsd !== null && !bucket.disabled && !expired
       ? `${approxUsd(estimate.remainingUsd, locale)} / ${approxUsd(estimate.estimatedLimitUsd, locale)}`
@@ -90,6 +100,11 @@ function Meter({
         ? t("resetting")
         : t("resets", { time: relative(bucket.resetTime, now, locale) })
       : null;
+  const leftText = valueText
+    ? resetText
+      ? t("resetWithValue", { reset: resetText, value: valueText })
+      : valueText
+    : (resetText ?? "");
   return (
     <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: space.sm }}>
@@ -112,11 +127,27 @@ function Meter({
           {bucket.disabled ? t("off") : expired ? t("resetting") : fraction === null ? "—" : percent(fraction, locale)}
         </Text>
       </View>
-      <ConsoleBar visual={visual} fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)} tone={tone} height={5} />
+      <ConsoleBar
+        visual={visual}
+        fraction={bucket.disabled || expired ? 0 : (fraction ?? 0)}
+        tone={tone}
+        height={5}
+        marker={pace?.timeLeft}
+      />
       {/* Always one line tall, so cards with and without reset times line up. */}
-      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-        {valueText ? (resetText ? t("resetWithValue", { reset: resetText, value: valueText }) : valueText) : (resetText ?? "\u00a0")}
-      </Text>
+      <View
+        onLayout={(event) => setFooterWidth(event.nativeEvent.layout.width)}
+        style={{ flexDirection: "row", alignItems: "center", gap: space.xs, minHeight: 16 }}
+      >
+        <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, flexShrink: 1 }}>
+          {leftText || "\u00a0"}
+        </Text>
+        {pace && paceLabel && inlinePaceFits(leftText, paceLabel, footerWidth, 12) ? (
+          <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "500", color: toneColor(colors, pace.tone) }}>
+            {paceLabel}
+          </Text>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -137,6 +168,9 @@ function QuotaGroupView({
   weeklyEstimates?: readonly WeeklyPoolEstimate[];
 }) {
   const { t: translate } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [paceHint, setPaceHint] = useState(false);
+  const colors = visual.colors;
   const t = (key: KnownWindow) => translate(`window.${key}`);
   // Two meters per row: the usual pair is weekly and 5-hour.
   const rows: Array<[QuotaBucket, QuotaBucket | null]> = [];
@@ -148,11 +182,28 @@ function QuotaGroupView({
     const pool = resolveWeeklyBucketPoolKey(group.name, bucket.id);
     return weeklyEstimates.find((item) => item.pool === pool) ?? null;
   };
+  const hasPace = group.buckets.some((bucket) => quotaPace(bucket, now) !== null);
   return (
     <View style={{ gap: space.sm }}>
-      <Text numberOfLines={1} style={{ ...font.overline, color: visual.colors.foregroundMuted }}>
-        {upper(group.name, locale)}
-      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <Text numberOfLines={1} style={{ ...font.overline, color: colors.foregroundMuted, flexShrink: 1 }}>
+          {upper(group.name, locale)}
+        </Text>
+        {hasPace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={ti("quota.paceHint")}
+            onHoverIn={() => setPaceHint(true)}
+            onHoverOut={() => setPaceHint(false)}
+            onPress={() => setPaceHint((shown) => !shown)}
+            hitSlop={6}
+            style={{ padding: 2 }}
+          >
+            <Icon name="Info" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+      {hasPace && paceHint ? <Muted colors={colors} small>{ti("quota.paceHint")}</Muted> : null}
       {rows.map(([left, right]) => (
         <View key={left.id} style={{ flexDirection: "row", gap: compact ? space.lg : space.xl }}>
           <Meter visual={visual} bucket={left} label={windowName(left, group.buckets, t)} now={now} locale={locale} estimate={estimateFor(left)} />

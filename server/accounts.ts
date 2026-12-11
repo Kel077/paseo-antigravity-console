@@ -1451,7 +1451,7 @@ export class AccountService {
     const changed = await this.store.update((data) => {
       const next: HiddenUi = { ...data.hiddenUi };
       let mutated = false;
-      for (const key of ["account", "context", "sidebarUsage"] as const) {
+      for (const key of ["account", "context", "sidebarUsage", "speed", "nativeContext"] as const) {
         const value = patch[key];
         if (value !== undefined && next[key] !== value) {
           next[key] = value;
