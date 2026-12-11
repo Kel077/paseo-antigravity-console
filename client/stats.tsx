@@ -8,6 +8,7 @@ import {
   conversationUsageDetailRpc,
   usageStatsRpc,
   type AccountSummary,
+  type ConversationRequestRow,
   type StatsRange,
   type StatsScope,
   type TopConversation,
@@ -18,10 +19,14 @@ import {
 import type { ConsoleVisualTheme } from "./consoleThemes";
 import { approxUsd, buildConversationCsv, clockTime, dayKeyLabel, dayLabel, hourInTimeZone, integer, percent, quotaDateTime, tokens, usd, usdFixed, usdShort } from "./format";
 import { ActivityCalendar } from "./heatmap";
+import { insightsMessages } from "./insightsMessages";
+import { modelHealth, type ModelHealth, type ModelHealthState } from "./insights/modelHealth";
+import { requestFlagDescriptors, requestFlagText, requestFlagTone, type InsightsTranslate } from "./insights/requestFlags";
+import { requestCacheHit, requestTps } from "./insights/requestRows";
 import { errorMessage, messages } from "./messages";
 import { PricingDialog } from "./pricing";
 import { canShowUsagePeriod, initialAccountFilter, signedInDefaultProfileEmail, updateAccountFilter } from "./statsFilters";
-import { font, mono, radius, remainingTone, space, tabular, tint, type Colors } from "./theme";
+import { font, mono, radius, remainingTone, space, tabular, tint, type Colors, type Tone } from "./theme";
 import { Badge, Button, Callout, ConsoleBar, ConsoleCard, ConsoleSectionHeader, consoleShadow, Divider, Muted } from "./ui";
 
 type PressState = { pressed: boolean; hovered?: boolean };
@@ -54,9 +59,9 @@ function derive(totals: UsageTotals) {
     costPerRequest: totals.pricedRequests > 0 ? totals.cost / totals.pricedRequests : null,
     prompt,
     totalTokens: prompt + totals.output,
-    tps: totals.generationSeconds > 0 ? totals.output / totals.generationSeconds : null,
+    tps: totals.generationSeconds > 0 ? (totals.output - totals.compactionOutput) / totals.generationSeconds : null,
     cacheRate: prompt > 0 ? totals.cached / prompt : null,
-    firstToken: totals.requests > 0 ? totals.firstTokenSeconds / totals.requests : null,
+    firstToken: totals.timedRequests > 0 ? totals.firstTokenSeconds / totals.timedRequests : null,
     context: totals.requests > 0 ? prompt / totals.requests : null,
     output: totals.requests > 0 ? totals.output / totals.requests : null,
   };
@@ -88,6 +93,12 @@ function sumTotals(list: readonly UsageTotals[]): UsageTotals {
     sum.firstTokenSeconds += item.firstTokenSeconds;
     sum.cost += item.cost;
     sum.pricedRequests += item.pricedRequests;
+    sum.thinking += item.thinking;
+    sum.timedRequests += item.timedRequests;
+    sum.compactions += item.compactions;
+    sum.compactionOutput += item.compactionOutput;
+    sum.errors += item.errors;
+    sum.retries += item.retries;
   }
   return sum;
 }
@@ -1080,6 +1091,173 @@ const ModelTable = memo(function ModelTable({
   );
 });
 
+type HealthColumnKey = "requests" | "success" | "retries" | "firstToken" | "speed" | "cache" | "status";
+
+function successLabel(value: number | null): string {
+  if (value === null) return "—";
+  return `${(value * 100).toFixed(1).replace(/\.0$/, "")}%`;
+}
+
+function healthTone(state: ModelHealthState): Tone {
+  switch (state) {
+    case "healthy":
+      return "success";
+    case "errors":
+      return "danger";
+    case "retries":
+      return "warning";
+    default:
+      return "neutral";
+  }
+}
+
+function healthLabel(state: ModelHealthState, t: InsightsTranslate): string {
+  switch (state) {
+    case "low-sample":
+      return t("model.status.lowSample");
+    case "errors":
+      return t("model.status.errors");
+    case "retries":
+      return t("model.status.retries");
+    case "healthy":
+      return t("model.status.healthy");
+  }
+}
+
+const ModelHealthCard = memo(function ModelHealthCard({
+  visual,
+  models,
+  locale,
+  wide,
+}: {
+  visual: ConsoleVisualTheme;
+  models: UsageStats["models"];
+  locale: string;
+  wide: boolean;
+}) {
+  const { t } = useTranslation(insightsMessages);
+  const { colors } = visual;
+  const columns: ReadonlyArray<{ key: HealthColumnKey; label: string; width: number; align: "left" | "right" }> = [
+    { key: "requests", label: t("model.col.requests"), width: 64, align: "right" },
+    { key: "success", label: t("model.col.success"), width: 72, align: "right" },
+    { key: "retries", label: t("model.col.retries"), width: 56, align: "right" },
+    { key: "firstToken", label: t("model.col.firstToken"), width: 84, align: "right" },
+    { key: "speed", label: t("model.col.speed"), width: 72, align: "right" },
+    { key: "cache", label: t("model.col.cache"), width: 64, align: "right" },
+    { key: "status", label: t("model.col.status"), width: 92, align: "left" },
+  ];
+  const cellsOf = (health: ModelHealth): Record<HealthColumnKey, string> => ({
+    requests: integer(health.requests, locale),
+    success: successLabel(health.successRate),
+    retries: integer(health.retries, locale),
+    firstToken: secondsFixed(health.firstTokenSeconds),
+    speed: health.tps === null ? "—" : health.tps.toFixed(1),
+    cache: health.cacheHit === null ? "—" : percent(health.cacheHit, locale),
+    status: healthLabel(health.state, t),
+  });
+  return (
+    <ConsoleCard visual={visual} style={{ padding: space.lg, gap: space.sm }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: space.sm, rowGap: 2, marginBottom: space.xs }}>
+        <Text style={{ ...font.heading, color: colors.foreground, flexGrow: 1 }}>{t("model.healthTitle")}</Text>
+        <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{t("model.healthHint")}</Text>
+      </View>
+      {wide ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "flex-end",
+            paddingHorizontal: space.sm,
+            marginHorizontal: -space.sm,
+            paddingBottom: space.sm,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+          }}
+        >
+          <Text style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>{t("model.col.model")}</Text>
+          {columns.map((column) => (
+            <Text
+              key={column.key}
+              style={{ ...font.caption, color: colors.foregroundMuted, width: column.width, textAlign: column.align }}
+            >
+              {column.label}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+      <View>
+        {models.map((model, index) => {
+          const health = modelHealth(model);
+          const cells = cellsOf(health);
+          const series = visual.seriesPalette[index % visual.seriesPalette.length]!;
+          return (
+            <View
+              key={model.label}
+              style={{
+                paddingHorizontal: space.sm,
+                marginHorizontal: -space.sm,
+                paddingVertical: wide ? 0 : space.sm,
+                minHeight: wide ? 40 : undefined,
+                flexDirection: wide ? "row" : "column",
+                alignItems: wide ? "center" : "stretch",
+                gap: wide ? 0 : space.xs,
+                borderTopWidth: index === 0 ? 0 : 1,
+                borderTopColor: colors.border,
+              }}
+            >
+              {wide ? (
+                <>
+                  <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                    <SeriesDot color={series} size={7} />
+                    <Text numberOfLines={1} style={{ ...font.small, color: colors.foreground, flexShrink: 1 }}>
+                      {model.label}
+                    </Text>
+                  </View>
+                  {columns.map((column) =>
+                    column.key === "status" ? (
+                      <View key={column.key} style={{ width: column.width, alignItems: "flex-start" }}>
+                        <Badge colors={colors} tone={healthTone(health.state)} label={cells.status} />
+                      </View>
+                    ) : (
+                      <Text
+                        key={column.key}
+                        numberOfLines={1}
+                        style={{ ...font.small, ...tabular, color: colors.foreground, width: column.width, textAlign: "right" }}
+                      >
+                        {cells[column.key]}
+                      </Text>
+                    ),
+                  )}
+                </>
+              ) : (
+                <>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                    <SeriesDot color={series} size={7} />
+                    <Text numberOfLines={1} style={{ ...font.small, fontWeight: "500", color: colors.foreground, flexShrink: 1 }}>
+                      {model.label}
+                    </Text>
+                    <View style={{ flex: 1 }} />
+                    <Badge colors={colors} tone={healthTone(health.state)} label={cells.status} />
+                  </View>
+                  <Muted colors={colors} small>
+                    {[
+                      `${t("model.col.requests")} ${cells.requests}`,
+                      `${t("model.col.success")} ${cells.success}`,
+                      `${t("model.col.retries")} ${cells.retries}`,
+                      `${t("model.col.firstToken")} ${cells.firstToken}`,
+                      `${t("model.col.speed")} ${cells.speed}`,
+                      `${t("model.col.cache")} ${cells.cache}`,
+                    ].join(" · ")}
+                  </Muted>
+                </>
+              )}
+            </View>
+          );
+        })}
+      </View>
+    </ConsoleCard>
+  );
+});
+
 interface AccountBreakdownRow extends UsageTotals {
   accountId: string;
   label: string;
@@ -1362,6 +1540,23 @@ const AccountTable = memo(function AccountTable({
 
 type TopConvSort = "cost" | "tokens" | "requests";
 
+function RequestFlagBadges({ colors, row, t }: { colors: Colors; row: ConversationRequestRow; t: InsightsTranslate }) {
+  const descriptors = requestFlagDescriptors(row);
+  if (descriptors.length === 0) return null;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+      {descriptors.map((descriptor, index) => (
+        <Badge
+          key={`${descriptor.flag}-${index}`}
+          colors={colors}
+          tone={requestFlagTone(descriptor.flag)}
+          label={requestFlagText(descriptor, t)}
+        />
+      ))}
+    </View>
+  );
+}
+
 function ConversationAuditDialog({
   colors,
   conversationId,
@@ -1380,9 +1575,11 @@ function ConversationAuditDialog({
   onClose(): void;
 }) {
   const { t } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
   const toast = useToast();
   const readDetail = useRpc(conversationUsageDetailRpc);
   const [showAll, setShowAll] = useState(false);
+  const [contentWidth, setContentWidth] = useState(0);
   const query = useQuery({
     queryKey: ["antigravity-accounts", "stats", "email", "conversation-detail", conversationId, accountId, range, model],
     queryFn: () => readDetail({ conversationId, range, accountId: accountId ?? undefined, model: model ?? undefined }),
@@ -1395,6 +1592,23 @@ function ConversationAuditDialog({
     detail && !showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT
       ? detail.requests.slice(0, AUDIT_PREVIEW_LIMIT)
       : (detail?.requests ?? []);
+  const table = contentWidth >= 680;
+  const accountText = (row: ConversationRequestRow) =>
+    row.accountId && row.accountId !== UNATTRIBUTED_ACCOUNT_ID
+      ? row.accountLabel ?? row.accountId
+      : t("stats.accountUnattributed");
+  const cacheText = (row: ConversationRequestRow) => {
+    const value = requestCacheHit(row);
+    return value === null ? "—" : percent(value, locale);
+  };
+  const speedText = (row: ConversationRequestRow) => {
+    const value = requestTps(row);
+    return value === null ? "—" : value.toFixed(1);
+  };
+  const firstTokenText = (row: ConversationRequestRow) =>
+    row.firstTokenSeconds === null ? "—" : `${row.firstTokenSeconds.toFixed(1)}s`;
+  const costText = (row: ConversationRequestRow) =>
+    row.priced && row.cost !== null ? usd(row.cost, locale) : t("pricing.unpriced");
 
   return (
     <Modal open title={t("stats.auditTitle", { title })} onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -1407,7 +1621,7 @@ function ConversationAuditDialog({
         ) : query.error ? (
           <Callout colors={colors} tone="danger" icon="CircleAlert" title={errorMessage(query.error)} />
         ) : detail ? (
-          <View style={{ gap: space.md }}>
+          <View style={{ gap: space.md }} onLayout={(event) => setContentWidth(event.nativeEvent.layout.width)}>
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
               <Badge
                 colors={colors}
@@ -1439,65 +1653,166 @@ function ConversationAuditDialog({
             {detail.requests.length === 0 ? (
               <Muted colors={colors}>{t("stats.empty")}</Muted>
             ) : (
-              <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: space.xs }}>
-                {visibleRequests.map((row, idx) => (
-                  <View
-                    key={`${row.timestamp}-${idx}`}
-                    style={{
-                      paddingVertical: space.xs + 2,
-                      paddingHorizontal: space.sm,
-                      borderRadius: radius.md,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: colors.surface1,
-                      gap: 3,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                      <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
-                        {`${dayLabel(new Date(row.timestamp), locale, detail.timeZone)} ${clockTime(row.timestamp, locale, true, detail.timeZone)}`}
-                      </Text>
-                      <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.foreground, flex: 1 }}>
-                        {row.model}
-                      </Text>
-                      {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          ...font.caption,
-                          ...tabular,
-                          fontWeight: "600",
-                          color: row.priced ? colors.foreground : colors.statusWarning,
-                        }}
-                      >
-                        {row.priced && row.cost !== null ? usd(row.cost, locale) : t("pricing.unpriced")}
-                      </Text>
+              <View style={{ gap: space.xs }}>
+                {table ? (
+                  <>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "flex-end",
+                        paddingHorizontal: space.xs,
+                        paddingBottom: space.xs,
+                        borderBottomWidth: 1,
+                        borderBottomColor: colors.border,
+                      }}
+                    >
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 64 }}>{ti("request.col.time")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, flex: 1 }}>{ti("request.col.model")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.input")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 48, textAlign: "right" }}>{ti("request.col.cache")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.output")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 56, textAlign: "right" }}>{ti("request.col.speed")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 58, textAlign: "right" }}>{ti("request.col.firstToken")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 64, textAlign: "right" }}>{ti("request.col.cost")}</Text>
+                      <Text style={{ ...font.caption, color: colors.foregroundMuted, width: 150 }}>{ti("request.col.flags")}</Text>
                     </View>
-                    <Text numberOfLines={1} style={{ ...font.caption, fontFamily: mono, color: colors.foregroundMuted }}>
-                      {[
-                        `${t("subagents.tokens.input")} ${tokens(row.input)}`,
-                        `${t("subagents.tokens.cached")} ${tokens(row.cached)}`,
-                        `${t("subagents.tokens.output")} ${tokens(row.output)}`,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </Text>
-                    <Text selectable style={{ ...font.caption, color: colors.foreground }}>
-                      {row.accountId && row.accountId !== UNATTRIBUTED_ACCOUNT_ID
-                        ? row.accountLabel ?? row.accountId : t("stats.accountUnattributed")}
-                    </Text>
-                  </View>
-                ))}
-                {!showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT ? (
-                  <Button
-                    colors={colors}
-                    size="sm"
-                    variant="secondary"
-                    label={t("stats.auditShowAll", { count: detail.requests.length })}
-                    onPress={() => setShowAll(true)}
-                  />
-                ) : null}
-              </ScrollView>
+                    <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: 2 }}>
+                      {visibleRequests.map((row, idx) => (
+                        <View
+                          key={`${row.timestamp}-${idx}`}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            minHeight: 38,
+                            paddingHorizontal: space.xs,
+                            paddingVertical: 4,
+                            borderRadius: radius.sm,
+                            backgroundColor: row.kind === "compaction" ? tint(colors.foreground, 0.05) : "transparent",
+                          }}
+                        >
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted, width: 64 }}>
+                            {clockTime(row.timestamp, locale, true, detail.timeZone)}
+                          </Text>
+                          <View style={{ flex: 1, minWidth: 0 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                              <Text numberOfLines={1} style={{ ...font.small, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+                                {row.model}
+                              </Text>
+                              {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
+                            </View>
+                            <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
+                              {accountText(row)}
+                            </Text>
+                          </View>
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
+                            {tokens(row.input)}
+                          </Text>
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 48, textAlign: "right" }}>
+                            {cacheText(row)}
+                          </Text>
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
+                            {tokens(row.output)}
+                          </Text>
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 56, textAlign: "right" }}>
+                            {speedText(row)}
+                          </Text>
+                          <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foreground, width: 58, textAlign: "right" }}>
+                            {firstTokenText(row)}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              ...font.caption,
+                              ...tabular,
+                              color: row.priced ? colors.foreground : colors.statusWarning,
+                              width: 64,
+                              textAlign: "right",
+                            }}
+                          >
+                            {costText(row)}
+                          </Text>
+                          <View style={{ width: 150 }}>
+                            <RequestFlagBadges colors={colors} row={row} t={ti} />
+                          </View>
+                        </View>
+                      ))}
+                      {!showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT ? (
+                        <Button
+                          colors={colors}
+                          size="sm"
+                          variant="secondary"
+                          label={t("stats.auditShowAll", { count: detail.requests.length })}
+                          onPress={() => setShowAll(true)}
+                        />
+                      ) : null}
+                    </ScrollView>
+                  </>
+                ) : (
+                  <ScrollView style={{ maxHeight: 360 }} contentContainerStyle={{ gap: space.xs }}>
+                    {visibleRequests.map((row, idx) => {
+                      const speed = requestTps(row);
+                      return (
+                        <View
+                          key={`${row.timestamp}-${idx}`}
+                          style={{
+                            paddingVertical: space.xs + 2,
+                            paddingHorizontal: space.sm,
+                            borderRadius: radius.md,
+                            borderWidth: 1,
+                            borderColor: colors.border,
+                            backgroundColor: row.kind === "compaction" ? tint(colors.foreground, 0.05) : colors.surface1,
+                            gap: 3,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                            <Text numberOfLines={1} style={{ ...font.caption, ...tabular, color: colors.foregroundMuted }}>
+                              {`${dayLabel(new Date(row.timestamp), locale, detail.timeZone)} ${clockTime(row.timestamp, locale, true, detail.timeZone)}`}
+                            </Text>
+                            <Text numberOfLines={1} style={{ ...font.caption, fontWeight: "600", color: colors.foreground, flex: 1 }}>
+                              {row.model}
+                            </Text>
+                            {row.longContext ? <Badge colors={colors} tone="warning" label=">200K" /> : null}
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                ...font.caption,
+                                ...tabular,
+                                fontWeight: "600",
+                                color: row.priced ? colors.foreground : colors.statusWarning,
+                              }}
+                            >
+                              {costText(row)}
+                            </Text>
+                          </View>
+                          <RequestFlagBadges colors={colors} row={row} t={ti} />
+                          <Text numberOfLines={1} style={{ ...font.caption, fontFamily: mono, color: colors.foregroundMuted }}>
+                            {[
+                              `${ti("request.col.input")} ${tokens(row.input)}`,
+                              `${ti("request.col.cache")} ${cacheText(row)}`,
+                              `${ti("request.col.output")} ${tokens(row.output)}`,
+                              `${ti("request.col.speed")} ${speed === null ? "—" : `${speed.toFixed(1)} ${ti("request.speedUnit")}`}`,
+                              `${ti("request.col.firstToken")} ${firstTokenText(row)}`,
+                            ].join(" · ")}
+                          </Text>
+                          <Text selectable style={{ ...font.caption, color: colors.foreground }}>
+                            {accountText(row)}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                    {!showAll && detail.requests.length > AUDIT_PREVIEW_LIMIT ? (
+                      <Button
+                        colors={colors}
+                        size="sm"
+                        variant="secondary"
+                        label={t("stats.auditShowAll", { count: detail.requests.length })}
+                        onPress={() => setShowAll(true)}
+                      />
+                    ) : null}
+                  </ScrollView>
+                )}
+                <Muted colors={colors} small>{ti("request.note")}</Muted>
+              </View>
             )}
           </View>
         ) : null}
@@ -1973,6 +2288,7 @@ export const UsageSection = memo(function UsageSection({
   onWeeklyEstimatesChange?: (estimates: WeeklyEstimates) => void;
 }) {
   const { t, locale } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
   const colors = visual.colors;
   const [range, setRange] = useState<StatsRange>("weekly");
   const [scope, setScope] = useState<StatsScope>("all");
@@ -2191,7 +2507,16 @@ export const UsageSection = memo(function UsageSection({
           <StatTile
             {...tile("tokens")}
             value={totals ? tokens(totals.totalTokens) : "—"}
-            foot={totals ? t("stats.tokensSplit", { input: tokens(totals.prompt), output: tokens(stats!.totals.output) }) : " "}
+            foot={
+              totals && stats
+                ? [
+                    t("stats.tokensSplit", { input: tokens(totals.prompt), output: tokens(stats.totals.output) }),
+                    stats.totals.compactions > 0 ? ti("compactions", { count: stats.totals.compactions }) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                : " "
+            }
           >
             <MiniColumns visual={visual} selected={metric === "tokens"} values={sparklines.tokens} />
           </StatTile>
@@ -2281,15 +2606,18 @@ export const UsageSection = memo(function UsageSection({
         {stats && stats.totals.requests > 0 ? (
           <>
             {stats.models.length > 0 ? (
-              <ModelTable
-                visual={visual}
-                stats={stats}
-                locale={locale}
-                wide={width >= 820}
-                selectedModel={selectedModel}
-                onSelectModel={setSelectedModel}
-                onEditPricing={handleEditPricing}
-              />
+              <>
+                <ModelTable
+                  visual={visual}
+                  stats={stats}
+                  locale={locale}
+                  wide={width >= 820}
+                  selectedModel={selectedModel}
+                  onSelectModel={setSelectedModel}
+                  onEditPricing={handleEditPricing}
+                />
+                <ModelHealthCard visual={visual} models={stats.models} locale={locale} wide={width >= 720} />
+              </>
             ) : null}
             {stats.topConversations.length > 0 ? (
               <TopConversationsCard
