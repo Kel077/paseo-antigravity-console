@@ -65,6 +65,18 @@ test("context status: label, tone, compaction state, and near-compaction thresho
   const compacted = getContextStatus(sampleContextUsageCompacted, "zh-CN");
   assert.equal(compacted.compacted, true);
   assert.equal(compacted.nearCompaction, false);
+  assert.notEqual(compacted.tone, "danger");
+
+  const compactedAtCeiling: ContextUsage = {
+    ...sampleContextUsageCompacted,
+    used: 512_000,
+    size: 512_000,
+    sizeSource: "limit",
+  };
+  const compactedFull = getContextStatus(compactedAtCeiling, "zh-CN");
+  assert.equal(compactedFull.compacted, true);
+  assert.equal(compactedFull.nearCompaction, false);
+  assert.notEqual(compactedFull.tone, "danger");
 
   const noSize: ContextUsage = {
     ...sampleContextUsage,
