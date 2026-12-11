@@ -258,14 +258,48 @@ export function Avatar({
   );
 }
 
-export function Bar({ colors, fraction, tone, height = 6 }: { colors: Colors; fraction: number; tone: Tone; height?: number }) {
+export function Bar({
+  colors,
+  fraction,
+  tone,
+  height = 6,
+  marker,
+}: {
+  colors: Colors;
+  fraction: number;
+  tone: Tone;
+  height?: number;
+  /** 0..1 vertical reference line, drawn slightly taller than the bar. */
+  marker?: number;
+}) {
   const width = `${Math.max(0, Math.min(1, fraction)) * 100}%` as const;
   const fill = toneColor(colors, tone);
   // The track is a light step of the fill's own color, so the state reads across the whole bar.
   const track = tone === "neutral" ? tint(colors.foreground, 0.08) : tint(fill, 0.16);
-  return (
+  const bar = (
     <View style={{ height, borderRadius: height / 2, backgroundColor: track, overflow: "hidden" }}>
       <View style={{ height, width, borderRadius: height / 2, backgroundColor: fill }} />
+    </View>
+  );
+  if (marker === undefined) return bar;
+  const left = `${Math.max(0, Math.min(1, marker)) * 100}%` as const;
+  return (
+    <View style={{ height }}>
+      {bar}
+      <View
+        pointerEvents="none"
+        style={{
+          position: "absolute",
+          left,
+          top: -2,
+          bottom: -2,
+          width: 2,
+          marginLeft: -1,
+          borderRadius: 1,
+          backgroundColor: colors.foreground,
+          opacity: 0.55,
+        }}
+      />
     </View>
   );
 }
@@ -402,17 +436,41 @@ export function ConsoleBar({
   fraction,
   tone,
   height = 6,
+  marker,
 }: {
   visual: ConsoleVisualTheme;
   fraction: number;
   tone: Tone;
   height?: number;
+  /** 0..1 vertical reference line, drawn slightly taller than the bar. */
+  marker?: number;
 }) {
   const { colors } = visual;
   const width = `${Math.max(0, Math.min(1, fraction)) * 100}%` as const;
-  return (
+  const bar = (
     <View style={{ height, borderRadius: height / 2, backgroundColor: tint(colors.foreground, 0.08), overflow: "hidden" }}>
       <View style={{ height, width, borderRadius: height / 2, backgroundColor: toneColor(colors, tone) }} />
+    </View>
+  );
+  if (marker === undefined) return bar;
+  const left = `${Math.max(0, Math.min(1, marker)) * 100}%` as const;
+  return (
+    <View style={{ height }}>
+      {bar}
+      <View
+        pointerEvents="none"
+        style={{
+          position: "absolute",
+          left,
+          top: -2,
+          bottom: -2,
+          width: 2,
+          marginLeft: -1,
+          borderRadius: 1,
+          backgroundColor: colors.foreground,
+          opacity: 0.55,
+        }}
+      />
     </View>
   );
 }

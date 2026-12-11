@@ -6,6 +6,7 @@ import path from "node:path";
 import { z } from "zod";
 import {
   ACCOUNT_METADATA_KEY,
+  AGENT_ID_METADATA_KEY,
   AUTO_ACCOUNT_ID,
   SYSTEM_ACCOUNT_ID,
   PENDING_ACCOUNT_METADATA_KEY,
@@ -1460,6 +1461,58 @@ export interface HookObservers {
   onTurnStart?: (at: number) => Promise<void>;
   onConversationAccount?: (conversationId: string, accountId: string, at?: number) => void;
   onAgentArchived?: (agentId: string) => void;
+  stamper?: AgentIdStamper;
+}
+
+/**
+ * Stamps `AGENT_ID_METADATA_KEY` on live Antigravity agents fire-and-forget so composer items
+ * can identify their agent from `composer.agent.metadata` without blocking session open hooks.
+ */
+export class AgentIdStamper {
+  private started = false;
+  private completed = false;
+  private disposed = false;
+
+  constructor(private readonly pending: PendingSwitches) {}
+
+  private async writeIfNeeded(paseo: PaseoApi, agentId: string): Promise<void> {
+    if (this.disposed || this.pending.disposed) return;
+    const handle = paseo.agents.ref(agentId);
+    const snapshot = await handle.refresh().catch(() => null);
+    if (this.disposed || this.pending.disposed) return;
+    if (!snapshot || snapshot.agent.archivedAt || !isAntigravityProvider(snapshot.agent.provider)) return;
+    if (snapshot.agent.metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
+    await handle.setMetadata({ [AGENT_ID_METADATA_KEY]: agentId });
+  }
+
+  stampOne(paseo: PaseoApi, agentId: string, metadata?: Metadata): void {
+    if (this.disposed || this.pending.disposed) return;
+    if (metadata?.[AGENT_ID_METADATA_KEY] === agentId) return;
+    void this.pending.metadata.run(agentId, () => this.writeIfNeeded(paseo, agentId)).catch(() => undefined);
+  }
+
+  stampAllLiveOnce(paseo: PaseoApi): void {
+    if (this.disposed || this.pending.disposed || this.completed || this.started) return;
+    if (typeof paseo?.agents?.list !== "function") return;
+    this.started = true;
+    void listAllAgents(paseo)
+      .then(async (entries) => {
+        this.completed = true;
+        for (const { agent } of entries) {
+          if (this.disposed || this.pending.disposed) break;
+          if (agent.archivedAt || !isAntigravityProvider(agent.provider)) continue;
+          if (agent.metadata?.[AGENT_ID_METADATA_KEY] === agent.id) continue;
+          await this.pending.metadata.run(agent.id, () => this.writeIfNeeded(paseo, agent.id)).catch(() => undefined);
+        }
+      })
+      .catch(() => {
+        this.started = false;
+      });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+  }
 }
 
 /**
@@ -1543,12 +1596,14 @@ export function registerHooks(
   observers?: HookObservers,
 ): Array<() => void | Promise<void>> {
   const removers: Array<() => void | Promise<void>> = [];
+  const stamper = observers?.stamper ?? new AgentIdStamper(pending);
   pending.load();
   pending.noteOpen = fallback?.noteOpen.bind(fallback);
   pending.onConversationAccount = observers?.onConversationAccount;
   let disposed = false;
   removers.push(async () => {
     disposed = true;
+    stamper.dispose();
     await pending.dispose();
   });
 
@@ -1640,11 +1695,18 @@ export function registerHooks(
     }),
   );
 
-  removers.push(server.addHook("agent.create.after", async ({ agent }) => { pending.created(agent.id); }));
+  removers.push(server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    pending.created(agent.id);
+    stamper.stampAllLiveOnce(paseo);
+    if (isAntigravityProvider(agent.provider)) {
+      stamper.stampOne(paseo, agent.id, agent.metadata);
+    }
+  }));
 
   // Every launch of an Antigravity session gets the environment of its account.
   removers.push(server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
     if (!isAntigravityProvider(request.provider)) return undefined;
+    stamper.stampAllLiveOnce(paseo);
     try {
       const openedAt = Date.now();
       const deadline = openedAt + 12_000;
@@ -1658,6 +1720,7 @@ export function registerHooks(
       await wait(service.init());
       check();
       if (history && !service.store.isWritable()) {
+        stamper.stampOne(paseo, request.agentId, request.metadata);
         return { ...request, env: { ...request.env, ...sessionEnv(SYSTEM_ACCOUNT_ID, request.env) } };
       }
       const agentId = request.agentId;
@@ -1975,6 +2038,8 @@ export function registerHooks(
             persistent: needsIntentPersistence, recovered: needsReplay,
           }, subscribeFeed);
         }
+        // Fire-and-forget after all awaits; never await setMetadata inside agent.open.before.
+        stamper.stampOne(paseo, agentId, metadata);
         return { ...request, env };
       }
       throw new Error("The account selection kept changing during launch. Reopen the agent to use the latest selection.");

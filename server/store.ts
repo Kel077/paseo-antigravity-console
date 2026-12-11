@@ -57,6 +57,8 @@ const storeSchema = z.object({
       account: z.boolean().default(false),
       context: z.boolean().default(false),
       sidebarUsage: z.boolean().default(false),
+      speed: z.boolean().default(false),
+      nativeContext: z.boolean().default(true),
     })
     .default({ ...DEFAULT_HIDDEN_UI }),
   /** True when the System sign-in slot is hidden from pickers, routing, and background probes. */
@@ -212,7 +214,7 @@ function migrateLoadedStore(raw: unknown): { data: StoreData; unknownVersionErro
       warnings.push("hiddenUi was invalid and reset");
     } else {
       const rawHidden = src.hiddenUi as Record<string, unknown>;
-      for (const key of ["account", "context", "sidebarUsage"] as const) {
+      for (const key of ["account", "context", "sidebarUsage", "speed", "nativeContext"] as const) {
         const val = rawHidden[key];
         if (val === undefined) continue;
         if (typeof val === "boolean") hiddenUi[key] = val;

@@ -40,8 +40,10 @@ export const CREATED_DEFAULT_SOURCE_METADATA_KEY = "antigravity-accounts.created
  * Agent metadata key holding the agent's own Paseo id (a string equal to the agent id).
  * Composer items only see `composer.agent.metadata`, not the agent id, so the daemon stamps it.
  * Writer: the daemon only (server/hooks.ts), for Antigravity agents, fire-and-forget from
- * `agent.create.after` and `agent.open.before`, plus once for every live unarchived Antigravity
- * agent when the plugin starts; it writes only when the value is missing or different.
+ * `agent.create.after` and `agent.open.before`, plus once at plugin start for unarchived Antigravity
+ * agents that are loaded (status other than "closed"); it writes only when the value is missing or
+ * different. The host bumps an agent's `updatedAt` (its "last activity") on every metadata write,
+ * so the startup pass must never touch closed agents: they get stamped when they are next opened.
  * Readers (composer items): a missing or non-string value means "not stamped yet": render nothing,
  * never guess an agent.
  */
