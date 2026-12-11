@@ -204,6 +204,8 @@ function PopoverAccountRow({
   onSelectDefault(): void;
 }) {
   const { t } = useTranslation(messages);
+  const { t: ti } = useTranslation(insightsMessages);
+  const [paceHint, setPaceHint] = useState(false);
   const name = displayLabel(account.label, t, account.kind);
   const planTag = shortPlan(account.plan, name);
   const group = groupForPool(account.quota, "gemini");
@@ -214,6 +216,9 @@ function PopoverAccountRow({
   const signedIn = account.status === "signed-in";
   const highlighted = !singleAccount && (isSelectedDefault || isResolvedAuto);
   const subLabel = [planTag, account.note].filter(Boolean).join(" · ");
+  // Only the two meters this row draws can carry a pace line.
+  const hasPace =
+    signedIn && [fiveHour, weekly].some((bucket) => quotaPace(bucket, now) !== null);
 
   return (
     <View
@@ -250,6 +255,19 @@ function PopoverAccountRow({
             {subLabel}
           </Text>
         ) : null}
+        {hasPace ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={ti("quota.paceHint")}
+            onHoverIn={() => setPaceHint(true)}
+            onHoverOut={() => setPaceHint(false)}
+            onPress={() => setPaceHint((shown) => !shown)}
+            hitSlop={6}
+            style={{ padding: 2 }}
+          >
+            <Icon name="Info" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
         <View style={{ flex: 1 }} />
         {singleAccount ? null : isResolvedAuto ? (
           <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>{t("auto.badge")}</Text>
@@ -282,9 +300,14 @@ function PopoverAccountRow({
       </View>
 
       {signedIn && group ? (
-        <View style={{ flexDirection: "row", gap: space.md }}>
-          <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
-          <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+        <View style={{ gap: space.xs }}>
+          <View style={{ flexDirection: "row", gap: space.md }}>
+            <PopoverMeter colors={colors} label="5H" bucket={fiveHour} now={now} locale={locale} />
+            <PopoverMeter colors={colors} label="7D" bucket={weekly} now={now} locale={locale} />
+          </View>
+          {hasPace && paceHint ? (
+            <Text style={{ ...font.caption, color: colors.foregroundMuted }}>{ti("quota.paceHint")}</Text>
+          ) : null}
         </View>
       ) : (
         <Text numberOfLines={1} style={{ ...font.caption, color: colors.foregroundMuted }}>
