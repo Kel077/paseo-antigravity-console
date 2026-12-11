@@ -390,6 +390,24 @@ test("compaction calls count in session & totals, stay out of timedRequests/last
   const usage1AfterCompact = contextUsageSchema.parse(await readConversationUsage(conv1, "gemini-4-hydrogen", {}, cli));
   assert.equal(usage1AfterCompact.lastCompactionAt, t0 + 90_000);
   assert.equal(usage1AfterCompact.compactedSinceLastCall, true);
+  assert.equal(usage1AfterCompact.session?.compactions, 2);
+
+  const tel1AfterCompact = agentTelemetrySchema.parse(
+    await readConversationTelemetry(conv1, "gemini-4-hydrogen", {}, () => null, cli),
+  );
+  assert.equal(tel1AfterCompact.context.compactedSinceLastCall, usage1AfterCompact.compactedSinceLastCall);
+  assert.equal(tel1AfterCompact.compactions.count, 2);
+  assert.equal(tel1AfterCompact.compactions.lastAt, t0 + 90_000);
+  assert.equal(tel1AfterCompact.compactions.lastAfterRequests, 2);
+
+  const detail1AfterCompact = conversationUsageDetailRpc.output.parse(await reader.conversationDetail(conv1));
+  assert.equal(detail1AfterCompact.totals.compactions, usage1AfterCompact.session?.compactions);
+  const flaggedCompactionRows = detail1AfterCompact.requests.filter((r) => r.flags.includes("compaction"));
+  assert.equal(flaggedCompactionRows.length, detail1AfterCompact.totals.compactions);
+  const nonCompRow = detail1AfterCompact.requests.find((r) => r.timestamp === t0 + 40_000);
+  assert.equal(nonCompRow?.kind, "compaction");
+  assert.equal(nonCompRow?.flags.includes("compaction"), false);
+  assert.equal(detail1AfterCompact.totals.compactionOutput, 1050);
 
   // Check summary() and daily() include compactionOutput and exclude compaction from timedRequests
   const stats = usageStatsRpc.output.parse(await reader.summary({ range: "30d" }));
