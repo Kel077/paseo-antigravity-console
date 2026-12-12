@@ -1530,6 +1530,27 @@ export function blocksOpenWithoutHealthyAccount(
   return reason === "create" || problem === "auth";
 }
 
+/**
+ * Resolves the Antigravity model to validate during `agent.open.before`.
+ * When switching an existing agent from another provider (for example OpenCode or Codex) to
+ * Antigravity, `handle.refresh()` still returns the pre-switch snapshot whose `model` belongs to
+ * the previous provider; treating that foreign model ID as an Antigravity model causes every
+ * healthy account to fail `supportsModel()` and blocks the switch. Because `PluginSessionOpenRequest`
+ * does not carry the newly selected model, returning `null` deliberately skips pre-open
+ * model-support filtering on cross-provider switches (and avoids reusing a stale
+ * `CREATED_MODEL_METADATA_KEY`); normal turn fallback still handles any first-turn failure.
+ */
+export function openModelFromSnapshot(
+  snapshot: { provider?: string | null; model?: string | null } | null,
+  reason: "create" | "resume" | "refresh" | "import",
+  createdModel: unknown,
+): string | null {
+  if (snapshot) {
+    return isAntigravityProvider(snapshot.provider) ? snapshot.model ?? null : null;
+  }
+  return reason === "create" && typeof createdModel === "string" ? createdModel : null;
+}
+
 async function isRunnableProfile(
   service: AccountService,
   accountId: string,
@@ -1744,7 +1765,7 @@ export function registerHooks(
       const createdModel = request.metadata?.[CREATED_MODEL_METADATA_KEY];
       const isCreateRequest = request.reason === "create";
       const isInitialCreate = isCreateRequest && !snapshotFailed;
-      const model = snapshot ? snapshot.model ?? null : isCreateRequest && typeof createdModel === "string" ? createdModel : null;
+      const model = openModelFromSnapshot(snapshot, request.reason, createdModel);
       const preStatus = snapshot?.status ?? (isInitialCreate ? null : "unknown");
       const baseline = {
         preStatus, openReason: request.reason, sawClosedPhase: false,
