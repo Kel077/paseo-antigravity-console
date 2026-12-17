@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { attachCatalog, install, project, startNativeCatalog } from "../client/nativeCatalog";
 import { ACCOUNT_METADATA_KEY, PENDING_ACCOUNT_METADATA_KEY } from "../shared/contracts";
 
@@ -31,7 +32,7 @@ test("unsupported Metro layouts leave the host untouched", () => {
   assert.equal(source.useAgentInputDraft, before);
 });
 
-test("draft and live catalogs follow confirmed accounts, isolate hosts and restore exports", async () => {
+test("drafts and pre-mounted tabs follow confirmed accounts, isolate hosts and restore exports", async () => {
   const original = { entries };
   const snapshot = {
     providersSnapshotQueryRoot: (host: string) => [host],
@@ -42,17 +43,30 @@ test("draft and live catalogs follow confirmed accounts, isolate hosts and resto
       return snapshot.useProvidersSnapshot(p.host);
     },
   };
-  const controls = { type: function useProvidersSnapshot(_p: {agentId: string}) {
+  const modes = {useLiveAgentModeControl: (_host: string, _id: string) => "normal"};
+  const controls = { type: function render(p: {agentId: string}) {
+    modes.useLiveAgentModeControl("local", p.agentId);
     return snapshot.useProvidersSnapshot("local");
   }};
   const metadata = { [ACCOUNT_METADATA_KEY]: "profile", [PENDING_ACCOUNT_METADATA_KEY]: "default" };
-  const saved = [draft.useAgentInputDraft, controls.type, snapshot.useProvidersSnapshot];
+  const mounted = controls.type;
+  const queryClient = new QueryClient();
+  const queryKey = ["local", "cwd", "/example"];
+  const observer = new QueryObserver(queryClient, {
+    queryKey, initialData: original, queryFn: async () => original,
+    structuralSharing: false, staleTime: Infinity, gcTime: Infinity,
+  });
+  const renders: number[] = [];
+  const unsubscribe = observer.subscribe(() => {
+    renders.push(mounted({agentId: "agent"}).entries[0].models.length);
+  });
+  const saved = [draft.useAgentInputDraft, controls.type, snapshot.useProvidersSnapshot, modes.useLiveAgentModeControl];
   const modules: Record<number, unknown> = {
-    3501: draft, 3526: {AgentControls: controls}, 2996: snapshot,
+    3501: draft, 3593: modes, 3526: {AgentControls: controls}, 2996: snapshot,
     2210: {resolveDraftKey: (p: {draftKey: string}) => p.draftKey},
     2209: {useDraftStore: {getState: () => ({metadataByDraftKey: {d: metadata}})}},
     629: {getSessionAgentBase: () => ({provider: "antigravity", metadata})},
-    2207: {queryClient: {setQueriesData: () => undefined}},
+    2207: {queryClient},
   };
   const runtime = globalThis as typeof globalThis & {__r?: (id: number) => unknown};
   const previous = runtime.__r;
@@ -61,8 +75,18 @@ test("draft and live catalogs follow confirmed accounts, isolate hosts and resto
   try {
     const release = attachCatalog("local", "profile", rows, "profile");
     attachCatalog("local", "default", rows.slice(0, 1));
+    await Promise.resolve();
+    assert.deepEqual(renders, [2], "already subscribed controls refresh without remounting");
+    assert.deepEqual(queryClient.getQueryData(queryKey), original);
     const read = (host = "local") => draft.useAgentInputDraft({draftKey: "d", host});
-    const live = () => controls.type({agentId: "agent"});
+    const live = () => mounted({agentId: "agent"});
+    assert.equal(controls.type, mounted);
+    assert.equal(modes.useLiveAgentModeControl("local", "agent"), "normal");
+    assert.equal(snapshot.useProvidersSnapshot("other"), original);
+    assert.equal(snapshot.useProvidersSnapshot("local"), original);
+    modes.useLiveAgentModeControl("local", "agent");
+    await Promise.resolve();
+    assert.equal(snapshot.useProvidersSnapshot("local"), original);
     assert.equal(read().entries[0].models.length, 2);
     assert.equal(live().entries[0].models.length, 2);
     assert.equal(read("other"), original);
@@ -76,9 +100,11 @@ test("draft and live catalogs follow confirmed accounts, isolate hosts and resto
     assert.equal(read(), original);
     await Promise.resolve();
   } finally {
+    unsubscribe();
+    queryClient.clear();
     stop();
     if (previous) runtime.__r = previous;
     else delete runtime.__r;
   }
-  assert.deepEqual([draft.useAgentInputDraft, controls.type, snapshot.useProvidersSnapshot], saved);
+  assert.deepEqual([draft.useAgentInputDraft, controls.type, snapshot.useProvidersSnapshot, modes.useLiveAgentModeControl], saved);
 });

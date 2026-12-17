@@ -54,6 +54,7 @@ export function project(entries: Entry[], rows: Row[]): Entry[] {
 export function install(load: (id: number) => any) {
   const draft = load(3501),
     controls = load(3526)?.AgentControls,
+    modes = load(3593),
     snapshots = load(2996);
   const keys = load(2210),
     drafts = load(2209)?.useDraftStore,
@@ -61,11 +62,13 @@ export function install(load: (id: number) => any) {
   const cache = load(2207)?.queryClient;
   const draftFn = draft?.useAgentInputDraft,
     liveFn = controls?.type,
+    modeFn = modes?.useLiveAgentModeControl,
     snapshotFn = snapshots?.useProvidersSnapshot;
   if (
     ![
       draftFn,
       liveFn,
+      modeFn,
       snapshotFn,
       keys?.resolveDraftKey,
       drafts?.getState,
@@ -74,24 +77,42 @@ export function install(load: (id: number) => any) {
       snapshots?.providersSnapshotQueryRoot,
     ].every((fn) => typeof fn === "function") ||
     !String(draftFn).includes("useAgentFormState") ||
-    !String(liveFn).includes("useProvidersSnapshot") ||
+    !/useLiveAgentModeControl.{1,180}useProvidersSnapshot/s.test(String(liveFn)) ||
     !String(snapshotFn).includes("providersSnapshotQueryKey")
   )
     throw Error("Unsupported Paseo catalog bindings");
-  let scope: Scope | undefined;
-  const scoped = (fn: any) => (props: Scope) => {
-    const outer = scope;
-    scope = props;
+  let draftScope: Scope | undefined;
+  const wrapDraft = (props: Scope) => {
+    const outer = draftScope;
+    draftScope = props;
     try {
-      return fn(props);
+      return draftFn(props);
     } finally {
-      scope = outer;
+      draftScope = outer;
     }
   };
-  const wrapDraft = scoped(draftFn),
-    wrapLive = scoped(liveFn);
+  // React keeps the original memoized render function in mounted tabs. That function
+  // resolves both hooks from Metro on every render. In the checked build the only
+  // mode-hook call is immediately followed by the snapshot read in the same stack.
+  let pending: {host: string; agentId: string} | undefined;
+  const wrapMode = (host: string, agentId: string, ...args: unknown[]) => {
+    pending = undefined;
+    const result = modeFn(host, agentId, ...args);
+    if (bindings.has(host)) {
+      const ticket = {host, agentId};
+      pending = ticket;
+      void Promise.resolve().then(() => {
+        if (pending === ticket) pending = undefined;
+      });
+    }
+    return result;
+  };
   const memo = new WeakMap<Entry[], WeakMap<Row[], Entry[]>>();
   const wrapSnapshot = (host: string, ...args: any[]) => {
+    // Consume before invoking the host so errors or nested reads cannot reuse it.
+    const ticket = pending;
+    pending = undefined;
+    const scope: Scope | undefined = draftScope ?? (ticket?.host === host ? ticket : undefined);
     const result = snapshotFn(host, ...args);
     const active = bindings.get(host);
     if (!active?.size || !scope || !result.entries?.length) return result;
@@ -131,13 +152,15 @@ export function install(load: (id: number) => any) {
   function restore() {
     if (draft.useAgentInputDraft === wrapDraft)
       draft.useAgentInputDraft = draftFn;
-    if (controls.type === wrapLive) controls.type = liveFn;
+    pending = undefined;
+    if (modes.useLiveAgentModeControl === wrapMode)
+      modes.useLiveAgentModeControl = modeFn;
     if (snapshots.useProvidersSnapshot === wrapSnapshot)
       snapshots.useProvidersSnapshot = snapshotFn;
   }
   try {
     draft.useAgentInputDraft = wrapDraft;
-    controls.type = wrapLive;
+    modes.useLiveAgentModeControl = wrapMode;
     snapshots.useProvidersSnapshot = wrapSnapshot;
   } catch (e) {
     restore();
@@ -165,7 +188,7 @@ function refresh(host: string) {
     .catch((e) => console.warn("[agy] Catalog refresh failed", e));
 }
 
-// Register before the first live composer mounts. The runtime memoizes its component type.
+// Registration also covers composers mounted before the plugin loaded.
 export function startNativeCatalog() {
   if (!detach) {
     try {
