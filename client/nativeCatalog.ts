@@ -2,6 +2,7 @@ import {
   ACCOUNT_METADATA_KEY,
   AUTO_ACCOUNT_ID,
   accountIdFromMetadata,
+  isAntigravityProvider,
 } from "../shared/contracts";
 
 type Row = { value: string; label: string; efforts: string[] };
@@ -121,8 +122,12 @@ export function install(load: (id: number) => any) {
       let id: unknown;
       if (scope.agentId) {
         const agent = sessions.getSessionAgentBase(host, scope.agentId);
-        if (agent?.provider !== "antigravity") return result;
-        id = accountIdFromMetadata(agent.metadata);
+        if (!agent?.provider) return result;
+        // Only project the Antigravity rail. The current provider and its own
+        // selected model remain untouched until the user commits the switch.
+        id = isAntigravityProvider(agent.provider) || agent.metadata?.[ACCOUNT_METADATA_KEY] != null
+          ? accountIdFromMetadata(agent.metadata)
+          : list.find(x => x.fallback)?.fallback;
       } else if (scope.draftKey != null) {
         const key = keys.resolveDraftKey({
           draftKey: scope.draftKey,

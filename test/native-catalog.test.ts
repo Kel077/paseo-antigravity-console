@@ -65,7 +65,8 @@ test("drafts and pre-mounted tabs follow confirmed accounts, isolate hosts and r
     3501: draft, 3593: modes, 3526: {AgentControls: controls}, 2996: snapshot,
     2210: {resolveDraftKey: (p: {draftKey: string}) => p.draftKey},
     2209: {useDraftStore: {getState: () => ({metadataByDraftKey: {d: metadata}})}},
-    629: {getSessionAgentBase: () => ({provider: "antigravity", metadata})},
+    629: {getSessionAgentBase: (_host: string, id: string) =>
+      id === "foreign" ? {provider: "codex", metadata: {}} : {provider: "antigravity", metadata}},
     2207: {queryClient},
   };
   const runtime = globalThis as typeof globalThis & {__r?: (id: number) => unknown};
@@ -81,6 +82,9 @@ test("drafts and pre-mounted tabs follow confirmed accounts, isolate hosts and r
     const read = (host = "local") => draft.useAgentInputDraft({draftKey: "d", host});
     const live = () => mounted({agentId: "agent"});
     assert.equal(controls.type, mounted);
+    const foreign = mounted({agentId: "foreign"});
+    assert.equal(foreign.entries[0].models.length, 2);
+    assert.equal(foreign.entries[1], original.entries[1]);
     assert.equal(modes.useLiveAgentModeControl("local", "agent"), "normal");
     assert.equal(snapshot.useProvidersSnapshot("other"), original);
     assert.equal(snapshot.useProvidersSnapshot("local"), original);

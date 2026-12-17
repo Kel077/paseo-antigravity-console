@@ -14,25 +14,21 @@ import { attachCatalog } from "./nativeCatalog";
 
 export function CatalogSync({ host }: { host: string }) {
   const composer = useComposer();
-  return isAntigravityProvider(composer.agent.provider) ? (
-    <Sync host={host} />
-  ) : null;
-}
-
-function Sync({ host }: { host: string }) {
-  const composer = useComposer();
   const { data } = useAccounts();
   const read = useRpc(accountModelsRpc);
   const { metadata, model } = composer.agent;
   const live = composer.context === "agent";
-  const selected = live
+  // The provider rail opens before Paseo switches the composer to Antigravity.
+  // A foreign model must not constrain Auto or suppress the target catalog.
+  const native = isAntigravityProvider(composer.agent.provider);
+  const selected = live && (native || metadata[ACCOUNT_METADATA_KEY] != null)
     ? accountIdFromMetadata(metadata)
     : metadata[ACCOUNT_METADATA_KEY];
   const id = selected ?? data?.defaultAccountId;
   const account = !data
     ? undefined
     : id === AUTO_ACCOUNT_ID
-      ? pickBestLocal(data.accounts, model, data.fallback.strategy)
+      ? pickBestLocal(data.accounts, native ? model : null, data.fallback.strategy)
       : data.accounts.find((a) => a.id === id);
   const enabled = !!account?.usable && account.status !== "signed-out";
   const { data: rows } = useQuery({
@@ -52,7 +48,7 @@ function Sync({ host }: { host: string }) {
     retry: 1,
   });
   const fallback =
-    !live &&
+    (!live || !native) &&
     !selected &&
     !(
       composer.context === "draft" &&

@@ -1842,7 +1842,13 @@ export function registerHooks(
           !consumed &&
           service.isSystemHidden() &&
           (accountId === SYSTEM_ACCOUNT_ID || hiddenSystemQueued || clearedHiddenSystemSwitch);
-        if (hiddenSystemReroute) {
+        // A provider switch may skip agent.create.before. An unbound foreign
+        // snapshot would otherwise silently land on the system sign-in.
+        const enteringFromAnotherProvider = isCreateRequest && !history && !consumed &&
+          !!snapshot?.provider && !isAntigravityProvider(snapshot.provider) &&
+          metadata?.[ACCOUNT_METADATA_KEY] == null && !runtimeAccountFromMetadata(metadata) &&
+          !replay && !automaticOrigin && !creation;
+        if (hiddenSystemReroute || enteringFromAnotherProvider) {
           const fallbackActive = Boolean(service.fallbackSettings().enabled && fallback);
           const resolved = await resolveDefaultAccountTarget(service, request.workspaceId, fallbackActive, wait);
           check();

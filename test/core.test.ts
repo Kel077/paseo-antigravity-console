@@ -3793,6 +3793,21 @@ test("server/hooks: agent.open.before allows cross-provider switch onto Antigrav
       `expected no non-null model support probes for foreign snapshot, got ${JSON.stringify(nonNullModelChecks)}`,
     );
 
+    // A Codex tab has no Antigravity binding. Its picker and launch should
+    // both use the configured profile even when System is also healthy.
+    await service.setDefault("a11111111");
+    currentSnapshot = { ...currentSnapshot, id: "ag-from-codex", provider: "codex", model: "gpt-example" };
+    const fromCodex = await openHook({
+      request: {
+        agentId: currentSnapshot.id, provider: "antigravity", reason: "create",
+        purpose: "interactive", workspaceId: "ws_switch", metadata: {}, env: {},
+      },
+    }, { paseo: fakePaseo }) as { env: Record<string, string> };
+    assert.match(fromCodex.env.HOME, /profiles[/\\]a11111111[/\\]home$/);
+    assert.equal(fromCodex.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
+    assert.ok(!checkedModels.some(entry => entry.model === "gpt-example"));
+    await service.setDefault(SYSTEM_ACCOUNT_ID);
+
     // 2. Native Antigravity snapshot with an unsupported Antigravity model still fails fast on create.
     currentSnapshot = {
       ...currentSnapshot,
