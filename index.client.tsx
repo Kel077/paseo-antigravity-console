@@ -15,6 +15,8 @@ import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } fr
 import { AgentContextItem } from "./client/bottom/ContextItem";
 import { ObservationContext } from "./client/bottom/ObservationContext";
 import { AgentSpeedItem } from "./client/bottom/SpeedItem";
+import { startNativeCatalog } from "./client/nativeCatalog";
+import { CatalogSync } from "./client/AccountModels";
 import { ComposerAccount } from "./client/composer";
 import { antigravityLogoSvg } from "./client/logo";
 import { errorMessage, messages } from "./client/messages";
@@ -72,6 +74,7 @@ export default function contribute(client: PluginClientContext) {
     return (
       <AccountsClientContext.Provider value={client}>
         <ObservationContext.Provider value={observation}>
+          <CatalogSync host={props.host.id} />
           <ComposerAccount {...props} />
         </ObservationContext.Provider>
       </AccountsClientContext.Provider>
@@ -117,6 +120,7 @@ export default function contribute(client: PluginClientContext) {
   }
 
   const cleanup = [
+    startNativeCatalog(),
     client.addScreen({ id: "accounts", title, Component: Screen }),
     client.addSettingsScreen({ id: "accounts", title, icon: settingsLogo, Component: Screen }),
     client.addSidebarFooterItem({ id: "accounts", title, Component: Sidebar }),

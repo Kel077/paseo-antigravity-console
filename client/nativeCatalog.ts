@@ -1,0 +1,209 @@
+import {
+  ACCOUNT_METADATA_KEY,
+  AUTO_ACCOUNT_ID,
+  accountIdFromMetadata,
+} from "../shared/contracts";
+
+type Row = { value: string; label: string; efforts: string[] };
+type Binding = { id: string; rows: Row[]; fallback?: string; auto: boolean };
+type Scope = { agentId?: string; draftKey?: unknown };
+type Entry = { provider: string; models?: any[]; shownModels?: unknown };
+type Snapshot = { entries?: Entry[] };
+const bindings = new Map<string, Set<Binding>>();
+let detach: (() => void) | undefined;
+let notify: ((host: string) => void) | undefined;
+
+// Keep the host's cached catalog pristine. Each composer gets a separate projection.
+export function project(entries: Entry[], rows: Row[]): Entry[] {
+  return entries.map((entry) => {
+    if (entry.provider !== "antigravity") return entry;
+    const previous = entry.models ?? [];
+    const current = previous.find((m) => m.isDefault)?.id;
+    const preferred = rows.some((m) => m.value === current)
+      ? current
+      : rows[0]?.value;
+    const models = rows.map(({ value: id, label, efforts }) => {
+      const old = previous.find((m) => m.id === id);
+      const thinkingOptions = [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]
+        .filter((e) => efforts.includes(e))
+        .map((e) => ({ id: e, label: e[0].toUpperCase() + e.slice(1) }));
+      return {
+        ...old,
+        id,
+        label,
+        isSelectable: old?.isSelectable ?? true,
+        isDefault: id === preferred,
+        thinkingOptions,
+        defaultThinkingOptionId: efforts.includes(old?.defaultThinkingOptionId)
+          ? old.defaultThinkingOptionId
+          : (efforts[0] ?? null),
+      };
+    });
+    return { ...entry, models };
+  });
+}
+
+// Private Metro exports verified against Paseo 0.21.5. Do not patch an unknown layout.
+export function install(load: (id: number) => any) {
+  const draft = load(3501),
+    controls = load(3526)?.AgentControls,
+    snapshots = load(2996);
+  const keys = load(2210),
+    drafts = load(2209)?.useDraftStore,
+    sessions = load(629);
+  const cache = load(2207)?.queryClient;
+  const draftFn = draft?.useAgentInputDraft,
+    liveFn = controls?.type,
+    snapshotFn = snapshots?.useProvidersSnapshot;
+  if (
+    ![
+      draftFn,
+      liveFn,
+      snapshotFn,
+      keys?.resolveDraftKey,
+      drafts?.getState,
+      sessions?.getSessionAgentBase,
+      cache?.setQueriesData,
+      snapshots?.providersSnapshotQueryRoot,
+    ].every((fn) => typeof fn === "function") ||
+    !String(draftFn).includes("useAgentFormState") ||
+    !String(liveFn).includes("useProvidersSnapshot") ||
+    !String(snapshotFn).includes("providersSnapshotQueryKey")
+  )
+    throw Error("Unsupported Paseo catalog bindings");
+  let scope: Scope | undefined;
+  const scoped = (fn: any) => (props: Scope) => {
+    const outer = scope;
+    scope = props;
+    try {
+      return fn(props);
+    } finally {
+      scope = outer;
+    }
+  };
+  const wrapDraft = scoped(draftFn),
+    wrapLive = scoped(liveFn);
+  const memo = new WeakMap<Entry[], WeakMap<Row[], Entry[]>>();
+  const wrapSnapshot = (host: string, ...args: any[]) => {
+    const result = snapshotFn(host, ...args);
+    const active = bindings.get(host);
+    if (!active?.size || !scope || !result.entries?.length) return result;
+    try {
+      const list = Array.from(active).reverse();
+      let id: unknown;
+      if (scope.agentId) {
+        const agent = sessions.getSessionAgentBase(host, scope.agentId);
+        if (agent?.provider !== "antigravity") return result;
+        id = accountIdFromMetadata(agent.metadata);
+      } else if (scope.draftKey != null) {
+        const key = keys.resolveDraftKey({
+          draftKey: scope.draftKey,
+          selectedServerId: host,
+        });
+        id =
+          drafts.getState().metadataByDraftKey[key]?.[ACCOUNT_METADATA_KEY] ??
+          list.find((x) => x.fallback)?.fallback;
+      }
+      // Different drafts may recommend different Auto accounts. Never guess across them.
+      const matches = list.filter((x) => id === AUTO_ACCOUNT_ID ? x.auto : x.id === id);
+      if (matches.some(x => x.id !== matches[0].id)) return result;
+      const rows = matches[0]?.rows;
+      if (!rows) return result;
+      let byRows = memo.get(result.entries);
+      if (!byRows) memo.set(result.entries, (byRows = new WeakMap()));
+      let entries = byRows.get(rows);
+      if (!entries) {
+        entries = project(result.entries, rows);
+        byRows.set(rows, entries);
+      }
+      return { ...result, entries };
+    } catch {
+      return result;
+    }
+  };
+  function restore() {
+    if (draft.useAgentInputDraft === wrapDraft)
+      draft.useAgentInputDraft = draftFn;
+    if (controls.type === wrapLive) controls.type = liveFn;
+    if (snapshots.useProvidersSnapshot === wrapSnapshot)
+      snapshots.useProvidersSnapshot = snapshotFn;
+  }
+  try {
+    draft.useAgentInputDraft = wrapDraft;
+    controls.type = wrapLive;
+    snapshots.useProvidersSnapshot = wrapSnapshot;
+  } catch (e) {
+    restore();
+    throw e;
+  }
+  // Notify existing query observers without writing any account's models into shared state.
+  notify = (host) =>
+    cache.setQueriesData(
+      { queryKey: snapshots.providersSnapshotQueryRoot(host), type: "active" },
+      (old: Snapshot | undefined) =>
+        old?.entries ? { ...old, entries: old.entries.slice() } : old,
+    );
+  return restore;
+}
+
+const dirty = new Set<string>();
+function refresh(host: string) {
+  if (dirty.has(host)) return;
+  dirty.add(host);
+  void Promise.resolve()
+    .then(() => {
+      dirty.delete(host);
+      notify?.(host);
+    })
+    .catch((e) => console.warn("[agy] Catalog refresh failed", e));
+}
+
+// Register before the first live composer mounts. The runtime memoizes its component type.
+export function startNativeCatalog() {
+  if (!detach) {
+    try {
+      const load = (globalThis as any).__r;
+      if (typeof load !== "function") throw Error("Metro runtime unavailable");
+      detach = install(load);
+    } catch (e) {
+      console.warn("[agy] Keeping original model list", e);
+      return () => {};
+    }
+  }
+  return () => {
+    const hosts = Array.from(bindings.keys());
+    bindings.clear();
+    detach?.();
+    detach = undefined;
+    const update = notify;
+    notify = undefined;
+    for (const host of hosts) update?.(host);
+  };
+}
+
+export function attachCatalog(
+  host: string,
+  id: string,
+  rows: Row[],
+  fallback?: string,
+  auto = false,
+) {
+  if (!detach) return;
+  const slot = { id, rows, fallback, auto };
+  let active = bindings.get(host);
+  if (!active) bindings.set(host, (active = new Set()));
+  active.add(slot);
+  refresh(host);
+  return () => {
+    active.delete(slot);
+    if (!active.size) bindings.delete(host);
+    refresh(host);
+  };
+}

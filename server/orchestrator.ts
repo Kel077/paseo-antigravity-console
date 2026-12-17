@@ -222,6 +222,26 @@ export class OrchestratorSettings {
     return this.supportsModel(accountId, model);
   }
 
+  async pickerModels(accountId: string) {
+    const account = this.service.cachedAccountsSnapshot().find(a => a.id === accountId);
+    if (!account?.usable || account.status === "signed-out") return [];
+    const identity = this.currentIdentity(accountId);
+    const entries = await this.catalog(accountId, identity, false);
+    if (!entries || identity !== this.currentIdentity(accountId) ||
+        this.catalogs.get(accountId)?.identity !== identity) return [];
+    // ACP exposes efforts separately. Keep named Orchestrator variants intact.
+    const result = new Map<string, string>();
+    for (const { id, label } of entries) {
+      const value = id.replace(EFFORT_SUFFIX, "");
+      result.set(value, value === id ? label : label.replace(/\s*\((low|medium|high|xhigh|max)\)$/i, ""));
+    }
+    return Array.from(result, ([value, label]) => ({
+      value, label,
+      efforts: entries.filter(m => m.id.replace(EFFORT_SUFFIX, "") === value)
+        .map(m => m.id.match(EFFORT_SUFFIX)?.[1]).filter((v): v is string => !!v),
+    }));
+  }
+
   private catalog(accountId: string, identity: string, refresh: boolean): Promise<CatalogModel[] | null> {
     // Never probe a hidden system slot or an isolated/unsafe profile account.
     if (accountId === SYSTEM_ACCOUNT_ID && this.service.isSystemHidden()) {

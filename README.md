@@ -29,6 +29,7 @@ Works across Paseo desktop, web, and mobile (iOS & Android), with English and Si
 ## Features
 
 - **Multiple Google accounts, notes, & agent migration**
+  - **Account-aware native model picker (experimental).** Drafts and live Antigravity sessions use the selected account’s cached `agy models` catalog, with reasoning levels grouped under each model. The integration wraps private Metro exports from the Paseo 0.21.5 desktop build in memory. Other builds may have different module IDs. If the export checks fail, the host list remains in use. Reopen an already mounted conversation after hot reload. An implicit workspace override or ambiguous Auto choice can also fall back to the host list. Listing a model does not guarantee remaining quota.
   - Add Google accounts alongside `agy`'s system sign-in using a guided browser OAuth code / redirect-URL flow.
   - Add short **notes/tags** (e.g. `Main`, `Claude only`, `Backup Ultra`) to any account, reorder account priority, choose a fixed default, **Auto (pick by strategy)**, or **Workspace default accounts**, rename accounts, sign in again, sign out (with confirmation), or remove accounts (with pre-removal active-agent & saved-file preview).
   - Switch an active agent's account mid-conversation (**immediately** or **on next session open** without interrupting a running turn, with one-click cancel for queued switches) from the composer toolbar's account item or `/account`, with inline **5H/7D remaining quota** for the active model's pool, cooldown warnings, and **model compatibility indicators**.
