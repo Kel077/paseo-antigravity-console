@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   ACCOUNT_METADATA_KEY,
+  CREATED_MODEL_METADATA_KEY,
   CREATED_REDIRECT_METADATA_KEY,
   DEFAULT_HIDDEN_UI,
   PENDING_ACCOUNT_METADATA_KEY,
@@ -34,6 +35,7 @@ import {
   PendingSwitches,
   blocksOpenWithoutHealthyAccount,
   countActiveAgentsOnAccount,
+  openModelFromSnapshot,
   previewAccountRemoval,
   registerHooks,
 } from "../server/hooks";
@@ -3628,3 +3630,237 @@ setTimeout(() => {}, 30_000);
     }
   },
 );
+
+test("server/hooks: openModelFromSnapshot ignores non-Antigravity snapshot models on cross-provider switch", () => {
+  // Existing Antigravity agent keeps its snapshot model.
+  assert.equal(
+    openModelFromSnapshot({ provider: "antigravity", model: "gemini-4-neon" }, "resume", "gemini-4-carbon"),
+    "gemini-4-neon",
+  );
+  assert.equal(
+    openModelFromSnapshot({ provider: "antigravity/gemini-4-neon", model: "gemini-4-neon" }, "create", null),
+    "gemini-4-neon",
+  );
+  assert.equal(
+    openModelFromSnapshot({ provider: "antigravity", model: null }, "create", "gemini-4-neon"),
+    null,
+  );
+
+  // Cross-provider switch (e.g. OpenCode or Codex -> Antigravity) must not reuse the foreign model
+  // or a stale CREATED_MODEL_METADATA_KEY from an earlier Antigravity creation.
+  assert.equal(
+    openModelFromSnapshot({ provider: "opencode", model: "opencode/deepseek-v4.1-flash-free" }, "create", null),
+    null,
+  );
+  assert.equal(
+    openModelFromSnapshot({ provider: "opencode", model: "sub2api/gpt-6.2-sol" }, "create", "claude-opus-5-5"),
+    null,
+  );
+  assert.equal(
+    openModelFromSnapshot({ provider: "codex", model: "gpt-6.2-sol" }, "resume", "gemini-4-neon"),
+    null,
+  );
+
+  // Missing/unknown snapshot provider fails safe to null instead of trusting an unverified model.
+  assert.equal(openModelFromSnapshot({ provider: null, model: "gemini-4-neon" }, "create", "gemini-4-neon"), null);
+  assert.equal(openModelFromSnapshot({ provider: undefined, model: "gemini-4-neon" }, "resume", null), null);
+
+  // Brand-new Antigravity agent without a persisted snapshot still uses createdModel only on create.
+  assert.equal(openModelFromSnapshot(null, "create", "gemini-4-neon"), "gemini-4-neon");
+  assert.equal(openModelFromSnapshot(null, "resume", "gemini-4-neon"), null);
+  assert.equal(openModelFromSnapshot(null, "refresh", "gemini-4-neon"), null);
+  assert.equal(openModelFromSnapshot(null, "import", "gemini-4-neon"), null);
+  assert.equal(openModelFromSnapshot(null, "create", null), null);
+});
+
+test("server/hooks: agent.open.before allows cross-provider switch onto Antigravity when pre-switch snapshot has a foreign model", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-provider-switch-test-"));
+  const prevPaseoHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  const service = new AccountService();
+  const pending = new PendingSwitches(() => false);
+  const checkedModels: Array<{ accountId: string; model: string | null | undefined }> = [];
+  const supported = new Set(["gemini-4-neon"]);
+  const controller = new FallbackController(service, pending, {
+    supportsModel: (accountId, model) => {
+      checkedModels.push({ accountId, model });
+      return model ? supported.has(model) : null;
+    },
+    ensureModelSupport: async (accountId, model) => {
+      checkedModels.push({ accountId, model });
+      return model ? supported.has(model) : null;
+    },
+    isCatalogFresh: () => true,
+  });
+  const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<unknown>>();
+  const fakeServer = {
+    addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<unknown>) => {
+      hooks.set(name, fn);
+      return () => undefined;
+    },
+  };
+  let removers: Array<() => void | Promise<void>> = [];
+  try {
+    (service as unknown as { agy: () => Promise<string | null> }).agy = async () => null;
+    await service.init();
+    const nowIso = new Date().toISOString();
+    await service.store.update((data) => {
+      data.defaultAccountId = SYSTEM_ACCOUNT_ID;
+      data.systemHidden = false;
+      data.fallback = { enabled: true, retries: 2, strategy: "order", preemptiveThreshold: 0 };
+      data.accounts = [
+        {
+          id: "a11111111",
+          label: "BackupProfile",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          email: "backup@example.com",
+          credentialFiles: [],
+          unsafeDetail: null,
+          fallbackEnabled: true,
+          note: null,
+        },
+      ];
+      data.order = [SYSTEM_ACCOUNT_ID, "a11111111"];
+    });
+    const svcInternal = service as unknown as {
+      setRuntime: (id: string, status: unknown) => void;
+      hasSignInFile: (id: string) => Promise<boolean>;
+      ensureAccountProfile: (id: string) => Promise<string | null>;
+    };
+    const healthyQuota: QuotaGroup[] = [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "gemini-5h", name: "5h", window: "5h", remainingFraction: 0.95, resetTime: null, disabled: false }],
+      },
+    ];
+    for (const id of [SYSTEM_ACCOUNT_ID, "a11111111"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-in",
+        statusDetail: null,
+        checkedAt: nowIso,
+        quota: healthyQuota,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    svcInternal.hasSignInFile = async () => true;
+    svcInternal.ensureAccountProfile = async (id) => path.join(dir, "profiles", id, "home");
+
+    let currentSnapshot = {
+      id: "ag-switch-1",
+      provider: "opencode",
+      model: "opencode/deepseek-v4.1-flash-free",
+      status: "idle",
+      archivedAt: null,
+      updatedAt: nowIso,
+      metadata: {
+        [CREATED_MODEL_METADATA_KEY]: "claude-opus-5-5",
+      } as Record<string, unknown>,
+    };
+    const fakePaseo = {
+      agents: {
+        ref: () => ({
+          refresh: async () => ({ agent: currentSnapshot }),
+          setMetadata: async () => undefined,
+        }),
+      },
+    };
+
+    removers = registerHooks(fakeServer as never, service, pending, controller);
+    const openHook = hooks.get("agent.open.before")!;
+
+    // 1. Cross-provider switch (OpenCode -> Antigravity) with a foreign snapshot model and stale
+    // createdModel succeeds on the healthy default account without probing unsupported foreign models.
+    const switched = (await openHook(
+      {
+        request: {
+          agentId: "ag-switch-1",
+          provider: "antigravity",
+          reason: "create",
+          purpose: "interactive",
+          workspaceId: "ws_switch",
+          metadata: { [CREATED_MODEL_METADATA_KEY]: "claude-opus-5-5" },
+          env: {},
+        },
+      },
+      { paseo: fakePaseo },
+    )) as { env: Record<string, string> };
+    assert.ok(switched && typeof switched.env === "object");
+    const nonNullModelChecks = checkedModels.filter((entry) => entry.model != null && entry.model !== "");
+    assert.deepEqual(
+      nonNullModelChecks,
+      [],
+      `expected no non-null model support probes for foreign snapshot, got ${JSON.stringify(nonNullModelChecks)}`,
+    );
+
+    // 2. Native Antigravity snapshot with an unsupported Antigravity model still fails fast on create.
+    currentSnapshot = {
+      ...currentSnapshot,
+      id: "ag-switch-2",
+      provider: "antigravity",
+      model: "claude-opus-5-5",
+    };
+    await assert.rejects(
+      () =>
+        openHook(
+          {
+            request: {
+              agentId: "ag-switch-2",
+              provider: "antigravity",
+              reason: "create",
+              purpose: "interactive",
+              workspaceId: "ws_switch",
+              metadata: {},
+              env: {},
+            },
+          },
+          { paseo: fakePaseo },
+        ),
+      /No healthy account is available for this agent/,
+    );
+
+    // 3. Cross-provider switch still blocks when all accounts are genuinely unhealthy (signed-out).
+    for (const id of [SYSTEM_ACCOUNT_ID, "a11111111"]) {
+      svcInternal.setRuntime(id, {
+        status: "signed-out",
+        statusDetail: "not signed in",
+        checkedAt: nowIso,
+        quota: null,
+        plan: null,
+        planCheckedAt: null,
+      });
+    }
+    currentSnapshot = {
+      ...currentSnapshot,
+      id: "ag-switch-3",
+      provider: "opencode",
+      model: "opencode/deepseek-v4.1-flash-free",
+    };
+    await assert.rejects(
+      () =>
+        openHook(
+          {
+            request: {
+              agentId: "ag-switch-3",
+              provider: "antigravity",
+              reason: "create",
+              purpose: "interactive",
+              workspaceId: "ws_switch",
+              metadata: {},
+              env: {},
+            },
+          },
+          { paseo: fakePaseo },
+        ),
+      /No healthy account is available for this agent/,
+    );
+  } finally {
+    for (const remove of removers) await remove();
+    controller.dispose();
+    await pending.dispose();
+    await service.dispose();
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
