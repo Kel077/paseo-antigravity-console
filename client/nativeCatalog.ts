@@ -235,3 +235,107 @@ export function attachCatalog(
     refresh(host);
   };
 }
+
+// Mobile uses Hermes. Desktop Metro module numbers and Function#toString
+// fingerprints are not portable. The plugin and host share React Query, but
+// each plugin owns a separate QueryClient. Project only the active provider
+// replica's observer result, never its cached data or serialized snapshot.
+type MobileObserver = {
+  hasListeners(): boolean;
+  updateResult(): void;
+  getCurrentQuery(): { queryKey: readonly unknown[] };
+};
+type ObserverPrototype = {
+  createResult(this: MobileObserver, query: any, options: any): any;
+};
+type MobileBridge = {
+  listeners: Set<(host: string, data: Snapshot) => Snapshot>;
+  refresh(host: string): void;
+  remove(): void;
+};
+const bridgeKey = Symbol.for("antigravity-accounts.mobile.snapshot.v1");
+
+function mobileBridge(proto: ObserverPrototype): MobileBridge {
+  const original = proto.createResult;
+  if (typeof original !== "function") throw Error("Unsupported query observer");
+  const existing = (original as any)[bridgeKey] as MobileBridge | undefined;
+  if (existing) return existing;
+  const listeners: MobileBridge["listeners"] = new Set();
+  const observers = new Set<MobileObserver>();
+  function wrapped(this: MobileObserver, query: any, options: any) {
+    const result = original.call(this, query, options);
+    const key = query?.queryKey;
+    if (key?.[0] !== "providersSnapshot" || typeof key[1] !== "string" ||
+        (key[2] !== "home" && key[2] !== "cwd") ||
+        options?.meta?.serverDataPolicy?.pushEvent !== "providers_snapshot_update" ||
+        options.enabled === false || options.select || !Array.isArray(result?.data?.entries)) return result;
+    try {
+      for (const observer of observers) if (!observer.hasListeners()) observers.delete(observer);
+      if (this.hasListeners()) observers.add(this);
+      for (const listener of listeners) {
+        const data = listener(key[1], result.data);
+        if (data !== result.data) return { ...result, data };
+      }
+    } catch { /* Keep the original picker on incompatible builds. */ }
+    return result;
+  }
+  const bridge: MobileBridge = {
+    listeners,
+    refresh(host) {
+      for (const observer of [...observers]) {
+        if (!observer.hasListeners()) observers.delete(observer);
+        else if (observer.getCurrentQuery().queryKey[1] === host) observer.updateResult();
+      }
+    },
+    remove() {
+      if (listeners.size) return;
+      if (proto.createResult === wrapped) proto.createResult = original;
+      observers.clear();
+    },
+  };
+  Object.defineProperty(wrapped, bridgeKey, {value: bridge});
+  proto.createResult = wrapped;
+  return bridge;
+}
+
+export function startMobileCatalog(observerClass: { prototype: unknown }) {
+  try {
+    const bridge = mobileBridge(observerClass.prototype as ObserverPrototype);
+    const memo = new WeakMap<Snapshot, WeakMap<Row[], Snapshot>>();
+    const read = (host: string, data: Snapshot) => {
+      const slots = bindings.get(host);
+      if (!slots?.size || !data.entries?.some(e => e.provider === "antigravity")) return data;
+      const list = Array.from(slots);
+      const {id, rows} = list[0];
+      // There is no composer ID on a mobile snapshot. Never guess between
+      // competing visible accounts (e.g. two panes on an iPad).
+      if (list.some(slot => slot.id !== id)) return data;
+      let byRows = memo.get(data);
+      if (!byRows) memo.set(data, byRows = new WeakMap());
+      let next = byRows.get(rows);
+      if (!next) {
+        next = {...data, entries: project(data.entries, rows)};
+        byRows.set(rows, next);
+      }
+      return next;
+    };
+    bridge.listeners.add(read);
+    notify = bridge.refresh;
+    detach = () => {
+      bridge.listeners.delete(read);
+      try {
+        for (const host of bindings.keys()) bridge.refresh(host);
+      } finally {
+        bridge.remove();
+      }
+    };
+    return () => {
+      detach?.();
+      bindings.clear();
+      detach = notify = undefined;
+    };
+  } catch (error) {
+    console.warn("[agy] Keeping original mobile model list", error);
+    return () => {};
+  }
+}

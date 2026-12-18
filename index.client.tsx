@@ -8,6 +8,8 @@ import {
   type PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
+import { Platform } from "react-native";
+import { QueryObserver } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import { AccountsScreen } from "./client/AccountsScreen";
 import { observeAgents } from "./client/agents";
@@ -15,8 +17,8 @@ import { ARTIFACTS_PANEL_ID, artifactsAttachmentSource, createArtifactsView } fr
 import { AgentContextItem } from "./client/bottom/ContextItem";
 import { ObservationContext } from "./client/bottom/ObservationContext";
 import { AgentSpeedItem } from "./client/bottom/SpeedItem";
-import { startNativeCatalog } from "./client/nativeCatalog";
-import { CatalogSync } from "./client/AccountModels";
+import { startNativeCatalog, startMobileCatalog } from "./client/nativeCatalog";
+import { CatalogSync, VisibleCatalog } from "./client/AccountModels";
 import { ComposerAccount } from "./client/composer";
 import { antigravityLogoSvg } from "./client/logo";
 import { errorMessage, messages } from "./client/messages";
@@ -119,8 +121,23 @@ export default function contribute(client: PluginClientContext) {
     );
   }
 
+  const mobile = Platform.OS === "ios" || Platform.OS === "android";
+  function VisibleAgent({host, agentId}: {host: {id: string}; agentId: string}) {
+    return (
+      <AccountsClientContext.Provider value={client}>
+        <VisibleCatalog host={host.id} agentId={agentId} />
+      </AccountsClientContext.Provider>
+    );
+  }
+  // The installed SDK types predate this optional visible-tab lifecycle.
+  const mobileClient = client as PluginClientContext & {
+    addComposerPillItem?: (item: {id: string; title: string; Component: typeof VisibleAgent}) => () => void;
+  };
   const cleanup = [
-    startNativeCatalog(),
+    mobile ? startMobileCatalog(QueryObserver) : startNativeCatalog(),
+    ...(mobile && mobileClient.addComposerPillItem
+      ? [mobileClient.addComposerPillItem({id: "catalog-sync", title: "Antigravity", Component: VisibleAgent})]
+      : []),
     client.addScreen({ id: "accounts", title, Component: Screen }),
     client.addSettingsScreen({ id: "accounts", title, icon: settingsLogo, Component: Screen }),
     client.addSidebarFooterItem({ id: "accounts", title, Component: Sidebar }),

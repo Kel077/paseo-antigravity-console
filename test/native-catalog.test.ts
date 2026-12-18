@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { attachCatalog, install, project, startNativeCatalog } from "../client/nativeCatalog";
+import { attachCatalog, install, project, startMobileCatalog, startNativeCatalog } from "../client/nativeCatalog";
 import { ACCOUNT_METADATA_KEY, PENDING_ACCOUNT_METADATA_KEY } from "../shared/contracts";
 
 const rows = [
@@ -111,4 +111,54 @@ test("drafts and pre-mounted tabs follow confirmed accounts, isolate hosts and r
     else delete runtime.__r;
   }
   assert.deepEqual([draft.useAgentInputDraft, controls.type, snapshot.useProvidersSnapshot, modes.useLiveAgentModeControl], saved);
+});
+
+test("mobile native snapshots follow a visible account without modifying the cache", async () => {
+  const client = new QueryClient();
+  const original = { entries };
+  const before = QueryObserver.prototype["createResult"];
+  const stop = startMobileCatalog(QueryObserver);
+  function observe(host: string, enabled = true, event = "providers_snapshot_update") {
+    const observer = new QueryObserver<typeof original>(client, {
+      queryKey: ["providersSnapshot", host, "home"],
+      enabled, initialData: original, staleTime: Infinity, structuralSharing: false,
+      meta: { serverDataPolicy: { pushEvent: event } },
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    return { observer, unsubscribe, read: () => observer.getCurrentResult().data! };
+  }
+  const main = observe("local"), other = observe("other"), inactive = observe("local", false);
+  const unrelated = observe("local", true, "other");
+  try {
+    const release = attachCatalog("local", "one", rows);
+    await Promise.resolve();
+    assert.equal(main.read().entries[0].models.length, 2);
+    assert.equal(other.read(), original);
+    assert.equal(inactive.read(), original);
+    assert.equal(unrelated.read(), original);
+    assert.equal(client.getQueryData(["providersSnapshot", "local", "home"]), original);
+    const first = main.read();
+    main.observer.updateResult();
+    assert.equal(main.read(), first);
+    const releaseOther = attachCatalog("local", "two", rows.slice(1));
+    await Promise.resolve();
+    assert.equal(main.read(), original);
+    release?.();
+    await Promise.resolve();
+    assert.equal(main.read().entries[0].models[0]?.id, "beta");
+    client.setQueryData(["providersSnapshot", "local", "home"], {...original});
+    assert.equal(main.read().entries[0].models[0]?.id, "beta");
+    releaseOther?.();
+    await Promise.resolve();
+    assert.equal(main.read().entries, entries);
+    attachCatalog("local", "one", rows);
+    await Promise.resolve();
+    assert.equal(main.read().entries[0].models.length, 2);
+  } finally {
+    stop();
+    for (const item of [main, other, inactive, unrelated]) item.unsubscribe();
+    client.clear();
+  }
+  assert.equal(main.read().entries, entries);
+  assert.equal(QueryObserver.prototype["createResult"], before);
 });
