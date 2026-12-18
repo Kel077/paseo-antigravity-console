@@ -452,6 +452,12 @@ export type AccountsState = z.infer<typeof accountsStateSchema>;
 const empty = z.object({}).strict();
 
 /** Lists accounts. `refresh: true` re-checks every account's sign-in and quota first (a few seconds). */
+export const accountModelsRpc = defineRpc({
+  name: "accounts.models",
+  input: z.object({ accountId: accountIdSchema }).strict(),
+  output: z.array(z.object({ value: z.string(), label: z.string(), efforts: z.array(z.string()) })),
+});
+
 export const listAccountsRpc = defineRpc({
   name: "accounts.list",
   input: z.object({ refresh: z.boolean().optional() }).strict(),

@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   SYSTEM_ACCOUNT_ID,
+  accountModelsRpc,
   accountRemovalPreviewRpc,
   agentTasksRpc,
   agentTelemetryRpc,
@@ -493,6 +494,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(searchArtifactsAttachmentRpc, async ({ query, conversationIds }) =>
     artifacts.searchAttachments(query, conversationIds),
   );
+
+  server.handle(accountModelsRpc, async ({ accountId }) => {
+    await ready;
+    return orchestrator.pickerModels(accountId);
+  });
 
   server.handle(getOrchestratorRpc, async ({ refresh, background }) => {
     await ready;

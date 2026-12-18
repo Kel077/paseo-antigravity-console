@@ -38,7 +38,8 @@ To add an account, open Antigravity Console from the Command Center or the sideb
 
 ## Limits
 
-- The model picker lists the system sign-in's models, and accounts can offer different ones. An agent moved to an account without its model fails to start there and stays on its current account.
+- On the tested Paseo 0.21.5 desktop build, the native model picker follows the selected account. This experimental integration uses private Metro exports. If the bindings or account catalog are unavailable, Paseo keeps its own model list. An agent moved to an account without its model fails to start there and stays on its current account.
+- On mobile, the native model sheet uses a temporary React Query observer wrapper. Opening a session's settings sheet focuses its account across retained background tabs and model sub-pages; ambiguous drafts or incompatible builds fall back to the host list.
 - A planner or executor that an account cannot run falls back to agy's default on that account.
 - A profile whose email is unknown appears under its profile identity until an email is known. Earlier system requests can be attributed to a sole observed email. When several emails are known, requests with no account evidence before the first reliable observation appear under **Unattributed history**.
 - On Paseo 0.17.1–0.17.4, per-workspace default accounts take effect on the new agent's initial session open (when Paseo supplies `workspaceId`); explicit account choices in the composer always take precedence.
