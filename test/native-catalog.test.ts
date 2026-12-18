@@ -162,3 +162,73 @@ test("mobile native snapshots follow a visible account without modifying the cac
   assert.equal(main.read().entries, entries);
   assert.equal(QueryObserver.prototype["createResult"], before);
 });
+
+test("mobile focused sheet overrides retained background tabs and survives sheet page switch", async () => {
+  const {
+    startMobileCatalog,
+    attachCatalog,
+    focusMobileCatalog,
+    cacheMobileCatalog,
+  } = await import("../client/nativeCatalog");
+  const { QueryClient, QueryObserver } = await import("@tanstack/react-query");
+  const entries = [
+    {
+      provider: "antigravity",
+      models: [{ id: "base", label: "Base", isDefault: true, isSelectable: true }],
+    },
+  ];
+  const original = { entries };
+  const client = new QueryClient();
+  client.setQueryData(["providersSnapshot", "local", "home"], original);
+  const stop = startMobileCatalog(QueryObserver);
+  // Create observer before subscribing (first createResult runs while hasListeners() is false).
+  const observer = new QueryObserver(client, {
+    queryKey: ["providersSnapshot", "local", "home"],
+    queryFn: () => original,
+    meta: { serverDataPolicy: { pushEvent: "providers_snapshot_update" } },
+  });
+  const unsub = observer.subscribe(() => {});
+  const rowsA = [
+    { value: "alpha", label: "Alpha", efforts: ["medium"] },
+    { value: "beta", label: "Beta", efforts: ["high"] },
+  ];
+  const rowsB = [{ value: "solo", label: "Solo", efforts: ["low"] }];
+  try {
+    // Two retained background tabs with different accounts would conflict via attachCatalog alone.
+    const rel1 = attachCatalog("local", "acct-a", rowsA);
+    const rel2 = attachCatalog("local", "acct-b", rowsB);
+    await Promise.resolve();
+    assert.equal((observer.getCurrentResult().data as any).entries[0].models.length, 1);
+
+    // Opening the drawer on acct-a focuses it even before rows arrive (draft or fast tap to Model page).
+    focusMobileCatalog("local", "acct-a");
+    cacheMobileCatalog("local", "acct-a", rowsA);
+    await Promise.resolve();
+    assert.deepEqual(
+      (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
+      ["alpha", "beta"],
+    );
+
+    // Unmounting background tabs (or unmounting AgentSheetHome when navigating to MobileModelPageView)
+    // preserves the focused account's catalog.
+    rel1?.();
+    rel2?.();
+    await Promise.resolve();
+    assert.deepEqual(
+      (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
+      ["alpha", "beta"],
+    );
+
+    // Opening the drawer on acct-b switches the focused projection immediately.
+    focusMobileCatalog("local", "acct-b", rowsB);
+    await Promise.resolve();
+    assert.deepEqual(
+      (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
+      ["solo"],
+    );
+  } finally {
+    stop();
+    unsub();
+    client.clear();
+  }
+});

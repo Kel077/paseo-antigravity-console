@@ -16,10 +16,16 @@ import {
 } from "../shared/contracts";
 import { useAccounts } from "./useAccounts";
 import { pickBestLocal } from "./quota";
-import { attachCatalog } from "./nativeCatalog";
+import {
+  attachCatalog,
+  cacheMobileCatalog,
+  focusMobileCatalog,
+} from "./nativeCatalog";
+
+const isMobile = Platform.OS === "ios" || Platform.OS === "android";
 
 export function CatalogSync({ host }: { host: string }) {
-  return <AccountCatalog host={host} composer={useComposer()} />;
+  return <AccountCatalog host={host} composer={useComposer()} focus />;
 }
 
 // On phones the toolbar items may mount only when the overflow sheet opens.
@@ -32,15 +38,19 @@ export function VisibleCatalog({
   agentId: string;
 }) {
   const [composer] = useComposers({ agentId });
-  return composer ? <AccountCatalog host={host} composer={composer} /> : null;
+  return composer ? (
+    <AccountCatalog host={host} composer={composer} focus={false} />
+  ) : null;
 }
 
 function AccountCatalog({
   host,
   composer,
+  focus,
 }: {
   host: string;
   composer: PluginComposer;
+  focus: boolean;
 }) {
   const { data } = useAccounts();
   const read = useRpc(accountModelsRpc);
@@ -82,7 +92,11 @@ function AccountCatalog({
       account?.supportedModels,
     ],
     enabled,
-    queryFn: () => read({ accountId: account!.id }),
+    queryFn: async () => {
+      const res = await read({ accountId: account!.id });
+      if (isMobile && res?.length) cacheMobileCatalog(host, account!.id, res);
+      return res;
+    },
     staleTime: 60_000,
     refetchInterval: 600_000,
     retry: 1,
@@ -92,7 +106,21 @@ function AccountCatalog({
       ? account?.id
       : undefined;
   useEffect(() => {
-    if (enabled && account && rows?.length)
+    if (!enabled || !account) return;
+    if (isMobile) {
+      if (focus) {
+        // Opening AgentSettingsDrawer mounts CatalogSync only for the active
+        // composer; keep this focus when navigating to MobileModelPageView.
+        focusMobileCatalog(host, account.id, rows);
+        return;
+      }
+      if (rows?.length) {
+        cacheMobileCatalog(host, account.id, rows);
+        return attachCatalog(host, account.id, rows, fallback, id === AUTO_ACCOUNT_ID);
+      }
+      return;
+    }
+    if (rows?.length)
       return attachCatalog(
         host,
         account.id,
@@ -100,6 +128,6 @@ function AccountCatalog({
         fallback,
         id === AUTO_ACCOUNT_ID,
       );
-  }, [host, account?.id, enabled, rows, fallback, id]);
+  }, [host, account?.id, enabled, rows, fallback, id, focus]);
   return null;
 }

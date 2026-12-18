@@ -11,6 +11,8 @@ type Scope = { agentId?: string; draftKey?: unknown };
 type Entry = { provider: string; models?: any[]; shownModels?: unknown };
 type Snapshot = { entries?: Entry[] };
 const bindings = new Map<string, Set<Binding>>();
+const mobileFocus = new Map<string, string>();
+const mobileCache = new Map<string, Map<string, Row[]>>();
 let detach: (() => void) | undefined;
 let notify: ((host: string) => void) | undefined;
 
@@ -262,6 +264,21 @@ function mobileBridge(proto: ObserverPrototype): MobileBridge {
   if (existing) return existing;
   const listeners: MobileBridge["listeners"] = new Set();
   const observers = new Set<MobileObserver>();
+  const everSubscribed = new WeakSet<MobileObserver>();
+  function pruneObservers() {
+    for (const observer of observers) {
+      if (observer.hasListeners()) {
+        everSubscribed.add(observer);
+      } else if (everSubscribed.has(observer)) {
+        observers.delete(observer);
+      }
+    }
+    if (observers.size > 64) {
+      for (const observer of observers) {
+        if (!observer.hasListeners()) observers.delete(observer);
+      }
+    }
+  }
   function wrapped(this: MobileObserver, query: any, options: any) {
     const result = original.call(this, query, options);
     const key = query?.queryKey;
@@ -270,8 +287,9 @@ function mobileBridge(proto: ObserverPrototype): MobileBridge {
         options?.meta?.serverDataPolicy?.pushEvent !== "providers_snapshot_update" ||
         options.enabled === false || options.select || !Array.isArray(result?.data?.entries)) return result;
     try {
-      for (const observer of observers) if (!observer.hasListeners()) observers.delete(observer);
-      if (this.hasListeners()) observers.add(this);
+      pruneObservers();
+      observers.add(this);
+      if (this.hasListeners()) everSubscribed.add(this);
       for (const listener of listeners) {
         const data = listener(key[1], result.data);
         if (data !== result.data) return { ...result, data };
@@ -282,9 +300,12 @@ function mobileBridge(proto: ObserverPrototype): MobileBridge {
   const bridge: MobileBridge = {
     listeners,
     refresh(host) {
+      pruneObservers();
       for (const observer of [...observers]) {
-        if (!observer.hasListeners()) observers.delete(observer);
-        else if (observer.getCurrentQuery().queryKey[1] === host) observer.updateResult();
+        if (observer.hasListeners() && observer.getCurrentQuery().queryKey[1] === host) {
+          everSubscribed.add(observer);
+          observer.updateResult();
+        }
       }
     },
     remove() {
@@ -298,18 +319,45 @@ function mobileBridge(proto: ObserverPrototype): MobileBridge {
   return bridge;
 }
 
+export function cacheMobileCatalog(host: string, id: string, rows: Row[]) {
+  if (!detach || !rows.length) return;
+  let byAccount = mobileCache.get(host);
+  if (!byAccount) mobileCache.set(host, (byAccount = new Map()));
+  byAccount.set(id, rows);
+  if (mobileFocus.get(host) === id) refresh(host);
+}
+
+export function focusMobileCatalog(host: string, id: string, rows?: Row[]) {
+  if (!detach) return;
+  if (rows?.length) {
+    let byAccount = mobileCache.get(host);
+    if (!byAccount) mobileCache.set(host, (byAccount = new Map()));
+    byAccount.set(id, rows);
+  }
+  mobileFocus.set(host, id);
+  refresh(host);
+}
+
 export function startMobileCatalog(observerClass: { prototype: unknown }) {
   try {
     const bridge = mobileBridge(observerClass.prototype as ObserverPrototype);
     const memo = new WeakMap<Snapshot, WeakMap<Row[], Snapshot>>();
     const read = (host: string, data: Snapshot) => {
-      const slots = bindings.get(host);
-      if (!slots?.size || !data.entries?.some(e => e.provider === "antigravity")) return data;
-      const list = Array.from(slots);
-      const {id, rows} = list[0];
-      // There is no composer ID on a mobile snapshot. Never guess between
-      // competing visible accounts (e.g. two panes on an iPad).
-      if (list.some(slot => slot.id !== id)) return data;
+      if (!data.entries?.some(e => e.provider === "antigravity")) return data;
+      let rows: Row[] | undefined;
+      const focusedId = mobileFocus.get(host);
+      if (focusedId) {
+        rows = mobileCache.get(host)?.get(focusedId);
+      }
+      if (!rows) {
+        const slots = bindings.get(host);
+        if (!slots?.size) return data;
+        const list = Array.from(slots);
+        const { id } = list[0];
+        // Without an explicitly opened sheet, never guess between competing accounts.
+        if (list.some(slot => slot.id !== id)) return data;
+        rows = list[0].rows;
+      }
       let byRows = memo.get(data);
       if (!byRows) memo.set(data, byRows = new WeakMap());
       let next = byRows.get(rows);
@@ -324,7 +372,12 @@ export function startMobileCatalog(observerClass: { prototype: unknown }) {
     detach = () => {
       bridge.listeners.delete(read);
       try {
-        for (const host of bindings.keys()) bridge.refresh(host);
+        const hosts = new Set<string>([
+          ...bindings.keys(),
+          ...mobileFocus.keys(),
+          ...mobileCache.keys(),
+        ]);
+        for (const host of hosts) bridge.refresh(host);
       } finally {
         bridge.remove();
       }
@@ -332,6 +385,8 @@ export function startMobileCatalog(observerClass: { prototype: unknown }) {
     return () => {
       detach?.();
       bindings.clear();
+      mobileFocus.clear();
+      mobileCache.clear();
       detach = notify = undefined;
     };
   } catch (error) {
