@@ -169,6 +169,7 @@ test("mobile focused sheet overrides retained background tabs and survives sheet
     attachCatalog,
     focusMobileCatalog,
     cacheMobileCatalog,
+    clearMobileFocus,
   } = await import("../client/nativeCatalog");
   const { QueryClient, QueryObserver } = await import("@tanstack/react-query");
   const entries = [
@@ -225,6 +226,27 @@ test("mobile focused sheet overrides retained background tabs and survives sheet
     assert.deepEqual(
       (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
       ["solo"],
+    );
+
+    // Focusing an uncached account never borrows a background tab's binding while loading.
+    const relBg = attachCatalog("local", "acct-a", rowsA);
+    focusMobileCatalog("local", "acct-uncached");
+    await Promise.resolve();
+    assert.deepEqual(
+      (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
+      ["base"],
+    );
+
+    // Clearing focus (e.g. ambiguous draft with workspace defaults) drops the stale focused account.
+    relBg?.();
+    focusMobileCatalog("local", "acct-a", rowsA);
+    await Promise.resolve();
+    assert.equal((observer.getCurrentResult().data as any).entries[0].models.length, 2);
+    clearMobileFocus("local");
+    await Promise.resolve();
+    assert.deepEqual(
+      (observer.getCurrentResult().data as any).entries[0].models.map((m: any) => m.id),
+      ["base"],
     );
   } finally {
     stop();

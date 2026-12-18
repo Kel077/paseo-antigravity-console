@@ -19,6 +19,7 @@ import { pickBestLocal } from "./quota";
 import {
   attachCatalog,
   cacheMobileCatalog,
+  clearMobileFocus,
   focusMobileCatalog,
 } from "./nativeCatalog";
 
@@ -106,7 +107,10 @@ function AccountCatalog({
       ? account?.id
       : undefined;
   useEffect(() => {
-    if (!enabled || !account) return;
+    if (!enabled || !account) {
+      if (isMobile && focus) clearMobileFocus(host);
+      return;
+    }
     if (isMobile) {
       if (focus) {
         // Opening AgentSettingsDrawer mounts CatalogSync only for the active

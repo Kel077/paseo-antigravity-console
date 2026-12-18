@@ -338,6 +338,11 @@ export function focusMobileCatalog(host: string, id: string, rows?: Row[]) {
   refresh(host);
 }
 
+export function clearMobileFocus(host: string) {
+  if (!detach) return;
+  if (mobileFocus.delete(host)) refresh(host);
+}
+
 export function startMobileCatalog(observerClass: { prototype: unknown }) {
   try {
     const bridge = mobileBridge(observerClass.prototype as ObserverPrototype);
@@ -348,8 +353,9 @@ export function startMobileCatalog(observerClass: { prototype: unknown }) {
       const focusedId = mobileFocus.get(host);
       if (focusedId) {
         rows = mobileCache.get(host)?.get(focusedId);
-      }
-      if (!rows) {
+        // Never borrow another background tab's catalog while the focused account is still loading.
+        if (!rows) return data;
+      } else {
         const slots = bindings.get(host);
         if (!slots?.size) return data;
         const list = Array.from(slots);

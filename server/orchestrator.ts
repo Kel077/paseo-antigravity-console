@@ -233,12 +233,21 @@ export class OrchestratorSettings {
     const result = new Map<string, string>();
     for (const { id, label } of entries) {
       const value = id.replace(EFFORT_SUFFIX, "");
-      result.set(value, value === id ? label : label.replace(/\s*\((low|medium|high|xhigh|max)\)$/i, ""));
+      result.set(
+        value,
+        value === id ? label : label.replace(/\s*\((minimal|low|medium|high|xhigh|max)\)$/i, ""),
+      );
     }
     return Array.from(result, ([value, label]) => ({
       value, label,
-      efforts: entries.filter(m => m.id.replace(EFFORT_SUFFIX, "") === value)
-        .map(m => m.id.match(EFFORT_SUFFIX)?.[1]).filter((v): v is string => !!v),
+      efforts: Array.from(
+        new Set(
+          entries
+            .filter(m => m.id.replace(EFFORT_SUFFIX, "") === value)
+            .map(m => m.id.match(EFFORT_SUFFIX)?.[1])
+            .filter((v): v is string => !!v),
+        ),
+      ),
     }));
   }
 
