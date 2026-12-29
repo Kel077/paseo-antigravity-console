@@ -303,7 +303,13 @@ export function readStepRecordsIncremental(
   const selectCols = ["idx", "metadata"];
   if (hasStepType) selectCols.push("step_type");
   if (hasStatus) selectCols.push("status");
-  if (hasPayload) selectCols.push("step_payload");
+  if (hasPayload) {
+    selectCols.push(
+      hasStepType
+        ? `CASE WHEN step_type = ${STEP_TYPE_CHECKPOINT} THEN step_payload ELSE NULL END AS step_payload`
+        : "step_payload",
+    );
+  }
   const selectSql = `SELECT ${selectCols.join(", ")} FROM steps`;
 
   const summary = db

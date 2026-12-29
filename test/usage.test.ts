@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +13,11 @@ import { AccountHistory, type QuotaSnapshot } from "../server/accountHistory";
 import { ActiveEmailReader, extractCredentialEmail } from "../server/activeEmail";
 import { AccountService } from "../server/accounts";
 import { loginObservation } from "../server/agy";
+import {
+  STEP_TYPE_CHECKPOINT,
+  STEP_TYPE_GENERIC,
+  readStepRecordsIncremental,
+} from "../server/agyRecords";
 import { openUsageDatabase, UsageStatsReader, WalSnapshotBusyError } from "../server/stats";
 import { estimateWeeklyPools, resolveWeeklyQuotaWindow, weeklyBillingTime } from "../server/weeklyQuota";
 import { buildConversationCsv, quotaDateTime, shortDate } from "../client/format";
@@ -1023,12 +1029,12 @@ test("WAL snapshot retries boundedly on concurrent writes or checkpoint ENOENT, 
   t.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
   t.mock.method(console, "warn", (...args: unknown[]) => { warns.push(args); });
 
-  const realCopyFileSync = fs.copyFileSync.bind(fs);
+  const realCopyFile = fsp.copyFile.bind(fsp);
   let injectedAppend = false;
   let walCopies = 0;
   let nextIdx = 1;
-  const copyMock = t.mock.method(fs, "copyFileSync", (src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
-    realCopyFileSync(src, dest, mode);
+  const copyMock = t.mock.method(fsp, "copyFile", async (src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+    await realCopyFile(src, dest, mode);
     if (String(src).endsWith("-wal")) {
       walCopies += 1;
       if (!injectedAppend) {
@@ -1046,8 +1052,8 @@ test("WAL snapshot retries boundedly on concurrent writes or checkpoint ENOENT, 
   assert.deepEqual(warns, []);
 
   // Force persistent WAL writes across all 5 attempts; openUsageDatabase rejects with WalSnapshotBusyError.
-  copyMock.mock.mockImplementation((src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
-    realCopyFileSync(src, dest, mode);
+  copyMock.mock.mockImplementation(async (src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+    await realCopyFile(src, dest, mode);
     if (String(src).endsWith("-wal")) {
       appendCall(db, nextIdx++, { id: `wal-busy-${nextIdx}`, at: now - 10 * 60_000 });
     }
@@ -1074,12 +1080,12 @@ test("WAL snapshot retries boundedly on concurrent writes or checkpoint ENOENT, 
   // Checkpoint deleting -wal mid-copy raises ENOENT; retry falls through to immutable=1 and succeeds.
   const db2 = database(cli!, id(502), [{ id: "wal-checkpoint-1", at: now - 20 * 60_000 }], true);
   let closedOnCopy = false;
-  copyMock.mock.mockImplementation((src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
+  copyMock.mock.mockImplementation(async (src: fs.PathLike, dest: fs.PathLike, mode?: number) => {
     if (!closedOnCopy && String(src).endsWith(`${id(502)}.db-wal`)) {
       closedOnCopy = true;
       db2.close();
     }
-    realCopyFileSync(src, dest, mode);
+    await realCopyFile(src, dest, mode);
   });
   const reopened = await openUsageDatabase(sqliteMod, path.join(cli!, "conversations", `${id(502)}.db`));
   try {
@@ -1209,4 +1215,93 @@ test("shortDate formatting and calendar locale key parity", () => {
   assert.equal("totalYear" in en.stats.calendar, false);
   assert.equal("totalWeeks_one" in en.stats.calendar, false);
   assert.equal("totalWeeks_other" in en.stats.calendar, false);
+});
+
+test("server/agyRecords: skips non-checkpoint step_payload while decoding checkpoints and tool durations", () => {
+  const encodeVarint = (value: number): Buffer => {
+    const bytes: number[] = [];
+    let v = Math.floor(value);
+    do {
+      let b = v & 0x7f;
+      v = Math.floor(v / 128);
+      if (v > 0) b |= 0x80;
+      bytes.push(b);
+    } while (v > 0);
+    return Buffer.from(bytes);
+  };
+  const encodeFieldVarint = (field: number, value: number): Buffer =>
+    Buffer.concat([encodeVarint(field * 8), encodeVarint(value)]);
+  const encodeFieldBytes = (field: number, payload: Buffer): Buffer =>
+    Buffer.concat([encodeVarint(field * 8 + 2), encodeVarint(payload.length), payload]);
+  const encodeTimestamp = (seconds: number): Buffer => encodeFieldVarint(1, seconds);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-records-audit-"));
+  const dbPath = path.join(tmpDir, "conv.db");
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE steps (
+        idx INTEGER PRIMARY KEY,
+        step_type INTEGER NOT NULL DEFAULT 0,
+        status INTEGER NOT NULL DEFAULT 0,
+        metadata BLOB,
+        step_payload BLOB
+      );
+    `);
+
+    const toolMeta = Buffer.concat([
+      encodeFieldBytes(1, encodeTimestamp(1000)),
+      encodeFieldBytes(8, encodeTimestamp(1012)),
+    ]);
+    // Large dummy payload on a GENERIC tool step: must be projected as NULL in SQL.
+    const bigToolPayload = Buffer.alloc(128 * 1024, 0x41);
+    db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+      0,
+      STEP_TYPE_GENERIC,
+      5,
+      toolMeta,
+      bigToolPayload,
+    );
+
+    const ckptMeta = Buffer.concat([
+      encodeFieldBytes(1, encodeTimestamp(2000)),
+      encodeFieldBytes(
+        9,
+        Buffer.concat([
+          encodeFieldVarint(2, 1500),
+          encodeFieldVarint(3, 300),
+          encodeFieldVarint(5, 8000),
+          encodeFieldBytes(7, Buffer.from("req-ckpt-1", "utf8")),
+          encodeFieldVarint(9, 100),
+        ]),
+      ),
+    ]);
+    const ckptPayload = encodeFieldBytes(
+      30,
+      encodeFieldBytes(5, Buffer.from("Compacted conversation summary", "utf8")),
+    );
+    db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+      1,
+      STEP_TYPE_CHECKPOINT,
+      5,
+      ckptMeta,
+      ckptPayload,
+    );
+
+    const result = readStepRecordsIncremental(db);
+    assert.equal(result.rebuilt, true);
+    assert.equal(result.cache.toolSteps.get(0)?.durationSeconds, 12);
+    const ckpt = result.cache.checkpoints.get(1);
+    assert.ok(ckpt, "checkpoint record should be decoded");
+    assert.equal(ckpt.isCompaction, true);
+    assert.equal(ckpt.hasUsage, true);
+    assert.equal(ckpt.input, 1500);
+    assert.equal(ckpt.output, 300);
+    assert.equal(ckpt.cached, 8000);
+    assert.equal(ckpt.thinking, 100);
+    assert.equal(ckpt.requestId, "req-ckpt-1");
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

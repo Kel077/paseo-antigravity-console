@@ -163,22 +163,22 @@ function sameFileStat(a: fsSync.Stats, b: fsSync.Stats): boolean {
 export async function openUsageDatabase(module: SqliteModule, file: string) {
   const wal = file + "-wal";
   for (let attempt = 0; attempt <= WAL_SNAPSHOT_RETRY_DELAYS_MS.length; attempt += 1) {
-    const walStat = fsSync.statSync(wal, { throwIfNoEntry: false });
+    const walStat = await fs.stat(wal).catch(() => null);
     if (!walStat || walStat.size === 0) {
       const uri = pathToFileURL(file);
       uri.search = "mode=ro&immutable=1";
       const db = new module.DatabaseSync(uri.href, { readOnly: true });
       return { db, close: () => db.close() };
     }
-    const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "agy-usage-"));
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-usage-"));
     let keepDir = false;
     let snapshotBusy = false;
     try {
       const copy = path.join(dir, "usage.db");
-      const before = fsSync.statSync(file);
-      fsSync.copyFileSync(file, copy, fsSync.constants.COPYFILE_FICLONE);
+      const before = await fs.stat(file);
+      await fs.copyFile(file, copy, fsSync.constants.COPYFILE_FICLONE);
       try {
-        fsSync.copyFileSync(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
+        await fs.copyFile(wal, copy + "-wal", fsSync.constants.COPYFILE_FICLONE);
       } catch (error) {
         if (isEnoent(error)) {
           snapshotBusy = true;
@@ -187,8 +187,8 @@ export async function openUsageDatabase(module: SqliteModule, file: string) {
         }
       }
       if (!snapshotBusy) {
-        const after = fsSync.statSync(file);
-        const afterWal = fsSync.statSync(wal, { throwIfNoEntry: false });
+        const after = await fs.stat(file);
+        const afterWal = await fs.stat(wal).catch(() => null);
         if (!afterWal || !sameFileStat(before, after) || !sameFileStat(walStat, afterWal)) {
           snapshotBusy = true;
         } else {
@@ -207,7 +207,7 @@ export async function openUsageDatabase(module: SqliteModule, file: string) {
         }
       }
     } finally {
-      if (!keepDir) fsSync.rmSync(dir, { recursive: true, force: true });
+      if (!keepDir) await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
     if (snapshotBusy) {
       const waitMs = WAL_SNAPSHOT_RETRY_DELAYS_MS[attempt];
@@ -908,7 +908,7 @@ export class UsageStatsReader {
       seen.add(file);
       let cache = this.files.get(file);
       if (!cache || cache.signature !== signature) {
-        if (dbReads > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        if (dbReads > 0) await new Promise<void>((resolve) => setTimeout(resolve, 0));
         dbReads += 1;
         cache = (await this.readFile(file, conversationId, signature, stat)) ?? undefined;
       }
