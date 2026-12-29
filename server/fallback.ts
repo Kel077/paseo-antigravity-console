@@ -58,6 +58,36 @@ export function classify(message: string, code?: string): FailureKind {
   return "error";
 }
 
+const SOFT_WARNING_PREFIX = /^⚠\uFE0F?\s+(.+)$/;
+const SOFT_TRANSIENT_BANNER =
+  /network issue connecting to the server|please try again|\bno capacity\b|model.?overloaded|\boverloaded\b|service.?unavailable|temporarily unavailable|resource.?temporarily.?unavailable|timed? ?out|deadline exceeded|internal error/i;
+
+/**
+ * Detects inline error banners that `agy acp` emits as a standalone single-line `assistant_message`
+ * (e.g. `⚠ Individual quota reached...`) while ending the ACP turn with `outcome.kind === "completed"`.
+ */
+export function extractSoftTurnError(
+  entries: ReadonlyArray<{ turnId?: string; item: { type: string; text?: unknown } }>,
+  turnId: string,
+): { message: string } | null {
+  let last: { type: string; text?: unknown } | null = null;
+  for (const entry of entries) {
+    if (entry.turnId !== turnId) continue;
+    if (entry.item.type === "plugin") continue;
+    last = entry.item;
+  }
+  if (!last || last.type !== "assistant_message" || typeof last.text !== "string") return null;
+  const trimmed = last.text.trim();
+  if (!trimmed || trimmed.length > 400 || trimmed.includes("\n")) return null;
+  const match = SOFT_WARNING_PREFIX.exec(trimmed);
+  if (!match) return null;
+  const message = match[1]!.trim();
+  const kind = classify(message);
+  if (kind === "quota" || kind === "auth") return { message };
+  if (kind === "transient" && SOFT_TRANSIENT_BANNER.test(message)) return { message };
+  return null;
+}
+
 function isAccountScoped(reason: FailureKind): boolean {
   return reason === "quota" || reason === "auth";
 }
@@ -522,16 +552,15 @@ export class FallbackController {
           return;
         }
         this.invalidatePreemptive(agent.id);
-        if (outcome.kind !== "failed") {
-          // A completed turn confirms any tentative cooldown; a canceled turn clears it.
-          this.dropChain(agent.id, outcome.kind === "completed");
-          return;
-        }
-        if (turnId) this.latestTurn.set(agent.id, turnId);
-        const failedTurnStale = this.cancellation(agent.id);
-        const ownerGen = this.turnGen.get(agent.id)!;
-        const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
-        const processFailure = async (forcedAccountId: string | undefined, deferred: boolean, historical = false) => {
+        const runFailure = async (
+          error: { message: string; code?: string },
+          forcedAccountId: string | undefined,
+          deferred: boolean,
+          historical: boolean,
+          failedTurnStale: () => boolean,
+          failedTurnId: string | null,
+          ownerGen: number,
+        ) => {
           await this.service.init();
           const settings = this.service.fallbackSettings();
           if (!settings.enabled || this.disposed || (!deferred && failedTurnStale())) return;
@@ -546,7 +575,7 @@ export class FallbackController {
             agent.id,
             accountId,
             model,
-            outcome.error,
+            error,
             settings.retries,
             settings.strategy,
             queued?.requestId === runtimeAccountFromMetadata(metadata)?.consumedRequestId ? null : queued,
@@ -554,6 +583,49 @@ export class FallbackController {
             failedTurnStale, failedTurnId, deferred, historical, ownerGen,
           );
         };
+        if (outcome.kind === "canceled") {
+          this.dropChain(agent.id, false);
+          return;
+        }
+        if (outcome.kind === "completed") {
+          if (!turnId || !this.service.fallbackSettings().enabled) {
+            this.dropChain(agent.id, true);
+            return;
+          }
+          const handle = paseo.agents.ref(agent.id);
+          if (typeof handle.timeline?.refetch !== "function") {
+            this.dropChain(agent.id, true);
+            return;
+          }
+          this.latestTurn.set(agent.id, turnId);
+          const completedTurnStale = this.cancellation(agent.id);
+          const ownerGen = this.turnGen.get(agent.id)!;
+          const inspectCompleted = async (forcedAccountId: string | undefined, deferred: boolean, historical = false) => {
+            if (this.disposed || (!deferred && completedTurnStale())) return;
+            const page = await handle.timeline
+              .refetch({ direction: "tail", limit: 8, projection: "canonical", wholeTurns: true })
+              .catch(() => null);
+            if (this.disposed || (!deferred && completedTurnStale())) return;
+            const softError = page ? extractSoftTurnError(page.entries, turnId) : null;
+            if (!softError) {
+              if (!completedTurnStale()) this.dropChain(agent.id, true);
+              return;
+            }
+            await runFailure(softError, forcedAccountId, deferred, historical, completedTurnStale, turnId, ownerGen);
+          };
+          const report = (error: unknown) => {
+            console.error(`antigravity-accounts: soft-error fallback for ${agent.id} failed`, error);
+          };
+          if (this.pending.deferFailure(agent.id, (id, historical) => { this.enqueueBackground(agent.id, () => inspectCompleted(id, true, historical), report); })) return;
+          this.enqueueBackground(agent.id, () => inspectCompleted(undefined, false), report);
+          return;
+        }
+        if (turnId) this.latestTurn.set(agent.id, turnId);
+        const failedTurnStale = this.cancellation(agent.id);
+        const ownerGen = this.turnGen.get(agent.id)!;
+        const failedTurnId = turnId ?? this.latestTurn.get(agent.id) ?? null;
+        const processFailure = (forcedAccountId: string | undefined, deferred: boolean, historical = false) =>
+          runFailure(outcome.error, forcedAccountId, deferred, historical, failedTurnStale, failedTurnId, ownerGen);
         const report = (error: unknown) => {
           console.error(`antigravity-accounts: fallback for ${agent.id} failed`, error);
         };
