@@ -45,6 +45,7 @@ function turnInProgress(agent: AgentSnapshot) {
 
 const identifier = z.string().trim().min(1);
 const CREATE_REDIRECT_SCOPE = "agent.create.before";
+const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const transientCodes = new Set(["EAGAIN", "EWOULDBLOCK", "EBUSY", "EMFILE", "ENFILE", "ETIMEDOUT", "EINTR"]);
 const closeTimeoutRe = /timed out closing previous session/i;
 const transientMessageRe = new RegExp(`timed out closing previous session|\\b(?:${[...transientCodes].join("|")})\\b`, "i");
@@ -1059,6 +1060,8 @@ export interface SwitchInput {
   requireNotRunning?: boolean;
   expectedFrom?: string;
   expectedModel?: string | null;
+  cascadeChildren?: boolean;
+  visitedAgents?: Set<string>;
 }
 
 export interface SwitchOutcome {
@@ -1102,6 +1105,58 @@ async function validateSwitchTarget(service: AccountService, id: string, options
   switchTarget(service, id);
 }
 
+async function cascadeToChildAgents(
+  paseo: PaseoApi,
+  service: AccountService,
+  pending: PendingSwitches,
+  parentId: string,
+  fromAccount: string | undefined,
+  targetId: string,
+  input: SwitchInput,
+  visited: Set<string>,
+): Promise<void> {
+  if (input.cascadeChildren === false || typeof paseo.agents.list !== "function") return;
+  visited.add(parentId);
+  let entries: Awaited<ReturnType<typeof listAllAgents>>;
+  try {
+    entries = await listAllAgents(paseo);
+  } catch (error) {
+    console.warn(`antigravity-accounts: could not list child agents for ${parentId}:`, error);
+    return;
+  }
+  const isFallback = input.source === "fallback";
+  for (const { agent } of entries) {
+    if (agent.archivedAt || !isAntigravityProvider(agent.provider) || visited.has(agent.id)) continue;
+    const labels = "labels" in agent && agent.labels && typeof agent.labels === "object"
+      ? (agent.labels as Record<string, unknown>)
+      : null;
+    if (labels?.[PARENT_AGENT_ID_LABEL] !== parentId) continue;
+    const childAccount = pending.effectiveAccountId(agent.id, agent.metadata, paseo);
+    if (isFallback) {
+      if (fromAccount === undefined || childAccount !== fromAccount) continue;
+    } else if (childAccount === targetId) {
+      continue;
+    }
+    const childWhen = turnInProgress(agent) ? "after-turn" : input.when;
+    try {
+      await switchAgentAccount(paseo, service, pending, {
+        agentId: agent.id,
+        accountId: targetId,
+        source: input.source,
+        when: childWhen,
+        expectedFrom: isFallback ? fromAccount : undefined,
+        cascadeChildren: true,
+        visitedAgents: visited,
+      });
+    } catch (error) {
+      console.warn(
+        `antigravity-accounts: could not cascade account switch from ${parentId} to child ${agent.id}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+}
+
 /** Moves an agent to another account. The conversation stays because the store is shared. */
 export async function switchAgentAccount(
   paseo: PaseoApi,
@@ -1113,6 +1168,14 @@ export async function switchAgentAccount(
   const accountLabel = service.labelOf(input.accountId);
   const agentId = input.agentId;
   const targetId = input.accountId;
+  const visited = input.visitedAgents ?? new Set<string>();
+  visited.add(agentId);
+  const finish = async (outcome: SwitchOutcome, fromAccount?: string): Promise<SwitchOutcome> => {
+    if ((outcome.result === "switched" || outcome.result === "scheduled") && input.cascadeChildren !== false) {
+      await cascadeToChildAgents(paseo, service, pending, agentId, fromAccount, targetId, input, visited);
+    }
+    return outcome;
+  };
   const busy = { result: "busy", accountLabel } as const;
   const aborted = () => pending.disposed || input.shouldAbort?.() === true;
   if (aborted()) return busy;
@@ -1157,17 +1220,17 @@ export async function switchAgentAccount(
   if ("result" in prepare) return { result: prepare.result, accountLabel };
   const { current, requestId } = prepare;
   const state = pending.requestState(agentId, requestId);
-  if (state === "consumed") return { result: "switched", accountLabel };
-  if (state === "consuming") return { result: "scheduled", accountLabel };
+  if (state === "consumed") return finish({ result: "switched", accountLabel }, current);
+  if (state === "consuming") return finish({ result: "scheduled", accountLabel }, current);
   const clearPending = () => prepare.reused ? Promise.resolve() : pending.clearRequest(paseo, agentId, requestId);
   if (aborted() && input.when !== "idle-only") {
     await clearPending();
     return busy;
   }
-  if (input.when === "after-turn") return { result: "scheduled", accountLabel };
+  if (input.when === "after-turn") return finish({ result: "scheduled", accountLabel }, current);
   // Serialize host reloads, but let newer user intents reach an open hook
   // while it is still preparing the previous reload's profile.
-  return pending.switches.run(agentId, async (): Promise<SwitchOutcome> => {
+  const outcome = await pending.switches.run(agentId, async (): Promise<SwitchOutcome> => {
     const latest = await handle.refresh();
     const effective = latest && pending.effectiveAccountId(agentId, latest.agent.metadata, paseo);
     if (latest && !latest.agent.archivedAt) {
@@ -1229,6 +1292,7 @@ export async function switchAgentAccount(
     return reopened && !reopened.agent.archivedAt && pendingAccountIdFromMetadata(reopened.agent.metadata) === targetId
       ? { result: "scheduled", accountLabel } : busy;
   });
+  return finish(outcome, current);
 }
 
 export interface MigrateInput {
@@ -1429,6 +1493,7 @@ export async function migrateAccountAgents(
         accountId: input.toAccountId,
         when: input.mode,
         expectedFrom: input.fromAccountId,
+        cascadeChildren: false,
       });
       if (outcome.result === "switched") switched += 1;
       else if (outcome.result === "scheduled") scheduled += 1;
@@ -1827,6 +1892,32 @@ export function registerHooks(
           check();
           accountId = resolved.accountId;
           auto = resolved.accountId === AUTO_ACCOUNT_ID;
+        }
+        const parentAgentId =
+          !history && !consumed && !auto && isCreateRequest && snapshot &&
+          "labels" in snapshot && snapshot.labels && typeof snapshot.labels === "object"
+            ? (snapshot.labels as Record<string, unknown>)[PARENT_AGENT_ID_LABEL]
+            : undefined;
+        if (
+          typeof parentAgentId === "string" &&
+          parentAgentId &&
+          parentAgentId !== agentId &&
+          !workspaceDefault &&
+          configuredAccountIdFromMetadata(metadata) === service.store.readonlyData().defaultAccountId
+        ) {
+          const parentSnap = await wait(paseo.agents.ref(parentAgentId).refresh()).catch(() => null);
+          check();
+          if (parentSnap && !parentSnap.agent.archivedAt && isAntigravityProvider(parentSnap.agent.provider)) {
+            const parentAccount = pending.effectiveAccountId(parentAgentId, parentSnap.agent.metadata, paseo);
+            if (
+              parentAccount !== AUTO_ACCOUNT_ID &&
+              parentAccount !== accountId &&
+              !(parentAccount === SYSTEM_ACCOUNT_ID && service.isSystemHidden()) &&
+              (!fallback || (await wait(fallback.healthOf(parentAccount, model))) === null)
+            ) {
+              accountId = parentAccount;
+            }
+          }
         }
         const stableAutomaticOrigin = hiddenSystemReroute ? undefined : automaticOrigin;
         if (!consumed && auto && (excluded.has(accountId) || (createdAuto &&
