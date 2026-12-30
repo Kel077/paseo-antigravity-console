@@ -28,6 +28,7 @@ import {
   isUnsupportedBackgroundFilterError,
   type AccountRemovalPreview,
   type FallbackEvent,
+  type FallbackStrategy,
   type PendingSwitchRecord,
 } from "../shared/contracts";
 import { AccountWaitTimeout, checkSignal, waitForSignal, type AccountService, type QuotaProbeOptions } from "./accounts";
@@ -1451,8 +1452,18 @@ export interface OpenFallback {
   supportsModel?(accountId: string, model?: string | null): boolean;
   isEligible(accountId: string, model?: string | null): boolean;
   healthOf(accountId: string, model?: string | null): Promise<FallbackEvent["reason"] | null>;
-  pickHealthyNext(current: string, tried: ReadonlySet<string>, model?: string | null): Promise<string | null>;
-  pickHealthyBest(model?: string | null, excluded?: ReadonlySet<string>): Promise<string | null>;
+  pickHealthyNext(
+    current: string,
+    tried: ReadonlySet<string>,
+    model?: string | null,
+    strategy?: FallbackStrategy,
+    options?: { budgetMs?: number },
+  ): Promise<string | null>;
+  pickHealthyBest(
+    model?: string | null,
+    excluded?: ReadonlySet<string>,
+    options?: { budgetMs?: number },
+  ): Promise<string | null>;
   noteOpen(paseo: PaseoApi, agentId: string, from: string, to: string, reason: FallbackEvent["reason"]): Promise<void>;
   enqueueAgentWork?(agentId: string, task: () => Promise<void>, onError?: (error: unknown) => void): void;
 }
@@ -1710,7 +1721,8 @@ export function registerHooks(
     stamper.stampAllLiveOnce(paseo);
     try {
       const openedAt = Date.now();
-      const deadline = openedAt + 12_000;
+      const deadline = openedAt + 20_000;
+      const routingBudget = () => ({ budgetMs: Math.min(6000, Math.max(1500, deadline - Date.now() - 2500)) });
       const check = () => {
         checkSignal(signal);
         if (Date.now() >= deadline) throw new AccountWaitTimeout();
@@ -1834,7 +1846,7 @@ export function registerHooks(
           accountId = AUTO_ACCOUNT_ID;
         }
         if (accountId === AUTO_ACCOUNT_ID) {
-          const picked = fallback ? await wait(fallback.pickHealthyBest(model, excluded)) : null;
+          const picked = fallback ? await wait(fallback.pickHealthyBest(model, excluded, routingBudget())) : null;
           check();
           if (!picked && !history) {
             throw new Error("Auto account routing found no eligible account for this agent. Select a signed-in account.");
@@ -1856,9 +1868,11 @@ export function registerHooks(
           const tried = new Set([from, ...excluded]);
           const avoid = createScope ? new Set([...tried, ...pending.pendingCreateAccounts(model, agentId)]) : tried;
           let next = problem
-            ? await wait(fallback.pickHealthyNext(from, avoid, model))
+            ? await wait(fallback.pickHealthyNext(from, avoid, model, undefined, routingBudget()))
             : checkQuota ? await wait(fallback.lowQuotaTarget(from, model, avoid)) : null;
-          if (!next && problem && avoid.size > tried.size) next = await wait(fallback.pickHealthyNext(from, tried, model));
+          if (!next && problem && avoid.size > tried.size) {
+            next = await wait(fallback.pickHealthyNext(from, tried, model, undefined, routingBudget()));
+          }
           check();
           if (!next && healthProblem && blocksOpenWithoutHealthyAccount(request.reason, healthProblem)) {
             throw new Error("No healthy account is available for this agent. Retry after account availability changes.");

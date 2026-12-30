@@ -69,7 +69,13 @@ function DraftAccount({ composer }: { composer: PluginComposer }) {
 
   if (!data) return null;
   // Compute the Auto recommendation specifically for this draft's model rather than the global default.
-  const recommendedAuto = pickBestLocal(accounts, draftModel, data.fallback.strategy);
+  const recommendedAuto = pickBestLocal(
+    accounts,
+    draftModel,
+    data.fallback.strategy,
+    Date.now(),
+    data.fallback.preemptiveThreshold,
+  );
   const recommendedName = recommendedAuto ? displayLabel(recommendedAuto.label, t, recommendedAuto.kind) : null;
 
   const options = [

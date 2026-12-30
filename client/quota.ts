@@ -1,6 +1,7 @@
 import {
   accountSupportsModel,
   groupForPool,
+  isOrchestratorModel,
   isProbeTimedOut,
   quotaPoolForModel,
   type AccountCooldown,
@@ -110,17 +111,71 @@ export function poolRemainingFraction(
   return Number.isFinite(min) ? min : -1;
 }
 
-/** Earliest future reset timestamp among active buckets of `pool`, or Infinity when unknown. */
+/** True when a known quota says the account cannot serve the next request for `pool`. */
+function isPoolExhausted(
+  groups: readonly QuotaGroup[] | null | undefined,
+  pool: ModelQuotaPool,
+  now = Date.now(),
+): boolean {
+  const group = groupForPool(groups, pool);
+  return (group?.buckets ?? []).some((bucket) => {
+    if (bucket.disabled || bucket.remainingFraction === null || bucket.remainingFraction > 0.001) return false;
+    const resetAt = bucket.resetTime ? Date.parse(bucket.resetTime) : NaN;
+    if (Number.isFinite(resetAt) && resetAt <= now) return false;
+    return true;
+  });
+}
+
+/** Summarizes exhaustion across all quota groups actually present in `groups`. */
+function observedPoolsExhausted(
+  groups: readonly QuotaGroup[] | null | undefined,
+  now = Date.now(),
+): { anyExhausted: boolean; allExhausted: boolean } {
+  const present = (["gemini", "argon", "third-party"] as const).filter(
+    (pool) => groupForPool(groups, pool) !== null,
+  );
+  if (present.length === 0) return { anyExhausted: false, allExhausted: false };
+  const anyExhausted = present.some((pool) => isPoolExhausted(groups, pool, now));
+  const allExhausted = present.every((pool) => isPoolExhausted(groups, pool, now));
+  return { anyExhausted, allExhausted };
+}
+
+const RESET_LOW_QUOTA_FLOOR = 0.1;
+
+function resetLowQuotaFloor(preemptiveThreshold = 0): number {
+  return Math.max(
+    RESET_LOW_QUOTA_FLOOR,
+    Number.isFinite(preemptiveThreshold) && preemptiveThreshold > 0 ? preemptiveThreshold : 0,
+  );
+}
+
+/** True when any observed quota group has remaining fraction at or below `floor`. */
+function observedPoolsLowQuota(
+  groups: readonly QuotaGroup[] | null | undefined,
+  floor: number,
+  now = Date.now(),
+): boolean {
+  for (const pool of ["gemini", "argon", "third-party"] as const) {
+    if (groupForPool(groups, pool) === null) continue;
+    const score = poolRemainingFraction(groups, pool, now);
+    if (score >= 0 && score <= floor) return true;
+  }
+  return false;
+}
+
+/** Earliest future reset timestamp among active non-empty buckets of `pool`, or Infinity when unknown or exhausted. */
 function poolSoonestReset(
   groups: readonly QuotaGroup[] | null | undefined,
   pool: ModelQuotaPool | null,
   now = Date.now(),
 ): number {
   if (!pool) return Math.min(poolSoonestReset(groups, "gemini", now), poolSoonestReset(groups, "third-party", now));
+  if (isPoolExhausted(groups, pool, now)) return Infinity;
   const group = groupForPool(groups, pool);
   let soonest = Infinity;
   for (const bucket of group?.buckets ?? []) {
     if (bucket.disabled || !bucket.resetTime) continue;
+    if (bucket.remainingFraction !== null && bucket.remainingFraction <= 0.001) continue;
     const at = Date.parse(bucket.resetTime);
     if (Number.isFinite(at) && at > now && at < soonest) soonest = at;
   }
@@ -200,29 +255,121 @@ export function pickBestLocal(
   model: string | null | undefined,
   strategy: FallbackStrategy,
   now = Date.now(),
+  preemptiveThreshold = 0,
 ): AccountSummary | null {
   const hasModel = Boolean(model && model.trim());
-  const pool = hasModel ? quotaPoolForModel(model) : null;
-  const candidates: Array<{ account: AccountSummary; orderIndex: number; score: number; soonestReset: number }> = [];
+  const lowFloor = resetLowQuotaFloor(preemptiveThreshold);
+  const isOrch = hasModel && isOrchestratorModel(model);
+  const norm = isOrch ? model!.trim().toLowerCase().replace(/^antigravity\//, "") : "";
+  const orchPools: ModelQuotaPool[] = isOrch
+    ? /(?:^|[-_])argon(?:$|[-_])/.test(norm)
+      ? ["argon", "third-party"]
+      : ["gemini", "third-party"]
+    : [];
+  const orchExplicitPools: ModelQuotaPool[] = isOrch
+    ? /(?:^|[-_])(neon|carbon|hydrogen|flash)(?:$|[-_])/.test(norm)
+      ? ["gemini"]
+      : /(?:^|[-_])argon(?:$|[-_])/.test(norm)
+        ? ["argon"]
+        : []
+    : [];
+  const singlePool = hasModel && !isOrch ? quotaPoolForModel(model) : null;
+  const hasActivePoolCooldown = (account: AccountSummary, pool: ModelQuotaPool | "unknown"): boolean =>
+    account.cooldowns.some(
+      (entry) => Date.parse(entry.until) > now && (entry.pool === "all" || entry.pool === pool),
+    );
+  const candidates: Array<{
+    account: AccountSummary;
+    orderIndex: number;
+    score: number;
+    soonestReset: number;
+    partiallyExhausted: boolean;
+    lowQuota: boolean;
+  }> = [];
   for (let index = 0; index < accounts.length; index += 1) {
     const account = accounts[index]!;
     if (!account.usable || !account.fallbackEnabled || account.status === "signed-out" || isProbeTimedOut(account)) continue;
-    if (activeCooldownForModel(account, model, now)) continue;
     if (hasModel && accountSupportsModel(account, model) === false) continue;
-    const score = poolRemainingFraction(account.quota, pool, now);
-    if (hasModel && score >= 0 && score <= 0.001) continue;
+
+    let score: number;
+    let soonestReset: number;
+    let partiallyExhausted = false;
+
+    if (!hasModel) {
+      if (hasActivePoolCooldown(account, "unknown")) continue;
+      const obs = observedPoolsExhausted(account.quota, now);
+      if (obs.allExhausted) continue;
+      score = poolRemainingFraction(account.quota, null, now);
+      soonestReset = poolSoonestReset(account.quota, null, now);
+      partiallyExhausted = obs.anyExhausted;
+    } else if (!isOrch) {
+      if (hasActivePoolCooldown(account, singlePool!)) continue;
+      if (isPoolExhausted(account.quota, singlePool!, now)) continue;
+      score = poolRemainingFraction(account.quota, singlePool, now);
+      soonestReset = poolSoonestReset(account.quota, singlePool, now);
+    } else {
+      if (hasActivePoolCooldown(account, "unknown")) continue;
+      if (orchExplicitPools.some((p) => hasActivePoolCooldown(account, p) || isPoolExhausted(account.quota, p, now))) {
+        continue;
+      }
+      const observed = account.quota
+        ? orchPools.filter((p) => groupForPool(account.quota, p) !== null || hasActivePoolCooldown(account, p))
+        : orchPools;
+      const checkPools = observed.length > 0 ? observed : orchPools;
+      if (!checkPools.some((p) => !hasActivePoolCooldown(account, p) && !isPoolExhausted(account.quota, p, now))) {
+        continue;
+      }
+      if (orchExplicitPools.length > 0) {
+        const scores = orchExplicitPools.map((p) => poolRemainingFraction(account.quota, p, now));
+        const known = scores.filter((s) => s >= 0);
+        score = known.length ? Math.min(...known) : -1;
+        soonestReset = Math.min(...orchExplicitPools.map((p) => poolSoonestReset(account.quota, p, now)));
+      } else {
+        const usable = orchPools.filter(
+          (p) => !hasActivePoolCooldown(account, p) && !isPoolExhausted(account.quota, p, now),
+        );
+        const target = usable.length > 0 ? usable : orchPools;
+        score = Math.max(...target.map((p) => poolRemainingFraction(account.quota, p, now)));
+        soonestReset = usable.length > 0 ? Math.min(...usable.map((p) => poolSoonestReset(account.quota, p, now))) : Infinity;
+      }
+    }
+
     candidates.push({
       account,
       orderIndex: index,
       score,
-      soonestReset: poolSoonestReset(account.quota, pool, now),
+      soonestReset,
+      partiallyExhausted,
+      lowQuota: !hasModel ? observedPoolsLowQuota(account.quota, lowFloor, now) : score >= 0 && score <= lowFloor,
     });
   }
   if (!candidates.length) return null;
   if (strategy === "quota") {
-    candidates.sort((a, b) => b.score - a.score || a.orderIndex - b.orderIndex);
+    candidates.sort(
+      (a, b) =>
+        Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+        b.score - a.score ||
+        a.orderIndex - b.orderIndex,
+    );
   } else if (strategy === "reset") {
-    candidates.sort((a, b) => a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex);
+    candidates.sort((a, b) => {
+      if (a.partiallyExhausted !== b.partiallyExhausted) {
+        return Number(a.partiallyExhausted) - Number(b.partiallyExhausted);
+      }
+      if (a.lowQuota !== b.lowQuota) {
+        return Number(a.lowQuota) - Number(b.lowQuota);
+      }
+      if (a.lowQuota) {
+        return b.score - a.score || a.soonestReset - b.soonestReset || a.orderIndex - b.orderIndex;
+      }
+      return a.soonestReset - b.soonestReset || b.score - a.score || a.orderIndex - b.orderIndex;
+    });
+  } else {
+    candidates.sort(
+      (a, b) =>
+        Number(a.partiallyExhausted) - Number(b.partiallyExhausted) ||
+        a.orderIndex - b.orderIndex,
+    );
   }
   return candidates[0]!.account;
 }
